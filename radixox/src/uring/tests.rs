@@ -2475,3 +2475,38 @@ fn subscribe_then_amac_run_in_same_window_is_refused() {
     assert!(!got.contains("$1\r\n1\r\n"), "GET exécuté en mode abonné : {got:?}");
     assert_eq!(got.matches("ERR only").count(), 3, "{got:?}");
 }
+
+/// Échéance énorme (EX, SETEX, GETEX, EXPIRE…) sur une self-val (clé préfixe d'une autre) :
+/// jamais de panique (`ExpAndRadix` n'a que 56 bits d'échéance), refus comme Redis.
+#[test]
+fn huge_expire_on_self_val_does_not_panic() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let c = f.connect();
+    f.send(c, b"SET ab 1\r\nSET ac 1\r\nSET a 1\r\n");
+    f.settle();
+    f.take(c);
+    for cmd in [
+        "SET a 1 EX 18446744073709551615",
+        "SET a 1 EX 72057594037927936",
+        "SET a 1 PX 18446744073709551615",
+        "SETEX a 9223372036854775807 1",
+        "PSETEX a 9223372036854775807 1",
+        "GETEX a EX 9223372036854775807",
+        "EXPIRE a 9223372036854775807",
+        "EXPIREAT a 9223372036854775807",
+        "PEXPIREAT a 9223372036854775807",
+    ] {
+        f.send(c, format!("{cmd}\r\nGET a\r\nPING\r\n").as_bytes());
+        f.settle();
+        let got = f.take(c);
+        assert!(got.ends_with("+PONG\r\n"), "{cmd} : {got:?}");
+        if cmd.starts_with("SET") || cmd.starts_with("PSETEX") {
+            assert!(got.starts_with("-ERR "), "{cmd} : {got:?}");
+        }
+    }
+    f.send(c, b"SET a 1 EX 0\r\nSET a 1 PX -5\r\nSET a 2 EX 100\r\nTTL a\r\n");
+    f.settle();
+    let got = f.take(c);
+    assert_eq!(got.matches("-ERR invalid expire time in 'set' command").count(), 2, "{got:?}");
+    assert!(got.ends_with("+OK\r\n:100\r\n"), "{got:?}");
+}

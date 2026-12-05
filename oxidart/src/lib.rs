@@ -1857,19 +1857,20 @@ impl ExpAndRadix {
     pub fn does_expire(self) -> bool {
         self.inner & Self::NO_EXPIRACY != Self::NO_EXPIRACY
     }
-    ///this function panic if the 8 upper bit of the ttl provide is not at 0 because the niche is needed to store radix
+    /// Échéance la plus lointaine représentable (56 bits, `NO_EXPIRACY` exclu) : au-delà,
+    /// bornée (≈ 2,3 milliards d'années). Jamais de panique : une échéance vient d'un
+    /// client, de l'AOF ou d'un dump.
+    const MAX_EXP: u64 = Self::NO_EXPIRACY - 1;
     pub fn set_exp(&mut self, exp: u64) {
-        assert!(exp & Self::RADIX_MASK == 0);
-        self.inner = self.inner & Self::RADIX_MASK | exp
+        self.inner = self.inner & Self::RADIX_MASK | exp.min(Self::MAX_EXP)
     }
     pub fn set_no_expiracy(&mut self) {
         self.inner |= Self::NO_EXPIRACY;
     }
-    ///this function panic if the 8 upper bit of the ttl provide is not at 0 because the niche is needed to store radix
+    /// Échéance bornée comme dans [`set_exp`](Self::set_exp).
     pub fn new(exp: u64, parent_radix: u8) -> Self {
-        assert!(exp & Self::RADIX_MASK == 0);
         Self {
-            inner: ((parent_radix as u64) << Self::EXP_LENGTH) | exp,
+            inner: ((parent_radix as u64) << Self::EXP_LENGTH) | exp.min(Self::MAX_EXP),
         }
     }
 }

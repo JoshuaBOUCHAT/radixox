@@ -972,6 +972,19 @@ fn parse_scan<'a>(args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdError> {
     Ok(Cmd::Scan { cursor: args[0], pattern, count, ty })
 }
 
+/// TTL relatif de SET EX / PX, SETEX, PSETEX : strictement positif, et (comme Redis) en
+/// millisecondes loin sous `i64::MAX`, pour que `now` + TTL ne déborde jamais (l'échéance
+/// d'une self-val tient sur 56 bits, `ExpAndRadix`).
+fn ttl_arg(t: i64, secs: bool, err: &'static str) -> Result<Duration, CmdError> {
+    let ms = if secs { t.checked_mul(1000) } else { Some(t) };
+    match ms {
+        Some(ms) if ms > 0 && ms <= i64::MAX / 2 => {
+            Ok(if secs { Duration::from_secs(t as u64) } else { Duration::from_millis(t as u64) })
+        }
+        _ => Err(CmdError::Msg(err)),
+    }
+}
+
 fn parse_set_opts(args: &[&[u8]]) -> Result<SetOpts, CmdError> {
     let mut opts = SetOpts::default();
     let mut i = 0;
@@ -979,12 +992,8 @@ fn parse_set_opts(args: &[&[u8]]) -> Result<SetOpts, CmdError> {
         let s = args[i];
         if s.eq_ignore_ascii_case(b"ex") || s.eq_ignore_ascii_case(b"px") {
             i += 1;
-            let n = uint(args.get(i).ok_or(CmdError::Syntax)?)?;
-            opts.ttl = Some(if (s[0] | 0x20) == b'e' {
-                Duration::from_secs(n)
-            } else {
-                Duration::from_millis(n)
-            });
+            let t = int(args.get(i).ok_or(CmdError::Syntax)?)?;
+            opts.ttl = Some(ttl_arg(t, (s[0] | 0x20) == b'e', "ERR invalid expire time in 'set' command")?);
         } else if s.eq_ignore_ascii_case(b"nx") {
             opts.condition = SetCondition::IfNotExists;
         } else if s.eq_ignore_ascii_case(b"xx") {
@@ -1183,14 +1192,12 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         b"setex" | b"psetex" => {
             exact!(3);
             let t = int(args[1])?;
-            if t <= 0 {
-                return Err(CmdError::Msg(if lc[0] == b's' {
-                    "ERR invalid expire time in 'setex' command"
-                } else {
-                    "ERR invalid expire time in 'psetex' command"
-                }));
-            }
-            let ttl = Some(if lc[0] == b's' { Duration::from_secs(t as u64) } else { Duration::from_millis(t as u64) });
+            let err = if lc[0] == b's' {
+                "ERR invalid expire time in 'setex' command"
+            } else {
+                "ERR invalid expire time in 'psetex' command"
+            };
+            let ttl = Some(ttl_arg(t, lc[0] == b's', err)?);
             Cmd::Set { key: args[0], val: sb(args[2]), opts: SetOpts { ttl, condition: SetCondition::Always } }
         }
         b"append" => { exact!(2); Cmd::Append { key: args[0], val: sb(args[1]) } }
