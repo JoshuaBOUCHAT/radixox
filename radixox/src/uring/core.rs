@@ -624,6 +624,12 @@ fn stops_window(cmd: &Cmd<'_>) -> bool {
                 | Cmd::BLMove { .. }
                 | Cmd::BZPop { .. }
                 | Cmd::Shutdown { .. }
+                // réponse écrite par le cœur après la fenêtre (`finish_frame`) : les frames
+                // suivantes de la connexion attendent la fenêtre d'après, sinon elles
+                // répondraient avant
+                | Cmd::Info
+                | Cmd::LastSave
+                | Cmd::Config(_)
         )
 }
 

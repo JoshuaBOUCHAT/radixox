@@ -2510,3 +2510,18 @@ fn huge_expire_on_self_val_does_not_panic() {
     assert_eq!(got.matches("-ERR invalid expire time in 'set' command").count(), 2, "{got:?}");
     assert!(got.ends_with("+OK\r\n:100\r\n"), "{got:?}");
 }
+
+/// Réponses dans l'ordre des commandes : INFO, LASTSAVE et CONFIG répondent depuis le cœur
+/// (`finish_frame`, après la fenêtre) ; les frames qui les suivent dans le même lot ne
+/// doivent pas répondre avant elles.
+#[test]
+fn core_answered_commands_keep_pipeline_order() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let c = f.connect();
+    for (cmd, head) in [("INFO", "$"), ("LASTSAVE", ":"), ("CONFIG GET maxmemory", "*")] {
+        f.send(c, format!("{cmd}\r\nPING\r\nGET nope\r\n").as_bytes());
+        f.settle();
+        let got = f.take(c);
+        assert!(got.starts_with(head) && got.ends_with("+PONG\r\n$-1\r\n"), "{cmd} : {got:?}");
+    }
+}
