@@ -7,6 +7,28 @@
 > Code concerné : `radixox-lib/src/cmd.rs` (parseur RESP, `dispatch`, `Cmd`) et ses
 > appelants dans `radixox/src/uring/core/window.rs` (`collect_frames`).
 
+## 0. État (2026-12-05, fin de session)
+
+| Chantier | État | Micro-banc GET (instr / cycles) | En charge |
+|---|---|---|---|
+| 5.1 en-têtes | **fait** (94bb221) | 588 / 171 → 518 / ~158 | avec 5.2 |
+| 5.2 collecte | **fait** (3c75b76) : 16 places `MaybeUninit` du cadre, reparcours dans un `Vec` au-delà (plus simple que le tampon auto-référent, vaut aussi pour l'inline) | → 460 / ~118–128 | GET/SET +2 à +4 %, LPUSH/RPOP +2 à +4 % (3 passages) ; ZADD : bruit |
+| 5.5 score | **fait** (commit local, après 3c75b76) : chemin rapide de Clinger, repli `str::parse` | ZADD 930 → 813 instr, ~−20 cycles | **A/B à refaire, machine au repos** (fait sous charge d'un jeu : non jugeable) |
+| 5.3 / 5.4 | **reportés** à la conception de MULTI / EXEC (décision de l'utilisateur) | | |
+
+**Constat pour la reprise de 5.3 / 5.4** (IBS après 5.2, GET) : `dispatch_inner` = 10 %
+des instructions mais **41 % des cycles** (environ 50 cycles). Le bloc chaud est le point
+de jonction de `Ok(match &*lc { … })` (`cmd.rs`, ligne du `match`) : le compilateur y
+réassemble les 136 o du `Cmd` champ par champ (les 4 premiers octet par octet), depuis des
+variables de pile écrites juste avant, **pour toutes les commandes**. La cible de 5.4 est
+donc dans `dispatch_inner`, pas dans `Result` / `Parse::Done`. Essais : `#[inline(always)]`
+sur `dispatch` → +4 instructions, **+20 cycles** (annulé). Piste retenue pour la reprise :
+une fonction par commande qui écrit seulement sa variante (`fn(args, &mut MaybeUninit<Cmd>)`),
+appelée depuis le registre du hachage parfait : supprime la jonction et donne `parse_into`.
+Prototyper d'abord sur GET / SET / LPUSH / ZADD et mesurer avant de convertir les ~150
+branches. Question ouverte : arité du registre « à la Redis » (exacte ou minimum, les
+bornes fines restant dans la fonction) ou min / max complets (§4 bis.1).
+
 ## 1. Pourquoi
 
 Profil IBS du binaire `no_std` en charge (pipeline 64, 1 cœur, débit compté côté

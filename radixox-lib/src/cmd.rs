@@ -895,8 +895,55 @@ fn arg_i64(s: &[u8]) -> Option<i64> {
 
 /// NaN refusé, comme Redis (`ERR value is not a valid float`) : un score NaN casserait
 /// l'ordre des ZSet.
+///
+/// Chemin rapide (PARSE_PLAN.md §5.5) pour `[-]chiffres[.chiffres]` : mantisse entière
+/// ≤ 2⁵³ et au plus 22 décimales, donc `m` et `10^k` exacts en `f64`, et `m / 10^k`
+/// correctement arrondi (chemin rapide de Clinger) : même résultat que `str::parse`.
+/// Le reste (`+`, exposant, `inf`, mantisse longue…) passe par `str::parse` ; un flottant
+/// valide est en ASCII, d'où le test ASCII au lieu de la validation UTF-8.
 fn arg_f64(s: &[u8]) -> Option<f64> {
-    core::str::from_utf8(s).ok()?.parse().ok().filter(|f: &f64| !f.is_nan())
+    if let Some(f) = arg_f64_fast(s) {
+        return Some(f);
+    }
+    if !s.is_ascii() {
+        return None;
+    }
+    // SAFETY : ASCII, donc UTF-8 valide.
+    unsafe { core::str::from_utf8_unchecked(s) }.parse().ok().filter(|f: &f64| !f.is_nan())
+}
+
+#[inline]
+fn arg_f64_fast(s: &[u8]) -> Option<f64> {
+    const POW10: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+        1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    let (neg, s) = match s.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, s),
+    };
+    // 19 chiffres au plus : pas de débordement de `u64`.
+    if s.is_empty() || s.len() > 19 {
+        return None;
+    }
+    let mut m = 0u64;
+    let mut frac: Option<usize> = None;
+    for (i, &b) in s.iter().enumerate() {
+        let d = b.wrapping_sub(b'0');
+        if d < 10 {
+            m = m * 10 + d as u64;
+        } else if b == b'.' && frac.is_none() && i > 0 && i + 1 < s.len() {
+            frac = Some(s.len() - i - 1);
+        } else {
+            return None;
+        }
+    }
+    let k = frac.unwrap_or(0);
+    if m > 1 << 53 || k > 22 {
+        return None;
+    }
+    let f = m as f64 / POW10[k];
+    Some(if neg { -f } else { f })
 }
 
 /// Offset de SETBIT / GETBIT : `0 ..= 2³² − 1`.
@@ -2175,6 +2222,51 @@ mod tests {
 
     fn invalid(d: &[u8]) -> bool {
         matches!(Cmd::parse(d), Parse::Invalid(_))
+    }
+
+    /// Chemin rapide d'`arg_f64` = `str::parse` au bit près (signe de zéro compris), sur
+    /// des formes construites et pseudo-aléatoires, y compris aux bornes 2⁵³ et 10²².
+    #[test]
+    fn arg_f64_fast_path_matches_parse() {
+        fn slow(s: &str) -> Option<u64> {
+            s.parse::<f64>().ok().filter(|f| !f.is_nan()).map(f64::to_bits)
+        }
+        let mut cases: Vec<String> = [
+            "0", "-0", "0.0", "-0.0", "1", "-1", "1.5", "007", "00.10", "123456", "3.14159",
+            "9007199254740992", "9007199254740993", "-9007199254740992", "1844674407370955161",
+            "9999999999999999999", "99999999999999999999", "0.1", "0.2", "0.3", "1.0000000000000000000001",
+            "0.0000000000000000000001", "0.00000000000000000000001", "1.", ".5", "-", "-.", "1..2",
+            "1.2.3", "+1", "1e5", "inf", "-inf", "nan", "", " 1", "1 ", "0x10", "12a",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let digits = 1 + (x % 19) as usize;
+            let mut s = String::new();
+            if x & (1 << 40) != 0 {
+                s.push('-');
+            }
+            let mut y = x >> 5;
+            for _ in 0..digits {
+                s.push((b'0' + (y % 10) as u8) as char);
+                y = y / 10 ^ (y << 3);
+            }
+            let dot = (x >> 50) as usize % (digits + 2);
+            if dot > 0 && dot < digits {
+                let at = s.len() - dot;
+                s.insert(at, '.');
+            }
+            cases.push(s);
+        }
+        for s in &cases {
+            assert_eq!(super::arg_f64(s.as_bytes()).map(f64::to_bits), slow(s), "{s:?}");
+        }
+        assert_eq!(super::arg_f64("é".as_bytes()), None);
     }
 
     /// Frontière des 16 places de `Cmd::parse` : 15 à 18 arguments, RESP et inline.
