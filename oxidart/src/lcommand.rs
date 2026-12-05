@@ -89,6 +89,21 @@ impl OxidArt {
         Ok(l.len())
     }
 
+    /// LPOP / RPOP sans compte : un élément, sans `Vec` (`None` : clé absente). Un `Vec`
+    /// d'un élément créait et détruisait un slab de sa classe à chaque appel (OPTIM_NOTES.md).
+    pub fn cmd_lpop_one(&mut self, key: &[u8], end: End) -> Result<Option<SharedByte>, RedisType> {
+        let Some(idx) = self.list_idx(key)? else { return Ok(None) };
+        let l = list_mut(idx);
+        let v = match end {
+            End::Left => l.pop_front(),
+            End::Right => l.pop_back(),
+        };
+        if l.is_empty() {
+            self.del(key);
+        }
+        Ok(v)
+    }
+
     /// LPOP / RPOP : jusqu'à `count` éléments (`None` : clé absente).
     pub fn cmd_lpop(&mut self, key: &[u8], end: End, count: u64) -> Result<Option<Vec<SharedByte>>, RedisType> {
         let Some(idx) = self.list_idx(key)? else { return Ok(None) };

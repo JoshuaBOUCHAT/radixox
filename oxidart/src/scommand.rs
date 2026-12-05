@@ -198,13 +198,17 @@ impl OxidArt {
                 SPOPResult::Multiple(Vec::new())
             });
         };
+        if count == 1 {
+            // un élément, sans `Vec` (un `Vec` d'un élément créait et détruisait un slab)
+            let v = set.pop(radixox_lib::rng::u64());
+            if set.len() == 0 {
+                self.del(key);
+            }
+            return Ok(SPOPResult::Single(v));
+        }
         let popped: Vec<SharedByte> = (0..count).map_while(|_| set.pop(radixox_lib::rng::u64())).collect();
         if set.len() == 0 {
             self.del(key);
-        }
-
-        if count == 1 {
-            return Ok(SPOPResult::Single(popped.into_iter().next()));
         }
         Ok(SPOPResult::Multiple(popped))
     }

@@ -26,13 +26,15 @@ pub fn cmd_lpush(art: &mut OxidArt, key: &[u8], vals: &[SharedByte], right: bool
 }
 
 pub fn cmd_lpop(art: &mut OxidArt, key: &[u8], right: bool, count: Option<u64>) -> Frame {
-    match art.cmd_lpop(key, end(right), count.unwrap_or(1)) {
-        Ok(None) if count.is_some() => Frame::NullArray,
-        Ok(None) => Frame::Null,
-        Ok(Some(mut v)) => match count {
-            None => v.pop().map_or(Frame::Null, Frame::BulkString),
-            Some(_) => Frame::Array(v.into_iter().map(Frame::BulkString).collect()),
-        },
+    let Some(count) = count else {
+        return match art.cmd_lpop_one(key, end(right)) {
+            Ok(v) => v.map_or(Frame::Null, Frame::BulkString),
+            Err(t) => wrongtype(t),
+        };
+    };
+    match art.cmd_lpop(key, end(right), count) {
+        Ok(None) => Frame::NullArray,
+        Ok(Some(v)) => Frame::Array(v.into_iter().map(Frame::BulkString).collect()),
         Err(t) => wrongtype(t),
     }
 }
@@ -114,12 +116,9 @@ pub fn cmd_lmove(art: &mut OxidArt, src: &[u8], dst: &[u8], from_right: bool, to
 /// (l'appelant parque la connexion).
 pub fn try_bpop(art: &mut OxidArt, keys: &[&[u8]], right: bool) -> Option<Frame> {
     for &k in keys {
-        match art.cmd_lpop(k, end(right), 1) {
-            Ok(Some(mut v)) if !v.is_empty() => {
-                return Some(Frame::Array(vec![
-                    Frame::BulkString(SharedByte::from_slice(k)),
-                    Frame::BulkString(v.pop().unwrap()),
-                ]));
+        match art.cmd_lpop_one(k, end(right)) {
+            Ok(Some(v)) => {
+                return Some(Frame::Array(vec![Frame::BulkString(SharedByte::from_slice(k)), Frame::BulkString(v)]));
             }
             Ok(_) => {}
             Err(t) => return Some(wrongtype(t)),

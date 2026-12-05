@@ -294,7 +294,7 @@ impl Serve<'_> {
                 let Some(w) = blocked.next_live(&k, list, self.outs) else { break };
                 match &w.kind {
                     Kind::Pop { right } => {
-                        let v = self.art.cmd_lpop(&k, end(*right), 1).ok().flatten().and_then(|mut v| v.pop()).expect("élément");
+                        let v = self.art.cmd_lpop_one(&k, end(*right)).ok().flatten().expect("élément");
                         self.log(&[if *right { b"RPOP" } else { b"LPOP" }, &k]);
                         self.answer(&w, |out| {
                             encode_array_len(out, 2);
