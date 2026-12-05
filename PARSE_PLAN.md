@@ -99,6 +99,49 @@ optimiser ici.
   `fuzz_commands_never_panic` sur plusieurs graines (`FUZZ_SEED=1..8 FUZZ_ITERS=30000`),
   `RADIXOX_TEST_BIN=$PWD/target/release/radixox-nostd cargo test -p radixox --test '*'`.
 
+## 4 bis. Contrainte de conception : MULTI / EXEC
+
+Le parseur doit être pensé pour les transactions (COMMANDS_PLAN.md §6 : sémantique de
+Redis à la lettre, `+QUEUED`, `-EXECABORT` sur erreur à la mise en file, pas d'annulation
+à l'exécution, un `EXEC` journalisé d'un bloc, et l'idée d'AMAC dans `EXEC`). Rien n'est
+implémenté. Ce que cela impose aux chantiers ci-dessous :
+
+1. **Deux usages du parse.** À la mise en file, Redis ne vérifie que le nom et l'arité
+   (et ACL / OOM) : une erreur à ce moment fait `-EXECABORT` à l'`EXEC`. Les erreurs de
+   syntaxe des arguments n'apparaissent qu'à l'exécution, dans la réponse de la commande.
+   Il faut donc une **validation légère** (nom → entrée de table → arité), sans construire
+   le `Cmd`, puis le parse complet à l'`EXEC`. Cela donne plus de valeur au hachage
+   parfait (§5.3) : son entrée de table porte l'arité et des drapeaux, en plus de la
+   fonction.
+2. **Les commandes en file survivent au tour.** Un `Cmd` emprunte le tampon de réception
+   (`'a`) : il ne peut pas rester en file (ARCHITECTURE §1.1, rien de daté ne survit au
+   tour). La file garde les **octets bruts** des frames, dans une mémoire déplaçable
+   (pool ou racines réservées d'oxidart, ROOTS_DESIGN.md ; pas de `Vec` à vie longue), et
+   l'`EXEC` les reparse. Le parseur doit donc accepter n'importe quel tampon contigu à lui
+   (pas seulement les morceaux de l'anneau). Le coût du parse compte alors deux fois par
+   commande d'une transaction.
+3. **L'`EXEC` est un lot.** Pour y appliquer AMAC, l'`EXEC` reparse toute la file dans un
+   tableau de commandes (comme `collect_frames`), puis `hint_keys`, descente et exécution
+   dans l'ordre, sans rendre la main entre deux séries (atomicité). §5.4 (écrire le `Cmd`
+   directement à sa place finale) doit servir aussi ce chemin : prévoir une API
+   `parse_into(tampon, emplacement)` commune à la fenêtre et à l'`EXEC`. Une file de plus
+   de `B` = 64 commandes se découpe en plusieurs séries ; les tableaux fixes de la fenêtre
+   AMAC (128 / 64 entrées) restent dimensionnés par série.
+4. **Drapeaux par commande**, à porter par la table du §5.3 plutôt qu'en `match`
+   dispersés : refusée dans `MULTI` (`MULTI` imbriqué, `WATCH`), bloquante (BLPOP & co
+   deviennent non bloquantes dans un `EXEC`, comme Redis), barrière (`stops_window`),
+   écriture (`write_weight`, refus sur réplica), réponse écrite par le cœur après la
+   fenêtre (`INFO`, `LASTSAVE`, `CONFIG` : dans un `EXEC`, leur réponse doit tomber à sa
+   place dans le tableau de réponses ; voir le bug corrigé par d0aaf58).
+5. **Le tampon de la file ne doit pas bouger pendant l'`EXEC`** (les `Cmd` l'empruntent) :
+   pas de GC ni de compactage du pool entre le reparse et la fin de l'exécution (c'est
+   déjà le cas tant que l'`EXEC` ne rend pas la main).
+
+**Effet sur l'ordre des chantiers** : 5.1 et 5.2 restent premiers (gain immédiat,
+indépendants des transactions). Pour 5.3, concevoir la table comme **le registre des
+commandes** (nom, arité min / max, drapeaux, fonction), et pas seulement comme un
+aiguillage : la validation à la mise en file en dépend. 5.4 doit produire `parse_into`.
+
 ## 5. Les chantiers, dans l'ordre
 
 Chaque chantier est autonome : mesurer (section 2), changer, mesurer, A/B en charge,
