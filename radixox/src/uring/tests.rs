@@ -2511,6 +2511,93 @@ fn huge_expire_on_self_val_does_not_panic() {
     assert!(got.ends_with("+OK\r\n:100\r\n"), "{got:?}");
 }
 
+/// Fuzz léger : commandes connues, arguments piégeux (entiers aux bornes, flottants
+/// spéciaux, options mélangées), clés partagées entre types et préfixes les unes des
+/// autres (self-vals). Aucune donnée client ne doit faire paniquer (`panic = "abort"` en
+/// release). `FUZZ_ITERS`, `FUZZ_SEED` pour une passe longue.
+#[test]
+fn fuzz_commands_never_panic() {
+    const SKIP: &[&str] = &[
+        "shutdown", "quit", "debug", "replicaof", "slaveof", "save", "bgsave", "bgrewriteaof", "config",
+        "subscribe", "unsubscribe", "blpop", "brpop", "brpoplpush", "blmove", "bzpopmin", "bzpopmax", "wait",
+        "client", "auth", "hello",
+    ];
+    const ARGS: &[&str] = &[
+        "0", "1", "-1", "2", "3", "10", "-10", "100", "65536", "9223372036854775807", "-9223372036854775808",
+        "18446744073709551615", "4294967296", "-4294967296", "1e308", "-1e308", "inf", "-inf", "+inf", "nan",
+        "1.5", "-0", "(1", "(inf", "[a", "(a", "-", "+", "*", "a", "b", "k", "k0", "k01", "", " ", "LIMIT",
+        "WITHSCORES", "EX", "PX", "EXAT", "PXAT", "NX", "XX", "GT", "LT", "CH", "INCR", "COUNT", "MATCH", "TYPE",
+        "BEFORE", "AFTER", "LEFT", "RIGHT", "REV", "BYSCORE", "BYLEX", "WEIGHTS", "AGGREGATE", "MIN", "MAX",
+        "SUM", "AND", "OR", "XOR", "NOT", "BIT", "BYTE", "RANK", "MAXLEN", "KEEPTTL", "GET", "PERSIST",
+        "NOVALUES", "WITHVALUES", "string", "hash", "zset", "list", "set",
+    ];
+    const KEYS: &[&str] = &["k", "k0", "k01", "k1", "kz", "a"];
+    let iters: usize = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+    let mut s: u64 = std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed);
+    let mut rnd = move |n: usize| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s % n as u64) as usize
+    };
+    let names: Vec<&str> = radixox_lib::cmd::COMMANDS
+        .iter()
+        .chain(radixox_lib::cmd::INTERNAL_COMMANDS[..2].iter())
+        .copied()
+        .filter(|c| !SKIP.contains(c))
+        .collect();
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let c = f.connect();
+    let mut batch = Vec::new();
+    let mut dump: Option<Vec<u8>> = std::env::var("FUZZ_DUMP").is_ok().then(Vec::new);
+    let mut replies = 0usize;
+    for i in 0..iters {
+        // horloge réaliste (à 0, une échéance `now + 0` vaudrait la marque de mort d'AMAC),
+        // qui avance : les TTL courts expirent en cours de route
+        f.wall = Some(1_800_000_000 + i as u64 / 64);
+        let name = names[rnd(names.len())];
+        let mut parts: Vec<&str> = vec![name];
+        if rnd(8) != 0 {
+            parts.push(KEYS[rnd(KEYS.len())]);
+        }
+        for _ in 0..rnd(7) {
+            parts.push(if rnd(4) == 0 { KEYS[rnd(KEYS.len())] } else { ARGS[rnd(ARGS.len())] });
+        }
+        let start = batch.len();
+        batch.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
+        for p in &parts {
+            batch.extend_from_slice(format!("${}\r\n{p}\r\n", p.len()).as_bytes());
+        }
+        if let Some(d) = dump.as_mut() {
+            d.extend_from_slice(&batch[start..]);
+            d.extend_from_slice(b"\n===\n");
+        }
+        // lots pipelinés (chemin AMAC compris), réponses vidées à chaque lot
+        if rnd(16) == 0 || i + 1 == iters {
+            if let Some(d) = dump.as_mut() {
+                d.extend_from_slice(b"#####\n");
+                std::fs::write(std::env::var("FUZZ_DUMP").unwrap(), &d).unwrap();
+            }
+            batch.extend_from_slice(b"PING\r\n");
+            if std::env::var("FUZZ_TRACE").is_ok() {
+                eprintln!("lot : {}", String::from_utf8_lossy(&batch).replace("\r\n", " "));
+            }
+            f.send(c, &batch);
+            let sent = std::mem::take(&mut batch);
+            f.settle();
+            let got = f.take(c);
+            replies += got.len();
+            assert!(
+                got.ends_with("+PONG\r\n"),
+                "itération {i} : connexion perdue ou réponse coupée\nenvoyé : {}\nreçu : {got:?}\nfermée : {:?}",
+                String::from_utf8_lossy(&sent).replace("\r\n", " "),
+                f.closed_with(c)
+            );
+        }
+    }
+    eprintln!("fuzz : {iters} commandes, {replies} octets de réponses");
+}
+
 /// Réponses dans l'ordre des commandes : INFO, LASTSAVE et CONFIG répondent depuis le cœur
 /// (`finish_frame`, après la fenêtre) ; les frames qui les suivent dans le même lot ne
 /// doivent pas répondre avant elles.
@@ -2523,5 +2610,35 @@ fn core_answered_commands_keep_pipeline_order() {
         f.settle();
         let got = f.take(c);
         assert!(got.starts_with(head) && got.ends_with("+PONG\r\n$-1\r\n"), "{cmd} : {got:?}");
+    }
+}
+
+/// Rejoue un fichier de `fuzz_commands_never_panic` (`FUZZ_DUMP`) : lots séparés par
+/// `#####`, commandes par `===`. Pour réduire un cas à la main ou par script.
+#[test]
+#[ignore]
+fn fuzz_replay() {
+    let Ok(path) = std::env::var("FUZZ_REPLAY") else { return };
+    let data = std::fs::read(path).unwrap();
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    f.wall = Some(1_800_000_000);
+    let c = f.connect();
+    for lot in data.split(|_| false).next().unwrap().split_inclusive(|&b| b == b'#') {
+        let lot: Vec<u8> = lot.iter().copied().filter(|&b| b != b'#').collect();
+        let mut raw = Vec::new();
+        for cmd in String::from_utf8_lossy(&lot).split("\n===\n") {
+            let cmd = cmd.trim_start_matches('\n');
+            if cmd.starts_with('*') {
+                raw.extend_from_slice(cmd.as_bytes());
+            }
+        }
+        if raw.is_empty() {
+            continue;
+        }
+        raw.extend_from_slice(b"PING\r\n");
+        f.send(c, &raw);
+        f.settle();
+        let got = f.take(c);
+        assert!(got.ends_with("+PONG\r\n"), "{got:?}");
     }
 }
