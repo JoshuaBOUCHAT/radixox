@@ -2331,3 +2331,45 @@ mod tests {
         }
     }
 }
+
+
+/// Micro-banc du parse + aiguillage seuls, à chaud (64 frames pipelinées, 200 000 tours) :
+/// `cargo test --release -p radixox-lib parse_dispatch_bench -- --ignored --nocapture`,
+/// `TMP_ONLY=GET` pour une seule commande. Mesure du 2026-12-05 : environ 150 cycles
+/// et 588 instructions par GET (OPTIM_NOTES.md §2 ter).
+#[cfg(test)]
+#[test]
+#[ignore]
+fn parse_dispatch_bench() {
+    use alloc::vec::Vec;
+    for (label, one) in [
+        ("GET", &b"*2\r\n$3\r\nGET\r\n$6\r\n123456\r\n"[..]),
+        ("SET", &b"*3\r\n$3\r\nSET\r\n$6\r\n123456\r\n$100\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n"[..]),
+        ("RPOP", &b"*2\r\n$4\r\nRPOP\r\n$7\r\nbiglist\r\n"[..]),
+        ("LPUSH", &b"*3\r\n$5\r\nLPUSH\r\n$7\r\nbiglist\r\n$100\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n"[..]),
+        ("ZADD", &b"*4\r\n$4\r\nZADD\r\n$4\r\nbigz\r\n$6\r\n123456\r\n$7\r\nm123456\r\n"[..]),
+    ] {
+        if std::env::var("TMP_ONLY").is_ok_and(|o| o != label) {
+            continue;
+        }
+        let buf: Vec<u8> = one.repeat(64);
+        let rounds = 200_000;
+        let t = std::time::Instant::now();
+        let mut n = 0usize;
+        for _ in 0..rounds {
+            let mut pos = 0;
+            while pos < buf.len() {
+                match Cmd::parse(core::hint::black_box(&buf[pos..])) {
+                    Parse::Done(c, k) => {
+                        core::hint::black_box(&c);
+                        pos += k;
+                        n += 1;
+                    }
+                    _ => panic!(),
+                }
+            }
+        }
+        let ns = t.elapsed().as_nanos() as f64 / n as f64;
+        std::println!("{label:6} {ns:5.1} ns/cmd ≈ {:.0} cycles à 5,3 GHz", ns * 5.3);
+    }
+}
