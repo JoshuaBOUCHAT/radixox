@@ -713,22 +713,18 @@ pub fn encode_mget(buf: &mut Vec<u8>, vals: &[Option<oxidart::krange::RangeVal<'
 
 /// Entier en bulk string (GET/MGET d'une valeur Int), sans allocation.
 pub fn encode_int_bulk(buf: &mut Vec<u8>, n: i64) {
-    let mut tmp = [0u8; 20];
-    let mut i = tmp.len();
-    let mut m = n.unsigned_abs();
-    loop {
-        i -= 1;
-        tmp[i] = b'0' + (m % 10) as u8;
-        m /= 10;
-        if m == 0 {
-            break;
-        }
-    }
+    // chiffres écrits en place (`write_usize`), sans tampon relu par `memcpy`
+    use radixox_lib::shared_frame::write_usize;
+    let m = n.unsigned_abs() as usize;
+    let len = m.checked_ilog10().map_or(1, |l| l as usize + 1) + (n < 0) as usize;
+    buf.push(b'$');
+    write_usize(buf, len);
+    buf.extend_from_slice(b"\r\n");
     if n < 0 {
-        i -= 1;
-        tmp[i] = b'-';
+        buf.push(b'-');
     }
-    radixox_lib::shared_frame::encode_bulk(buf, &tmp[i..]);
+    write_usize(buf, m);
+    buf.extend_from_slice(b"\r\n");
 }
 
 pub fn resp_pong(msg: Option<&[u8]>) -> Frame {

@@ -78,19 +78,29 @@ fn digits_in(mut n: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn write_usize(dst: &mut Vec<u8>, mut n: usize) {
-    if n == 0 {
-        dst.push(b'0');
-        return;
+/// Décimal de `n`, écrit directement dans la place libre de `dst`, des unités vers la
+/// gauche. Pas de tampon intermédiaire : des chiffres écrits octet par octet puis relus par
+/// `memcpy` en mots de 2 à 8 octets faisaient échouer le transfert store→load (le
+/// chargement attend que les écritures aboutissent ; ~70 cycles par commande sur
+/// LPUSH/RPOP, mesuré le 2026-12-05, OPTIM_NOTES.md).
+pub fn write_usize(dst: &mut Vec<u8>, mut n: usize) {
+    let len = n.checked_ilog10().map_or(1, |l| l as usize + 1);
+    dst.reserve(len);
+    let at = dst.len();
+    // SAFETY: `len` octets réservés après `at`, tous écrits avant `set_len`.
+    unsafe {
+        let p = dst.as_mut_ptr().add(at);
+        let mut i = len;
+        loop {
+            i -= 1;
+            *p.add(i) = b'0' + (n % 10) as u8;
+            n /= 10;
+            if i == 0 {
+                break;
+            }
+        }
+        dst.set_len(at + len);
     }
-    let mut buf = [0u8; 20];
-    let mut i = 20usize;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    dst.extend_from_slice(&buf[i..]);
 }
 
 #[inline]
@@ -163,4 +173,23 @@ pub fn encode_bulk(dst: &mut Vec<u8>, bytes: &[u8]) {
     dst.extend_from_slice(b"\r\n");
     dst.extend_from_slice(bytes);
     dst.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod digits_tests {
+    use super::*;
+    use alloc::{format, vec::Vec};
+
+    /// `write_usize` écrit en place, sans tampon : même texte que `format!`.
+    #[test]
+    fn write_usize_matches_format() {
+        for n in [0usize, 1, 9, 10, 11, 99, 100, 101, 999_999, 1_000_000, 12_345_678_901, usize::MAX - 1, usize::MAX] {
+            let mut v: Vec<u8> = b"x".to_vec();
+            write_usize(&mut v, n);
+            assert_eq!(v, format!("x{n}").into_bytes(), "{n}");
+        }
+        let mut v = Vec::new();
+        write_i64(&mut v, i64::MIN);
+        assert_eq!(v, format!("{}", i64::MIN).into_bytes());
+    }
 }
