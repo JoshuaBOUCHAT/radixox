@@ -1234,6 +1234,15 @@ autre commande (code : en-tête du moteur dans `oxidart/src/prefetch_batch.rs`) 
   `with_hint(key, hint, f)` fait partir de l'indice toute recherche de `key` par
   `live_loc` pendant `f` (le champ, lui, fait sa propre descente valart). Une suppression
   qui changerait la forme dans une fenêtre déclenche le `debug_assert` de `normalize`.
+- **État de la fenêtre en tableaux fixes** (`WindowState` dans `OxidArt`, 2026-12-05) : une
+  seule fenêtre ouverte à la fois, donc ni `Vec` ni allocation ; `touched` et `dead` à 128
+  entrées (64 clés indicées par série, une clé notée au plus deux fois), `moved` et
+  `reprefixed` à 64, environ 2,5 Kio ; `end_window` trie ses nœuds dans le tableau de
+  `touched`. Débordement : repli correct sans mémoire (`touched_all` : chaque indice
+  redescend ; `moved_all` ; `reprefixed_all` : insertion depuis la racine ; valeur morte
+  non notée laissée expirée), test `amac_window_overflow_falls_back`. Avant, les `Vec`
+  créaient et détruisaient des slabs de 16, 32 et 128 o à chaque série ; mesures dans
+  `OPTIM_NOTES.md` §2.
 - Filet : `debug_assert` de chaque indice contre `locate` ; différentiel oxidart
   (`amac_matches_plain_tree`, 15 opérations contre l'arbre sans indice, avec expirations) ;
   différentiel serveur (`radixox/tests/amac.rs` : mêmes pipelines aléatoires à un serveur

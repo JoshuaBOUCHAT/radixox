@@ -316,33 +316,148 @@ pub struct AmacStats {
     pub redescents: u64,
 }
 
-/// État d'une fenêtre ouverte (voir l'en-tête du moteur).
-#[derive(Default)]
+/// Capacité des listes de clés de la fenêtre (`touched`, `dead`) : une série porte au plus
+/// 64 clés indicées (`B` de `radixox::uring::core::window`), et une clé peut y être notée
+/// deux fois (expirée retirée, puis recréée).
+const W_KEYS: usize = 128;
+/// Capacité des listes de nœuds (`moved`, `reprefixed`) : au plus un `split_leaf` ou un
+/// `split_child` par insertion.
+const W_SPLITS: usize = 64;
+
+/// État de la fenêtre AMAC (voir l'en-tête du moteur). Une seule fenêtre est ouverte à la
+/// fois (mono-thread) : tableaux fixes dans `OxidArt`, réutilisés de fenêtre en fenêtre,
+/// sans allocation. Une liste pleine a un repli correct sans mémoire de plus (drapeaux
+/// `*_all`, valeur morte laissée expirée) : jamais de panique.
 pub(crate) struct WindowState {
-    /// Valeurs mortes (expirées) dont le retrait changerait la forme.
-    dead: Vec<Loc>,
-    /// Empreintes des clés ajoutées ou retirées dans la fenêtre.
-    touched: Vec<u64>,
-    /// Nœuds dont une feuille est partie dans un nouveau nœud (`split_leaf`).
-    moved: Vec<u32>,
-    /// Nœuds dont le préfixe a été coupé (`split_child`) : un point
-    /// d'insertion sur eux ne vaut plus (la clé n'y passe plus à ce rang).
-    reprefixed: Vec<u32>,
+    open: bool,
+    /// `touched` a débordé : toute clé est vue touchée (chaque indice redescend).
+    touched_all: bool,
+    /// `moved` a débordé : toute feuille a pu bouger.
+    moved_all: bool,
+    /// `reprefixed` a débordé : aucun point d'insertion n'est repris.
+    reprefixed_all: bool,
+    /// `dead` a débordé : une valeur morte reste dans l'arbre, expirée (donc absente),
+    /// pour l'expiration paresseuse ou l'évicteur TTL.
+    dead_lost: bool,
+    n_touched: u8,
+    n_dead: u8,
+    n_moved: u8,
+    n_reprefixed: u8,
     /// Clé et indice de [`OxidArt::with_hint`] en cours.
     scoped: Option<(*const u8, usize, Hint)>,
+    /// Empreintes des clés ajoutées ou retirées dans la fenêtre. Sert aussi de tampon de
+    /// tri à `end_window` (`profondeur << 32 | nœud`), une fois la fenêtre fermée.
+    touched: [u64; W_KEYS],
+    /// Valeurs mortes (expirées) dont le retrait changerait la forme.
+    dead: [Loc; W_KEYS],
+    /// Nœuds dont une feuille est partie dans un nouveau nœud (`split_leaf`).
+    moved: [u32; W_SPLITS],
+    /// Nœuds dont le préfixe a été coupé (`split_child`) : un point d'insertion sur eux ne
+    /// vaut plus (la clé n'y passe plus à ce rang).
+    reprefixed: [u32; W_SPLITS],
 }
 
 impl WindowState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            open: false,
+            touched_all: false,
+            moved_all: false,
+            reprefixed_all: false,
+            dead_lost: false,
+            n_touched: 0,
+            n_dead: 0,
+            n_moved: 0,
+            n_reprefixed: 0,
+            scoped: None,
+            touched: [0; W_KEYS],
+            dead: [Loc { node: 0, slot: Slot::SelfVal }; W_KEYS],
+            moved: [0; W_SPLITS],
+            reprefixed: [0; W_SPLITS],
+        }
+    }
+
+    /// Une fenêtre est ouverte.
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Ouvre : compteurs et drapeaux à zéro, tableaux laissés tels quels.
+    #[inline]
+    fn open(&mut self) {
+        debug_assert!(!self.open);
+        self.open = true;
+        self.touched_all = false;
+        self.moved_all = false;
+        self.reprefixed_all = false;
+        self.dead_lost = false;
+        self.n_touched = 0;
+        self.n_dead = 0;
+        self.n_moved = 0;
+        self.n_reprefixed = 0;
+        self.scoped = None;
+    }
+
+    #[inline]
+    fn push_touched(&mut self, tag: u64) {
+        let n = self.n_touched as usize;
+        if n < W_KEYS {
+            self.touched[n] = tag;
+            self.n_touched += 1;
+        } else {
+            self.touched_all = true;
+        }
+    }
+
+    #[inline]
+    fn is_touched(&self, tag: u64) -> bool {
+        self.touched_all || self.touched[..self.n_touched as usize].contains(&tag)
+    }
+
+    #[inline]
+    fn push_dead(&mut self, loc: Loc) {
+        let n = self.n_dead as usize;
+        if n < W_KEYS {
+            self.dead[n] = loc;
+            self.n_dead += 1;
+        } else {
+            self.dead_lost = true;
+        }
+    }
+
+    #[inline]
+    fn is_moved(&self, node: u32) -> bool {
+        self.moved_all || self.moved[..self.n_moved as usize].contains(&node)
+    }
+
+    #[inline]
+    fn is_reprefixed(&self, node: u32) -> bool {
+        self.reprefixed_all || self.reprefixed[..self.n_reprefixed as usize].contains(&node)
+    }
+
     /// `split_child` a raccourci le préfixe de `idx`.
     pub(crate) fn prefix_cut(&mut self, idx: u32) {
-        self.reprefixed.push(idx);
+        let n = self.n_reprefixed as usize;
+        if n < W_SPLITS {
+            self.reprefixed[n] = idx;
+            self.n_reprefixed += 1;
+        } else {
+            self.reprefixed_all = true;
+        }
     }
 
     /// `split_leaf` a déplacé la feuille `from` en `to` : seul déplacement de
     /// valeur possible dans une fenêtre.
     pub(crate) fn leaf_moved(&mut self, from: Loc, to: Loc) {
-        self.moved.push(from.node);
-        for d in &mut self.dead {
+        let n = self.n_moved as usize;
+        if n < W_SPLITS {
+            self.moved[n] = from.node;
+            self.n_moved += 1;
+        } else {
+            self.moved_all = true;
+        }
+        for d in &mut self.dead[..self.n_dead as usize] {
             if *d == from {
                 *d = to;
             }
@@ -527,15 +642,15 @@ impl OxidArt {
     }
 
     /// Phase 2 : ouvre la fenêtre (voir l'en-tête du moteur).
+    #[inline]
     pub fn begin_window(&mut self) {
-        debug_assert!(self.window.is_none());
-        self.window = Some(WindowState::default());
+        self.window.open();
     }
 
     /// Une fenêtre est ouverte.
     #[inline]
     pub fn in_window(&self) -> bool {
-        self.window.is_some()
+        self.window.open
     }
 
     /// Ferme la fenêtre : retire les valeurs mortes encore expirées (une
@@ -546,8 +661,14 @@ impl OxidArt {
     /// aucune valeur en attente ne bouge. Le garde-fou `is_occupied` ne devrait
     /// jamais servir ; on ne retire de toute façon qu'une valeur expirée.
     pub fn end_window(&mut self) {
-        let Some(mut w) = self.window.take() else { return };
-        if w.dead.is_empty() {
+        if !self.window.open {
+            return;
+        }
+        // fermée d'abord : `take_loc` et `normalize` travaillent hors fenêtre
+        self.window.open = false;
+        self.window.scoped = None;
+        let n = self.window.n_dead as usize;
+        if n == 0 {
             return;
         }
         let depth = |art: &OxidArt, mut x: u32| {
@@ -558,15 +679,32 @@ impl OxidArt {
             }
             d
         };
-        let mut order: Vec<(u32, u32)> = w.dead.iter().map(|l| (depth(self, l.node), l.node)).collect();
-        order.sort_unstable();
-        order.dedup();
-        for (_, x) in order {
+        // nœuds par profondeur croissante, sans doublon, dans le tampon de `touched`
+        // (inutile une fois la fenêtre fermée)
+        for i in 0..n {
+            let x = self.window.dead[i].node;
+            self.window.touched[i] = (depth(self, x) as u64) << 32 | x as u64;
+        }
+        let keys = &mut self.window.touched[..n];
+        keys.sort_unstable();
+        let mut m = 0;
+        for i in 0..n {
+            if m == 0 || keys[i] != keys[m - 1] {
+                keys[m] = keys[i];
+                m += 1;
+            }
+        }
+        for j in 0..m {
+            let x = self.window.touched[j] as u32;
             if !self.map.is_occupied(x) {
                 continue;
             }
             let mut took = false;
-            for loc in w.dead.iter_mut().filter(|l| l.node == x) {
+            for i in 0..n {
+                let loc = self.window.dead[i];
+                if loc.node != x {
+                    continue;
+                }
                 let node = self.node(x);
                 let exp = match loc.slot {
                     Slot::SelfVal if node.has_val() => node.exp_and_radix.exp(),
@@ -577,7 +715,7 @@ impl OxidArt {
                     Slot::SelfVal => continue,
                 };
                 if is_expired(exp, self.now) {
-                    drop(self.take_loc(*loc));
+                    drop(self.take_loc(loc));
                     took = true;
                 }
             }
@@ -586,7 +724,9 @@ impl OxidArt {
             }
         }
         #[cfg(debug_assertions)]
-        self.assert_no_dead();
+        if !self.window.dead_lost {
+            self.assert_no_dead();
+        }
     }
 
     /// Debug : aucune valeur marquée morte (`exp = 0`) ne reste dans l'arbre.
@@ -613,24 +753,26 @@ impl OxidArt {
         if !is_expired(self.loc_value(loc).2, self.now) {
             self.set_loc_exp(loc, Some(0));
         }
-        self.window.as_mut().expect("fenêtre ouverte").dead.push(loc);
+        debug_assert!(self.window.open, "remove_in_window hors fenêtre");
+        self.window.push_dead(loc);
     }
 
     /// Note que la présence de `key` a changé (ajout, suppression) ou que son
     /// indice n'a pas servi.
     #[inline]
     pub(crate) fn touch(&mut self, key: &[u8]) {
-        if let Some(w) = &mut self.window {
-            w.touched.push(key_tag(key));
+        if self.window.open {
+            self.window.push_touched(key_tag(key));
         }
     }
 
     /// `Some(emplacement ou absence)` si l'indice est encore valable.
     fn resolve(&mut self, key: &[u8], hint: Hint) -> Option<Option<Loc>> {
-        let w = self.window.as_ref().expect("indice AMAC hors fenêtre");
-        let touched = !w.touched.is_empty() && w.touched.contains(&key_tag(key));
+        let w = &self.window;
+        debug_assert!(w.open, "indice AMAC hors fenêtre");
+        let touched = (w.n_touched != 0 || w.touched_all) && w.is_touched(key_tag(key));
         let loc = is_hit(hint.found).then(|| decode(hint.found));
-        let moved = matches!(loc, Some(Loc { node, slot: Slot::Leaf(_) }) if w.moved.contains(&node));
+        let moved = matches!(loc, Some(Loc { node, slot: Slot::Leaf(_) }) if w.is_moved(node));
         if touched || moved {
             self.amac_stats.redescents += 1;
             return None;
@@ -648,8 +790,8 @@ impl OxidArt {
             return None;
         }
         let idx = (hint.found >> 16) as u32;
-        let w = self.window.as_ref().expect("indice AMAC hors fenêtre");
-        (!w.reprefixed.contains(&idx)).then_some((idx, (hint.found & 0xFFFF) as usize))
+        debug_assert!(self.window.open, "indice AMAC hors fenêtre");
+        (!self.window.is_reprefixed(idx)).then_some((idx, (hint.found & 0xFFFF) as usize))
     }
 
     /// Emplacement de `key`, expirée ou non : l'indice s'il vaut encore,
@@ -679,20 +821,19 @@ impl OxidArt {
     /// par `remove_in_window`) ; une suppression qui changerait la forme
     /// déclenche le `debug_assert` de `normalize`.
     pub fn with_hint<R>(&mut self, key: &[u8], hint: Hint, f: impl FnOnce(&mut OxidArt) -> R) -> R {
-        let w = self.window.as_mut().expect("with_hint hors fenêtre");
-        debug_assert!(w.scoped.is_none());
-        w.scoped = Some((key.as_ptr(), key.len(), hint));
+        debug_assert!(self.window.open, "with_hint hors fenêtre");
+        debug_assert!(self.window.scoped.is_none());
+        self.window.scoped = Some((key.as_ptr(), key.len(), hint));
         let r = f(self);
-        if let Some(w) = &mut self.window {
-            w.scoped = None;
-        }
+        self.window.scoped = None;
         r
     }
 
     /// L'indice de [`with_hint`](Self::with_hint), si `key` est sa clé.
     #[inline]
     pub(crate) fn scoped_hint(&self, key: &[u8]) -> Option<Hint> {
-        let (ptr, len, hint) = self.window.as_ref()?.scoped?;
+        // `scoped` n'est posé que fenêtre ouverte, pendant `with_hint`
+        let (ptr, len, hint) = self.window.scoped?;
         // SAFETY: `with_hint` emprunte la clé pendant tout `f`, seul moment où
         // `scoped` est posé.
         (len == key.len() && unsafe { core::slice::from_raw_parts(ptr, len) } == key).then_some(hint)
@@ -1053,6 +1194,83 @@ mod tests {
     /// suppressions et expirations en pleine fenêtre), 1 à 64 voies. Les
     /// indices utilisés sont vérifiés dans `resolve` ; l'arbre est canonique
     /// après chaque fenêtre.
+    /// Listes de la fenêtre saturées (tableaux fixes, W_KEYS / W_SPLITS) : replis sans
+    /// mémoire de plus, mêmes réponses que sans indice.
+    #[test]
+    fn amac_window_overflow_falls_back() {
+        use super::{PREFETCH_BATCH, W_KEYS, W_SPLITS};
+        let mut a = OxidArt::new();
+        let mut b = OxidArt::new();
+        a.set_now(1000);
+        b.set_now(1000);
+        // paires `p{i}:x` / `p{i}:y` : un nœud à deux feuilles chacune, la suppression
+        // d'une d'elles est mise en attente (dead) ; `r{i}:abcd…` : préfixe long à couper
+        let n = W_KEYS + 40;
+        for i in 0..n {
+            for k in [format!("p{i}:x"), format!("p{i}:y"), format!("r{i}:abcdefgh1"), format!("r{i}:abcdefgh2")] {
+                a.set_cond(k.as_bytes(), None, val("v"), None);
+                b.set_cond(k.as_bytes(), None, val("v"), None);
+            }
+            // une feuille seule à suffixe : la clé voisine la fera descendre (split_leaf)
+            for k in [format!("q{i}:leaf")] {
+                a.set_cond(k.as_bytes(), None, val("v"), None);
+                b.set_cond(k.as_bytes(), None, val("v"), None);
+            }
+        }
+        // ops : (0 = DEL, 1 = SET, 2 = GET)
+        let mut ops: Vec<(u8, String)> = Vec::new();
+        for i in 0..n {
+            ops.push((0, format!("p{i}:x")));
+            ops.push((1, format!("q{i}:lex")));
+            ops.push((1, format!("r{i}:abcZ")));
+        }
+        for i in 0..n {
+            for k in [format!("p{i}:x"), format!("p{i}:y"), format!("q{i}:leaf"), format!("q{i}:lex"), format!("r{i}:abcdefgh1"), format!("r{i}:abcZ")] {
+                ops.push((2, k));
+            }
+        }
+        for chunk in ops.chunks(PREFETCH_BATCH * 8) {
+            let keys: Vec<&[u8]> = chunk.iter().map(|(_, k)| k.as_bytes()).collect();
+            let mut hints = vec![super::Hint::NONE; keys.len()];
+            for (ks, hs) in keys.chunks(PREFETCH_BATCH).zip(hints.chunks_mut(PREFETCH_BATCH)) {
+                a.amac_descend(ks, 16, hs);
+            }
+            a.begin_window();
+            let got: Vec<String> = chunk
+                .iter()
+                .zip(&hints)
+                .map(|((op, k), &h)| match op {
+                    0 => format!("{}", a.del_hinted(k.as_bytes(), h)),
+                    1 => format!("{}", a.set_cond_hinted(k.as_bytes(), None, val("w"), None, h)),
+                    _ => format!("{:?}", a.clone_get_for_test(k.as_bytes())),
+                })
+                .collect();
+            let w = &a.window;
+            let saturated = (w.touched_all, w.moved_all, w.reprefixed_all, w.dead_lost);
+            a.end_window();
+            let want: Vec<String> = chunk
+                .iter()
+                .map(|(op, k)| match op {
+                    0 => format!("{}", b.del(k.as_bytes())),
+                    1 => format!("{}", b.set_cond(k.as_bytes(), None, val("w"), None)),
+                    _ => format!("{:?}", b.clone_get_for_test(k.as_bytes())),
+                })
+                .collect();
+            assert_eq!(got, want, "saturation {saturated:?}");
+            if chunk[0].0 != 2 {
+                assert_eq!(saturated, (true, true, true, true), "le test doit saturer chaque liste");
+            }
+        }
+        let _ = W_SPLITS;
+        a.assert_canonical();
+        // valeurs mortes perdues : expirées, absentes ; le reste identique
+        for i in 0..n {
+            for k in [format!("p{i}:x"), format!("p{i}:y"), format!("q{i}:lex"), format!("r{i}:abcZ")] {
+                assert_eq!(a.clone_get_for_test(k.as_bytes()), b.clone_get_for_test(k.as_bytes()), "{k}");
+            }
+        }
+    }
+
     #[test]
     fn amac_matches_plain_tree() {
         use rand::{Rng, SeedableRng, rngs::StdRng};

@@ -72,7 +72,7 @@ impl OxidArt {
             return false;
         }
         if passed {
-            if self.window.is_some() {
+            if self.window.is_open() {
                 self.remove_in_window(loc);
                 self.touch(key);
             } else {
@@ -110,7 +110,7 @@ impl OxidArt {
         let loc = if nx { self.live_loc(src).expect("src vivante") } else { loc };
         // Jamais dans une fenêtre AMAC (RENAME n'a pas de chemin à indice) : la
         // suppression peut changer la forme.
-        debug_assert!(self.window.is_none());
+        debug_assert!(!self.window.is_open());
         let exp = self.loc_value(loc).2;
         let raw = self.remove_loc(loc);
         self.set_raw(dst, raw, exp, None);

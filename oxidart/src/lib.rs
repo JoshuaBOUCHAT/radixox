@@ -189,7 +189,7 @@ pub struct OxidArt {
     flushes: u64,
     /// Fenêtre AMAC ouverte ([`begin_window`](Self::begin_window)) : aucun
     /// nœud n'est libéré ni fusionné ; voir `prefetch_batch::WindowState`.
-    pub(crate) window: Option<prefetch_batch::WindowState>,
+    pub(crate) window: prefetch_batch::WindowState,
     /// Compteurs du moteur AMAC (prototype).
     pub amac_stats: AmacStats,
     /// Curseur de l'évicteur TTL : prochain slot à examiner dans le bitmap tagué.
@@ -375,7 +375,7 @@ impl OxidArt {
             save: OxidSave::default(),
             key_count: 0,
             flushes: 0,
-            window: None,
+            window: prefetch_batch::WindowState::new(),
             amac_stats: AmacStats::default(),
             evict_cursor: 0,
             mem_cursor: 0,
@@ -800,7 +800,7 @@ impl OxidArt {
         if self.is_saving() {
             return;
         }
-        if self.window.is_some() {
+        if self.window.is_open() {
             self.remove_in_window(loc);
             self.touch(key);
         } else {
@@ -1075,8 +1075,8 @@ impl OxidArt {
         let done = self.node_mut(idx).set_child_idx(r, n_idx);
         debug_assert!(done);
         self.retag(idx, before);
-        if let Some(w) = &mut self.window {
-            w.leaf_moved(Loc { node: idx, slot: Slot::Leaf(r) }, Loc { node: n_idx, slot: old_slot });
+        if self.window.is_open() {
+            self.window.leaf_moved(Loc { node: idx, slot: Slot::Leaf(r) }, Loc { node: n_idx, slot: old_slot });
         }
     }
 
@@ -1091,8 +1091,8 @@ impl OxidArt {
         place(&mut n, rest, common, raw, exp);
         let n_idx = self.insert_node(n);
         self.node_mut(c).prefix.drop_front(common + 1);
-        if let Some(w) = &mut self.window {
-            w.prefix_cut(c);
+        if self.window.is_open() {
+            self.window.prefix_cut(c);
         }
         self.set_parent(c, n_idx, cp[common]);
         let done = self.node_mut(idx).set_child_idx(r, n_idx);
@@ -1156,7 +1156,7 @@ impl OxidArt {
             return false;
         };
         let live = !expired(exp, self.now);
-        if self.window.is_some() {
+        if self.window.is_open() {
             // fenêtre AMAC : sans changer la forme
             self.remove_in_window(loc);
             self.touch(key);
@@ -1204,7 +1204,7 @@ impl OxidArt {
     /// suppression, en remontant par les `parent_idx` si le parent perd une
     /// entrée.
     pub(crate) fn normalize(&mut self, mut x: u32) {
-        debug_assert!(self.window.is_none(), "normalize dans une fenêtre AMAC : la forme ne doit pas changer");
+        debug_assert!(!self.window.is_open(), "normalize dans une fenêtre AMAC : la forme ne doit pas changer");
         while x != self.root_idx {
             let node = self.node(x);
             let (len, has_val) = (node.len(), node.has_val());
@@ -1639,7 +1639,7 @@ impl OxidArt {
         on_key: &mut impl FnMut(&[u8]),
     ) -> EvictStep {
         let mut st = EvictStep::default();
-        if self.is_saving() || self.window.is_some() {
+        if self.is_saving() || self.window.is_open() {
             return st;
         }
         let next = |a: &Self, at: u32| if volatile { a.map.next_tagged(at) } else { a.map.next_occupied(at) };
