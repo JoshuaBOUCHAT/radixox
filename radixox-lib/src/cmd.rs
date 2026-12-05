@@ -618,7 +618,38 @@ enum Header {
 /// Entier décimal d'en-tête terminé par `\r\n`. Débordement → `Invalid` : sans ce
 /// contrôle (release = arithmétique modulaire), `$18446744073709551615`
 /// faisait passer le test de longueur puis paniquer le découpage.
+///
+/// Chemin rapide pour `D\r\n`, `DD\r\n` et `DDD\r\n` (PARSE_PLAN.md §5.1) : une lecture
+/// bornée de 4 ou 5 octets, sans multiplication contrôlée. Tout le reste (4 chiffres et
+/// plus, `-1`, frame coupée, octet invalide) passe par `header_slow`, qui fait référence.
+/// Comme lui, les zéros de tête sont acceptés (`$03`).
+#[inline]
 fn header(d: &[u8], pos: &mut usize) -> Header {
+    let p = *pos;
+    if let Some(&[b0, b1, b2, b3]) = d.get(p..p + 4) {
+        let (x0, x1, x2) = (b0.wrapping_sub(b'0'), b1.wrapping_sub(b'0'), b2.wrapping_sub(b'0'));
+        if x0 < 10 {
+            if b1 == b'\r' && b2 == b'\n' {
+                *pos = p + 3;
+                return Header::Num(x0 as usize);
+            }
+            if x1 < 10 {
+                if b2 == b'\r' && b3 == b'\n' {
+                    *pos = p + 4;
+                    return Header::Num(x0 as usize * 10 + x1 as usize);
+                }
+                if x2 < 10 && b3 == b'\r' && d.get(p + 4) == Some(&b'\n') {
+                    *pos = p + 5;
+                    return Header::Num(x0 as usize * 100 + x1 as usize * 10 + x2 as usize);
+                }
+            }
+        }
+    }
+    header_slow(d, pos)
+}
+
+#[inline(never)]
+fn header_slow(d: &[u8], pos: &mut usize) -> Header {
     let mut p = *pos;
     let neg = d.get(p) == Some(&b'-');
     if neg {
@@ -2121,6 +2152,37 @@ mod tests {
 
     fn invalid(d: &[u8]) -> bool {
         matches!(Cmd::parse(d), Parse::Invalid(_))
+    }
+
+    /// Chemin rapide de `header` = `header_slow` sur toutes les suites de 0 à 6 octets
+    /// tirés de `0 1 9 \r \n - x` (frames coupées, zéros de tête, négatifs, CRLF mal placé).
+    #[test]
+    fn header_fast_path_matches_slow() {
+        use super::{Header, header, header_slow};
+        fn key(h: Header, p: usize) -> (u8, usize, usize) {
+            match h {
+                Header::Num(n) => (0, n, p),
+                Header::Neg => (1, 0, p),
+                Header::Incomplete => (2, 0, 0),
+                Header::Invalid => (3, 0, 0),
+            }
+        }
+        const ALPHA: &[u8] = b"019\r\n-x";
+        let mut buf = [0u8; 6];
+        for len in 0..=6usize {
+            let total = ALPHA.len().pow(len as u32);
+            for mut code in 0..total {
+                for b in buf[..len].iter_mut() {
+                    *b = ALPHA[code % ALPHA.len()];
+                    code /= ALPHA.len();
+                }
+                let d = &buf[..len];
+                let (mut p1, mut p2) = (0, 0);
+                let a = key(header(d, &mut p1), p1);
+                let b = key(header_slow(d, &mut p2), p2);
+                assert_eq!(a, b, "{:?}", d.escape_ascii().to_string());
+            }
+        }
     }
 
     fn incomplete(d: &[u8]) -> bool {
