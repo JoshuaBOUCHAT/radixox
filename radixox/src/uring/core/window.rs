@@ -453,6 +453,13 @@ impl<'f> Amac<'f> {
         k < self.run_end
     }
 
+    /// Fin anticipée de la série en cours après la frame `k` (fenêtre déjà fermée) : la
+    /// frame suivante, si elle est dans la série, en ouvre une nouvelle et redescend.
+    #[inline]
+    fn cut(&mut self, k: usize) {
+        self.run_end = k + 1;
+    }
+
     /// Phase 1 bis : les champs de Hash / membres de Set de la série `k..run_end`, dans
     /// un trie valart.
     fn descend_fields(&self, art: &mut OxidArt, k: usize, lanes: usize) {
@@ -526,7 +533,15 @@ impl Exec<'_> {
             let Some(Item { cmd, raw, end, .. }) = drain.next() else { unreachable!() };
             if !out.parked(slot) {
                 let at = At { slot, raw, end };
-                if hinted {
+                if hinted && self.watched_producer(&cmd) {
+                    // Un bloqué s'est inscrit sur sa clé plus tôt dans la fenêtre, après le
+                    // plan des séries : chemin normal (qui le sert), fenêtre fermée ; la
+                    // suite de la série redescend (ses indices ne valent plus après
+                    // `end_window`).
+                    self.art.end_window();
+                    amac.cut(k);
+                    self.exec_normal(at, cmd, gate, out);
+                } else if hinted {
                     self.exec_hinted(at, cmd, &amac, k, gate, out);
                 } else if !out.aof_stopped(slot) {
                     self.exec_normal(at, cmd, gate, out);
@@ -537,6 +552,12 @@ impl Exec<'_> {
         if self.art.in_window() {
             self.art.end_window();
         }
+    }
+
+    /// La commande produit sur une clé attendue par un client bloqué.
+    #[inline]
+    fn watched_producer(&self, cmd: &Cmd<'_>) -> bool {
+        !self.blocked.is_empty() && produced_key(cmd).is_some_and(|k| self.blocked.watched(k))
     }
 
     /// Les frames hors série : un préchargement groupé de leur clé principale.

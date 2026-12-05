@@ -2444,3 +2444,34 @@ fn online_replica_too_slow_is_dropped() {
     assert_eq!(online(&mut pair), "0", "200 Ko en attente : trop lent");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Réveil d'un bloqué par un producteur sur le chemin AMAC : BLPOP inscrit en début de
+/// fenêtre, puis LPUSH de la même clé dans une série (avec le GET qui suit). Le plan des
+/// séries est fait avant l'inscription : le LPUSH doit quand même servir le bloqué.
+#[test]
+fn producer_in_amac_run_wakes_waiter_blocked_in_same_window() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let a = f.connect();
+    let b = f.connect();
+    let c = f.connect();
+    f.send(a, b"BLPOP q 0\r\n");
+    f.send(b, b"LPUSH q x\r\n");
+    f.send(c, b"GET zz\r\n");
+    f.settle();
+    assert_eq!(f.take(b), ":1\r\n");
+    assert_eq!(f.take(c), "$-1\r\n");
+    assert_eq!(f.take(a), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n", "BLPOP servi par le LPUSH de la même fenêtre");
+}
+
+/// Mode abonné entré dans la fenêtre : les commandes qui suivent le SUBSCRIBE dans le
+/// même lot sont refusées, chemin AMAC compris (le plan des séries précède le SUBSCRIBE).
+#[test]
+fn subscribe_then_amac_run_in_same_window_is_refused() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let c = f.connect();
+    f.send(c, b"SET a 1\r\nSUBSCRIBE ch\r\nGET a\r\nGET a\r\nSET a 2\r\n");
+    f.settle();
+    let got = f.take(c);
+    assert!(!got.contains("$1\r\n1\r\n"), "GET exécuté en mode abonné : {got:?}");
+    assert_eq!(got.matches("ERR only").count(), 3, "{got:?}");
+}

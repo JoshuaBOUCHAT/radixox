@@ -1216,6 +1216,12 @@ autre commande (code : en-tête du moteur dans `oxidart/src/prefetch_batch.rs`) 
   frame, avec ou sans indice, passe par `journal::plan` avant l'exécution et
   `journal_finish` après : la commande s'exécute sur place (passée par valeur à une
   fermeture, la `Cmd` était recopiée : −120 instructions/op mesurées). Restent exclus : réplica, refus d'écriture, flux au plafond, client non authentifié ou abonné.
+  Le plan des séries est fait avant l'exécution de la fenêtre : un client bloqué (BLPOP,
+  BZPOP…) inscrit par une frame plus tôt dans la même fenêtre n'y est pas vu. Au moment de
+  l'exécuter, une frame de série dont la clé produite (`produced_key`) est attendue ferme
+  donc la fenêtre d'oxidart, passe par le chemin normal (qui sert le bloqué) et coupe la
+  série (`Amac::cut`) : la suite redescend (2026-12-05 ; avant, réveil perdu, test
+  `producer_in_amac_run_wakes_waiter_blocked_in_same_window`).
 - Une commande avec indice = sa version normale où la descente est remplacée par
   `hinted_loc` (l'indice s'il vaut encore, sinon `locate`) et toute suppression par
   `remove_in_window` (`live_hinted` pour la suppression à la volée d'une expirée). Ce qui
