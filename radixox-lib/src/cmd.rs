@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::mem::MaybeUninit;
 use core::time::Duration;
 
 use crate::small_vec::SmallVec;
@@ -695,6 +696,7 @@ enum Stop {
 }
 
 /// Commande RESP qui commence à `d[pos] == b'*'`.
+#[inline(always)]
 fn walk_multibulk<'a>(d: &'a [u8], mut pos: usize, mut arg: impl FnMut(&'a [u8])) -> Walk {
     pos += 1;
     let n = match header(d, &mut pos) {
@@ -1959,12 +1961,33 @@ impl CmdError {
 
 impl<'a> Cmd<'a> {
     /// Découpe une commande au début de `d` (RESP ou inline).
+    ///
+    /// Arguments collectés dans `FAST_ARGS` places du cadre, sans test de mode à l'ajout
+    /// ni à l'accès (PARSE_PLAN.md §5.2). Au-delà (MSET, HSET… à beaucoup d'arguments),
+    /// la frame est reparcourue dans un `Vec` temporaire.
     pub fn parse(d: &'a [u8]) -> Parse<'a> {
-        let mut raw: SmallVec<8, &'a [u8]> = SmallVec::new();
-        match walk(d, |a| raw.push(a)) {
+        const FAST_ARGS: usize = 16;
+        let mut fast = [MaybeUninit::<&'a [u8]>::uninit(); FAST_ARGS];
+        let mut len = 0usize;
+        let walked = walk(d, |a| {
+            if len < FAST_ARGS {
+                fast[len].write(a);
+            }
+            len += 1;
+        });
+        match walked {
             // Ligne vide, `*0` : consommés, rien à exécuter (comme Redis).
-            Ok(n) if raw.is_empty() => Parse::Done(Cmd::Empty, n),
-            Ok(n) => Parse::Done(dispatch(&raw), n),
+            Ok(n) if len == 0 => Parse::Done(Cmd::Empty, n),
+            Ok(n) if len <= FAST_ARGS => {
+                // SAFETY : les `len` premières places viennent d'être écrites.
+                let raw = unsafe { core::slice::from_raw_parts(fast.as_ptr().cast::<&'a [u8]>(), len) };
+                Parse::Done(dispatch(raw), n)
+            }
+            Ok(n) => {
+                let mut raw = Vec::with_capacity(len);
+                let _ = walk(d, |a| raw.push(a));
+                Parse::Done(dispatch(&raw), n)
+            }
             Err(Stop::Incomplete) => Parse::Incomplete,
             Err(Stop::Invalid(msg)) => Parse::Invalid(msg),
         }
@@ -2152,6 +2175,37 @@ mod tests {
 
     fn invalid(d: &[u8]) -> bool {
         matches!(Cmd::parse(d), Parse::Invalid(_))
+    }
+
+    /// Frontière des 16 places de `Cmd::parse` : 15 à 18 arguments, RESP et inline.
+    #[test]
+    fn parse_many_args_fast_and_slow_paths() {
+        for nkeys in 14..=17usize {
+            let keys: Vec<String> = (0..nkeys).map(|i| format!("key{i}")).collect();
+            let mut resp = format!("*{}\r\n$3\r\nDEL\r\n", nkeys + 1);
+            for k in &keys {
+                resp += &format!("${}\r\n{k}\r\n", k.len());
+            }
+            let inline = format!("DEL {}\r\n", keys.join(" "));
+            for d in [resp, inline] {
+                let (cmd, n) = done(d.as_bytes());
+                assert_eq!(n, d.len());
+                let Cmd::Del(got) = cmd else { panic!("{nkeys} clés : pas un DEL") };
+                assert_eq!(got.len(), nkeys);
+                for (g, k) in got.iter().zip(&keys) {
+                    assert_eq!(*g, k.as_bytes());
+                }
+            }
+        }
+        // MSET de 10 paires (21 arguments) : valeurs et clés dans l'ordre
+        let mut d = String::from("*21\r\n$4\r\nMSET\r\n");
+        for i in 0..10 {
+            d += &format!("$2\r\nk{i}\r\n$2\r\nv{i}\r\n");
+        }
+        let Cmd::MSet(pairs) = done(d.as_bytes()).0 else { panic!("pas un MSET") };
+        assert_eq!(pairs.len(), 10);
+        assert_eq!(pairs[9].0, b"k9");
+        assert_eq!(&*pairs[9].1, b"v9");
     }
 
     /// Chemin rapide de `header` = `header_slow` sur toutes les suites de 0 à 6 octets
