@@ -1080,6 +1080,14 @@ mod tests {
                 20 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_zscore(k, fb))),
                 21 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_zrem(k, &[fb]))),
                 22 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_zincrby(SharedByte::from_slice(k), 1.5, fb))),
+                23 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_hdel(k, &[fb]))),
+                24 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_srem(k, &[fb]))),
+                25 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_lpush(k, crate::lcommand::End::Left, &[fb], false))),
+                26 => art.with_hint(k, h, |art| format!("{:?}", art.cmd_lpop(k, crate::lcommand::End::Right, 1))),
+                27 => format!("{:?}", art.str_hinted(k, h).map(|v| match v {
+                    crate::krange::RangeVal::Bytes(b) => b.as_slice().to_vec(),
+                    crate::krange::RangeVal::Int(n) => n.to_string().into_bytes(),
+                })),
                 0..=2 => format!("{:?}", art.get_hinted(k, h)),
                 3..=4 => format!("{}", art.set_cond_hinted(k, None, v, None, h)),
                 5 => format!("{}", art.set_cond_hinted(k, ttl, v, None, h)),
@@ -1107,6 +1115,14 @@ mod tests {
                 20 => format!("{:?}", art.cmd_zscore(k, fb)),
                 21 => format!("{:?}", art.cmd_zrem(k, &[fb])),
                 22 => format!("{:?}", art.cmd_zincrby(SharedByte::from_slice(k), 1.5, fb)),
+                23 => format!("{:?}", art.cmd_hdel(k, &[fb])),
+                24 => format!("{:?}", art.cmd_srem(k, &[fb])),
+                25 => format!("{:?}", art.cmd_lpush(k, crate::lcommand::End::Left, &[fb], false)),
+                26 => format!("{:?}", art.cmd_lpop(k, crate::lcommand::End::Right, 1)),
+                27 => format!("{:?}", art.mget_owned(&[k])[0].as_ref().map(|v| match v {
+                    crate::krange::OwnedVal::Bytes(b) => b.as_slice().to_vec(),
+                    crate::krange::OwnedVal::Int(n) => n.to_string().into_bytes(),
+                })),
                 0..=2 => format!("{:?}", art.get(k)),
                 3..=4 => format!("{}", art.set_cond(k, None, v, None)),
                 5 => format!("{}", art.set_cond(k, ttl, v, None)),
@@ -1148,15 +1164,19 @@ mod tests {
                 // écrasées ou supprimées par les autres commandes
                 let ops: Vec<(u8, Vec<u8>)> = (0..n)
                     .map(|_| {
-                        let op = rng.gen_range(0..27).min(22);
-                        let k = if op >= 19 || rng.gen_ratio(1, 200) { format!("z{}", rng.gen_range(0..4)).into_bytes() } else { key(&mut rng) };
+                        let op = match rng.gen_range(0..34) {
+                            o @ 0..=22 => o,
+                            o @ 23..=28 => 23 + (o - 23) % 5,
+                            _ => 22,
+                        };
+                        let k = if (19..=22).contains(&op) || rng.gen_ratio(1, 200) { format!("z{}", rng.gen_range(0..4)).into_bytes() } else { key(&mut rng) };
                         (op, k)
                     })
                     .collect();
                 // 20 champs : au-delà de 8 le petit bloc passe en trie valart ; 400 membres
                 // de ZSet : au-delà de 128 la petite forme passe en grande
                 let fields: Vec<String> = (0..n)
-                    .map(|i| if ops[i].0 >= 19 { format!("m{}", rng.gen_range(0..400)) } else { format!("f{}", rng.gen_range(0..20)) })
+                    .map(|i| if (19..=22).contains(&ops[i].0) { format!("m{}", rng.gen_range(0..400)) } else { format!("f{}", rng.gen_range(0..20)) })
                     .collect();
                 // valeurs : entiers (INCRBY) ou texte
                 let vals: Vec<String> =
@@ -1170,7 +1190,7 @@ mod tests {
                     _ => super::ZProbe::Index,
                 };
                 let probe: Vec<(super::Hint, &[u8], super::ZProbe)> =
-                    (0..n).filter(|&i| ops[i].0 >= 15).map(|i| (hints[i], fields[i].as_bytes(), zp(ops[i].0))).collect();
+                    (0..n).filter(|&i| (15..=24).contains(&ops[i].0)).map(|i| (hints[i], fields[i].as_bytes(), zp(ops[i].0))).collect();
                 a.amac_fields(&probe, lanes);
                 a.begin_window();
                 let got: Vec<String> = (0..n).map(|i| hinted(&mut a, ops[i].0, &ops[i].1, &fields[i], &vals[i], hints[i])).collect();
