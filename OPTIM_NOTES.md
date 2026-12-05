@@ -141,7 +141,8 @@ propre) :**
    commande en pipeline 64), autant que le travail utilisateur sur GET. Symboles noyau
    illisibles sans `kptr_restrict` = 0 : à profiler avec les symboles (réception multishot,
    envois, copies) avant toute conclusion.
-2. **Parse + aiguillage : 100 à 145 cycles par commande.** Micro-banc à chaud
+2. **Parse + aiguillage : 100 à 145 cycles par commande** (plan de travail détaillé :
+   `PARSE_PLAN.md`). Micro-banc à chaud
    (`radixox-lib`, `parse_dispatch_bench`, ignoré par défaut) : **588 instructions et
    environ 150 à 170 cycles par GET**, dont environ 40 % dans `Cmd::parse` et
    `walk_multibulk` (en-têtes chiffre par chiffre avec `checked_mul`, contrôles de bornes,
