@@ -16,6 +16,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 >   [`NOSTD_PLAN.md`](NOSTD_PLAN.md).
 > - commandes Redis manquantes (lots 1–3, puis MULTI/EXEC et commandes custom en Rust) →
 >   [`COMMANDS_PLAN.md`](COMMANDS_PLAN.md) ;
+> - commandes custom en Rust (table statique, `Ctx`, effets dans le flux) →
+>   [`CUSTOM_CMDS_DESIGN.md`](CUSTOM_CMDS_DESIGN.md) ;
 > - bitset natif (B-tree de nœuds de 64 o sur slab global, GC, insertion SIMD) →
 >   [`BITSET_DESIGN.md`](BITSET_DESIGN.md).
 
