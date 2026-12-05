@@ -96,7 +96,8 @@ impl Persistence {
     }
 
     pub fn note_writes(&mut self, n: u64) {
-        self.dirty += n;
+        // le poids vient du client (`SPOP k <count>` : jusqu'à u64::MAX)
+        self.dirty = self.dirty.saturating_add(n);
     }
 
     /// Règle qui demande un BGSAVE maintenant, s'il n'y en a pas déjà un.
