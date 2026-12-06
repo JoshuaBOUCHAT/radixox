@@ -42,3 +42,4 @@ pub mod sys;
 mod test;
 pub mod thin_vec;
 pub mod varint;
+pub mod virtual_vec;

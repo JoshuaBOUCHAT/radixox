@@ -341,7 +341,7 @@ struct ConnIn {                       // emprunté en lecture pendant le lot
 }
 struct ConnOut {                      // mutable pendant le lot
     mode: Mode,                       // Normal | Parked(Reason) | Closing | Draining
-    epoch: u32,                       // monotone à travers les réutilisations du slot
+    epoch: u32,                       // tiré d'un compteur global, jamais 0
     refs: u8,
     out: Vec<u8>,                     // réponses en cours d'accumulation
     sending: Option<Vec<u8>>,         // tampon en vol (None = pas de send en vol)
@@ -351,10 +351,19 @@ struct ConnOut {                      // mutable pendant le lot
 }
 ```
 
-- **`epoch`** est incrémenté à chaque accept et à chaque parquage, **jamais remis à zéro**
-  quand le slot est redonné. Timers et inscriptions BLPOP portent `(slot, epoch)` ; une
+- **`epoch`** est neuf à chaque accept et à chaque parquage : tiré d'un compteur global du
+  cœur (`next_epoch`, jamais 0), pas du slot, parce qu'une case rendue par le rétrécissement
+  de la table (ci-dessous) repart de `ConnOut::free()`. Timers et inscriptions BLPOP portent `(slot, epoch)` ; une
   entrée dont l'epoch ne correspond plus est ignorée. Remplace `park_seq`, et dispense les
   registres de prendre des `refs`.
+- **Table des connexions** (`conn::Slots`, sur `VirtualVec`, 2026-12-06) : `max_conn` cases
+  réservées en virtuel (`MAP_NORESERVE`, `MADV_NOHUGEPAGE`), initialisées au fil des accepts
+  (`fresh` = premier slot jamais servi ; `free` = pile LIFO des slots fermés sous `fresh`).
+  Au relevé de 100 ms (`out_check` → `shrink_slots`), une fin libre d'au moins 64 Kio
+  (`ins` + `outs`, ~170 slots) est rendue : `fresh` redescend au plus haut slot ouvert,
+  `free` perd ce qui est au-delà, les pages sont rendues (`MADV_DONTNEED`). Une case
+  au-delà de la partie initialisée **se lit libre** (époque 0, jamais attribuée) : les
+  registres paresseux (abonnés, bloqués, jobs…) n'ont rien à savoir ; l'écrire l'initialise.
 - `client.id` reste un compteur global (les curseurs SCAN sont rattachés à lui), jamais le
   slot, qui est réutilisé.
 - `sending` : le noyau lit ce tampon par pointeur jusqu'au CQE. Jamais redimensionné ni

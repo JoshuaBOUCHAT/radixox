@@ -784,6 +784,43 @@ fn idle_connections_are_closed() {
     assert_eq!(f.take(busy), "+PONG\r\n");
 }
 
+/// Table des connexions (MEMORY_ARCH §20.3) : initialisée au fil des accepts, rétrécie au
+/// relevé quand la fin libre est longue ; un abonné fermé au-delà se lit libre.
+#[test]
+fn slot_table_grows_lazily_and_shrinks() {
+    let mut f = Fake::new(Config { max_conn: 1000, reserved: 0, ..Config::default() });
+    assert_eq!(f.core.slot_table_len(), 0, "rien d'initialisé au démarrage");
+    let conns: Vec<Slot> = (0..400).map(|_| f.connect()).collect();
+    assert_eq!(f.core.slot_table_len(), 400);
+    assert_eq!(f.core.open_conns(), 400);
+    let high = conns[350];
+    f.send(high, b"SUBSCRIBE ch\r\n");
+    f.settle();
+    assert!(f.take(high).contains("subscribe"));
+    for &c in &conns[1..] {
+        f.send(c, b"QUIT\r\n");
+    }
+    f.settle();
+    assert_eq!(f.core.open_conns(), 1);
+    // Relevé suivant : la fin libre est rendue.
+    f.clock += Duration::from_millis(200);
+    f.step();
+    f.core.fire_timers();
+    f.settle();
+    assert_eq!(f.core.slot_table_len(), 1);
+    // L'abonné rendu se lit libre : PUBLISH ne le compte pas.
+    f.send(conns[0], b"PUBLISH ch x\r\n");
+    f.settle();
+    assert_eq!(f.take(conns[0]), ":0\r\n");
+    // Les slots se reprennent depuis le bas, avec une époque neuve.
+    let again = f.connect();
+    assert_eq!(again, 1);
+    assert_ne!(f.core.epoch(again), 0);
+    f.send(again, b"PING\r\n");
+    f.settle();
+    assert_eq!(f.take(again), "+PONG\r\n");
+}
+
 // ── Aléatoire contre un oracle ───────────────────────────────────────────────
 
 struct Rng(u64);

@@ -319,7 +319,7 @@ impl Core {
             Err(e) => return self.link_failed(i, format!("résolution : {e}")),
         };
         // La réserve de slots sert aussi : un lien n'attend pas les clients.
-        let Some(slot) = self.free.pop() else { return self.link_failed(i, "plus de slot libre".into()) };
+        let Some(slot) = self.take_slot() else { return self.link_failed(i, "plus de slot libre".into()) };
         self.open_slot(slot);
         let o = &mut self.outs[slot as usize];
         o.link = true;

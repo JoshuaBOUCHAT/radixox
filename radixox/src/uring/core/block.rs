@@ -27,7 +27,7 @@ use radixox_lib::small_vec::SmallVec;
 
 use crate::exec::journal::Stream;
 
-use super::super::conn::{ConnIn, ConnOut, Mode};
+use super::super::conn::{ConnIn, ConnOut, Mode, Slots};
 use super::{Core, Slot};
 
 const WRONGTYPE: &[u8] = b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
@@ -169,7 +169,7 @@ impl Blocked {
     /// (`Closing` : elle ne prend plus rien) partent au passage ; aucune n'est censée en
     /// rester (`block_forget`, `block_park`), filet de sécurité. Les entrées mortes de la
     /// file sont sautées (la tête en est toujours nettoyée par `take`).
-    fn next_live(&mut self, key: &[u8], list: bool, outs: &[ConnOut]) -> Option<(u64, Waiter)> {
+    fn next_live(&mut self, key: &[u8], list: bool, outs: &Slots<ConnOut>) -> Option<(u64, Waiter)> {
         let mut i = 0;
         loop {
             let id = *self.by_key.get(key)?.ids.get(i)?;
@@ -219,8 +219,8 @@ fn side(right: bool) -> &'static [u8] {
 /// déjà d'autres morceaux).
 pub(in super::super) struct Serve<'a> {
     pub art: &'a mut OxidArt,
-    pub outs: &'a mut [ConnOut],
-    pub ins: &'a [ConnIn],
+    pub outs: &'a mut Slots<ConnOut>,
+    pub ins: &'a Slots<ConnIn>,
     pub journal: Option<&'a mut Stream>,
     /// `appendfsync always` : réponses retenues jusqu'au fsync qui les couvre.
     pub release_upto: Option<u64>,

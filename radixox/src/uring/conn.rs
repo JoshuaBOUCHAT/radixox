@@ -9,10 +9,90 @@ use alloc::collections::VecDeque;
 use radixox_lib::sys::Instant;
 
 use radixox_lib::shared_byte::SharedByte;
+use radixox_lib::virtual_vec::VirtualVec;
 
 use crate::exec::client::Client;
 
 use super::bufs::Bid;
+
+/// Table des connexions, indexée par slot (MEMORY_ARCH.md §20.3) : `max_conn` cases
+/// réservées en virtuel, initialisées seulement jusqu'au plus haut slot servi (rien de
+/// résident au démarrage), pages rendues au-delà du plus haut slot ouvert
+/// ([`Slots::shrink`]).
+///
+/// Une case au-delà de la partie initialisée **se lit comme une case libre** (`fill`) : les
+/// registres qui gardent des (slot, époque) périmés (abonnés, bloqués, jobs…) les testent
+/// sans savoir si la table a rétréci ; aucune époque vivante n'est celle de `fill` (0,
+/// jamais attribuée). Écrire une telle case l'initialise (et toutes celles d'avant), libre.
+pub struct Slots<T> {
+    v: VirtualVec<T>,
+    fill: T,
+    init: fn() -> T,
+}
+
+impl<T> Slots<T> {
+    pub fn new(cap: usize, init: fn() -> T) -> Self {
+        let v = VirtualVec::new(cap).expect("réservation de la table des connexions");
+        Self { v, fill: init(), init }
+    }
+
+    /// Cases initialisées.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    /// Cases initialisées, dans l'ordre des slots.
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.v.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+        self.v.iter_mut()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, n: usize) {
+        while self.v.len() < n {
+            self.v.push((self.init)());
+        }
+    }
+
+    /// Ramène la partie initialisée à `len` cases et rend les pages entières au-delà.
+    pub fn shrink(&mut self, len: usize) {
+        self.v.truncate(len);
+        self.v.release();
+    }
+
+    /// Octets comptés au registre des pages.
+    pub fn charged(&self) -> usize {
+        self.v.charged()
+    }
+}
+
+impl<T> core::ops::Index<usize> for Slots<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, i: usize) -> &T {
+        if i < self.v.len() {
+            &self.v[i]
+        } else {
+            debug_assert!(i < self.v.capacity(), "slot {i} hors de la table");
+            &self.fill
+        }
+    }
+}
+
+impl<T> core::ops::IndexMut<usize> for Slots<T> {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        if i >= self.v.len() {
+            self.grow(i + 1);
+        }
+        &mut self.v[i]
+    }
+}
 
 /// Morceau reçu, pas encore exécuté (RUNTIME_ARCH.md §5.4) : des octets bruts
 /// dans un tampon de l'anneau, découpés en frames seulement à l'exécution,
@@ -72,8 +152,8 @@ pub enum Mode {
 
 pub struct ConnOut {
     pub mode: Mode,
-    /// Incrémenté à chaque accept (et plus tard à chaque parquage), jamais
-    /// remis à zéro : marque les inscriptions des registres (§4.3).
+    /// Neuve à chaque accept et à chaque parquage (compteur global du cœur, jamais 0 ;
+    /// 0 = case jamais ouverte) : marque les inscriptions des registres (§4.3).
     pub epoch: u32,
     /// Opérations noyau en vol qui désignent ce slot (§4.2).
     pub refs: u8,

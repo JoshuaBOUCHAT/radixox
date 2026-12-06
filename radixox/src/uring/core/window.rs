@@ -27,7 +27,7 @@ use crate::exec::autosave::Persistence;
 use crate::exec::journal::{self, Stream};
 
 use super::super::bufs::BufPool;
-use super::super::conn::{ConnIn, ConnOut};
+use super::super::conn::{ConnIn, ConnOut, Slots};
 use super::{
     After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round,
     journal_finish, misconf, produced_key, run_cmd, stops_window, write_cost, zset_store_cost,
@@ -290,7 +290,7 @@ impl Core {
 /// Découpe au plus `width` frames des connexions `picked`. La première connexion prend
 /// la fenêtre moins une place par autre connexion prête ; les autres, une frame chacune.
 fn collect_frames<'f>(
-    ins: &'f [ConnIn],
+    ins: &'f Slots<ConnIn>,
     bufs: &'f BufPool,
     picked: &[Slot],
     width: usize,
@@ -377,7 +377,7 @@ struct Amac<'f> {
 
 impl<'f> Amac<'f> {
     /// Sans `enabled`, aucune série : tout passe par le chemin normal.
-    fn plan(frames: &[Item<'f>], outs: &[ConnOut], blocked: &block::Blocked, enabled: bool) -> Self {
+    fn plan(frames: &[Item<'f>], outs: &Slots<ConnOut>, blocked: &block::Blocked, enabled: bool) -> Self {
         debug_assert!(frames.len() <= B);
         let mut a = Amac {
             flat: [&[]; B],
@@ -497,8 +497,8 @@ impl<'f> Amac<'f> {
 /// tiennent `ins` et `bufs`.
 struct Exec<'a> {
     art: &'a mut OxidArt,
-    ins: &'a [ConnIn],
-    outs: &'a mut [ConnOut],
+    ins: &'a Slots<ConnIn>,
+    outs: &'a mut Slots<ConnOut>,
     persist: &'a mut Persistence,
     journal: &'a mut Option<Stream>,
     cfg: &'a Config,

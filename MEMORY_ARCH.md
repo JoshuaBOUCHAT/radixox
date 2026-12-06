@@ -2396,6 +2396,12 @@ dernière zone, partielle, ne gaspille rien.
   **HiSlab** (aujourd'hui une huge page dès le premier nœud par slab, ~14 Mo minimum pour une
   base presque vide), chantier mesuré à part (A/B débit et résident d'une petite base).
 - Base existante : `MapArr` (`radixox-lib/src/large.rs:105`).
+- **Fait (2026-12-06)** : `radixox_lib::virtual_vec::VirtualVec<T>` (réservation, pages de
+  4 Kio comptées au registre avant écriture, `release` des pages entières au-delà de la
+  longueur, éléments jamais déplacés ; pas encore de promotion en 2 Mio) ; table des
+  connexions `conn::Slots` dessus (RUNTIME_ARCH §4.3). Démarrage, 10 000 slots, binaire
+  sans libc : résident anonyme 12,7 → 9,9 Mo, registre des pages 23,5 → 19,7 Mo. Reste :
+  curseurs SCAN, arène FIFO du journal, HiSlab, promotion.
 
 ### 20.4 À investiguer : p99.99, lectures ou écritures ?
 

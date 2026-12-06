@@ -40,7 +40,7 @@ use crate::exec::{Executed, execute_into, resp_ok};
 use crate::tsc;
 
 use super::bufs::{Bid, BufPool};
-use super::conn::{ConnIn, ConnOut, Mode, Span};
+use super::conn::{ConnIn, ConnOut, Mode, Slots, Span};
 
 mod block;
 mod repl;
@@ -402,6 +402,9 @@ const AOF_EVERY: Duration = Duration::from_secs(1);
 /// Réplication : reconnexion des cibles perdues, horloge envoyée aux réplicas.
 const REPL_EVERY: Duration = Duration::from_secs(1);
 const SWEEP_SLOTS: usize = 1024;
+/// Fin libre de la table des connexions (`ins` + `outs`) à partir de laquelle ses pages
+/// sont rendues (~170 slots).
+const SLOTS_SHRINK_MIN: usize = 64 << 10;
 /// Rendu au système des pages vides du pool (MEMORY_ARCH.md §16.3) : par timer et non
 /// depuis `idle_step`, qui ne tourne que s'il y a du travail de fond ; au plus quelques
 /// pages par appel, l'appel suivant tout de suite après s'il en reste.
@@ -665,9 +668,16 @@ struct OutStats {
 pub struct Core {
     pub art: OxidArt,
     cfg: Config,
-    ins: Vec<ConnIn>,
-    outs: Vec<ConnOut>,
+    ins: Slots<ConnIn>,
+    outs: Slots<ConnOut>,
+    /// Slots déjà servis puis fermés, sous `fresh` (LIFO : le plus récent d'abord).
     free: Vec<Slot>,
+    /// Premier slot jamais servi depuis le dernier rétrécissement : sous lui, chaque slot est
+    /// ouvert ou dans `free` ; à partir de lui, tous sont libres (initialisés ou non).
+    fresh: Slot,
+    /// Dernière époque attribuée, toutes connexions : une case réinitialisée après un
+    /// rétrécissement ne peut pas reprendre une époque encore inscrite quelque part.
+    epoch_seq: u32,
     bufs: BufPool,
     ops: Vec<Op>,
     /// Connexions avec des frames en attente.
@@ -774,10 +784,11 @@ impl Core {
         }
         Self {
             art,
-            ins: (0..n).map(|_| ConnIn::default()).collect(),
-            outs: (0..n).map(|_| ConnOut::free()).collect(),
-            // LIFO : les slots bas d'abord, réutilisés en premier (table dense).
-            free: (0..cfg.max_conn).rev().collect(),
+            ins: Slots::new(n, ConnIn::default),
+            outs: Slots::new(n, ConnOut::free),
+            free: Vec::new(),
+            fresh: 0,
+            epoch_seq: 0,
             bufs: BufPool::new(cfg.bufs, cfg.buf_size),
             ops: vec![Op::AcceptMulti],
             ready: Vec::new(),
@@ -1176,6 +1187,9 @@ impl Core {
     fn sweep_idle(&mut self) {
         let Some(limit) = self.cfg.idle_timeout else { return };
         let n = self.outs.len();
+        if self.sweep_pos >= n {
+            self.sweep_pos = 0;
+        }
         for _ in 0..SWEEP_SLOTS.min(n) {
             let slot = self.sweep_pos as Slot;
             self.sweep_pos = (self.sweep_pos + 1) % n;
@@ -1237,7 +1251,7 @@ impl Core {
 
     /// Connexions ouvertes (clients et liens de réplication) : slots pris.
     pub fn open_conns(&self) -> usize {
-        self.outs.len() - self.free.len()
+        self.fresh as usize - self.free.len()
     }
 
     /// Rien à exécuter, à envoyer ni à soumettre pour les clients ; il peut
@@ -1271,9 +1285,15 @@ impl Core {
         self.outs[slot as usize].epoch
     }
 
+    /// Cases initialisées de la table des connexions.
+    #[cfg(test)]
+    pub fn slot_table_len(&self) -> usize {
+        self.outs.len().max(self.ins.len())
+    }
+
     /// Connexions ouvertes.
     pub fn connections(&self) -> usize {
-        self.cfg.max_conn as usize - self.free.len()
+        self.open_conns()
     }
 
     // ── Complétions ──────────────────────────────────────────────────────
@@ -1500,11 +1520,12 @@ impl Core {
     }
 
     fn accept(&mut self, fd: i32) {
-        if self.free.len() as u32 <= self.cfg.reserved {
+        let available = self.free.len() as u32 + (self.cfg.max_conn - self.fresh);
+        if available <= self.cfg.reserved {
             self.ops.push(Op::Reject { fd });
             return;
         }
-        let slot = self.free.pop().expect("slot libre");
+        let slot = self.take_slot().expect("slot libre");
         self.open_slot(slot);
         let o = &mut self.outs[slot as usize];
         // Le premier recv est chaîné à l'installation (Op::Install).
@@ -1513,13 +1534,54 @@ impl Core {
         self.ops.push(Op::Install { slot, fd });
     }
 
-    /// Slot pris dans la liste libre : état d'une connexion neuve (nouvelle
+    /// Slot libre : le dernier fermé (LIFO), sinon le premier jamais servi.
+    fn take_slot(&mut self) -> Option<Slot> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        (self.fresh < self.cfg.max_conn).then(|| {
+            self.fresh += 1;
+            self.fresh - 1
+        })
+    }
+
+    /// Nouvelle époque, jamais 0 (celle des cases libres jamais ouvertes).
+    fn next_epoch(&mut self) -> u32 {
+        self.epoch_seq = self.epoch_seq.wrapping_add(1).max(1);
+        self.epoch_seq
+    }
+
+    /// Rend les pages de la table des connexions au-delà du plus haut slot ouvert, quand
+    /// la fin libre fait au moins `SLOTS_SHRINK_MIN` octets (relevé de `out_check`). Les
+    /// registres qui désignent encore un slot rendu le lisent libre (`Slots`).
+    fn shrink_slots(&mut self) {
+        let per = size_of::<ConnOut>() + size_of::<ConnIn>();
+        let len = self.outs.len().max(self.ins.len());
+        if len * per < SLOTS_SHRINK_MIN {
+            return;
+        }
+        // Parcours de la fin libre seulement : rétrécie aussitôt si elle est longue.
+        let mut hi = self.fresh as usize;
+        while hi > 0 && self.outs[hi - 1].mode == Mode::Free {
+            hi -= 1;
+        }
+        if (len - hi) * per < SLOTS_SHRINK_MIN {
+            return;
+        }
+        self.free.retain(|&s| (s as usize) < hi);
+        self.fresh = hi as Slot;
+        self.outs.shrink(hi);
+        self.ins.shrink(hi);
+    }
+
+    /// Slot pris par `take_slot` : état d'une connexion neuve (nouvelle
     /// époque), sans opération en vol.
     fn open_slot(&mut self, slot: Slot) {
+        let epoch = self.next_epoch();
         let o = &mut self.outs[slot as usize];
         debug_assert_eq!(o.mode, Mode::Free);
         o.mode = Mode::Normal;
-        o.epoch = o.epoch.wrapping_add(1);
+        o.epoch = epoch;
         o.refs = 0;
         o.recv_armed = false;
         o.recv_cancelled = false;
@@ -2199,6 +2261,7 @@ impl Core {
         (st.total, st.max, st.input) = (total, max, input);
         st.paused = if self.out_over { with_out } else { 0 };
         st.over_checks += self.out_over as u64;
+        self.shrink_slots();
     }
 
     /// Rend la tête de la connexion exécutable. `rx` passe avant les morceaux :
@@ -2587,10 +2650,10 @@ impl Core {
     /// recopiés dans `rx` (rien ne retient l'anneau pendant le parquage).
     fn park(&mut self, slot: Slot, job: ConnJob) {
         let s = slot as usize;
+        let epoch = self.next_epoch();
         let o = &mut self.outs[s];
         o.job_pending = true;
-        o.epoch = o.epoch.wrapping_add(1);
-        let epoch = o.epoch;
+        o.epoch = epoch;
         self.spans_to_rx(slot);
         self.conn_jobs.push_back((slot, epoch, job));
     }
@@ -3121,13 +3184,19 @@ impl Core {
     /// Vérifie la cohérence de tout l'état ; panique au premier écart.
     pub fn check_invariants(&self) {
         let mut ring_items = vec![0u32; self.bufs.count() as usize];
-        let mut in_free = vec![false; self.outs.len()];
+        let n = self.outs.len().max(self.ins.len());
+        assert!(self.fresh as usize <= n && self.fresh <= self.cfg.max_conn);
+        let mut in_free = vec![false; n];
         for &slot in &self.free {
+            assert!(slot < self.fresh, "slot {slot} libre au-delà de fresh {}", self.fresh);
             assert!(!in_free[slot as usize], "slot {slot} deux fois libre");
             in_free[slot as usize] = true;
         }
-        for (s, (i, o)) in self.ins.iter().zip(&self.outs).enumerate() {
-            assert_eq!(o.mode == Mode::Free, in_free[s], "slot {s} : mode {:?}", o.mode);
+        for s in 0..n {
+            let (i, o) = (&self.ins[s], &self.outs[s]);
+            let expect_free = in_free[s] || s >= self.fresh as usize;
+            assert_eq!(o.mode == Mode::Free, expect_free, "slot {s} : mode {:?}", o.mode);
+            assert!(o.mode == Mode::Free || o.epoch != 0, "slot {s} ouvert sans époque");
             if o.mode == Mode::Free {
                 assert!(i.spans.is_empty() && o.refs == 0, "slot libre {s} encore utilisé");
                 continue;
