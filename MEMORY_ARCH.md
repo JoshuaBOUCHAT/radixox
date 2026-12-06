@@ -1594,7 +1594,8 @@ Chaque étape : tests verts, commit, push (règle du dépôt) ; mesure courte qu
      sur le scénario « DEL 90 % » (20 et 23 pages actives) : après une suppression
      uniforme, toutes les pages sont à ~10 %, marquer bloc par bloc ne vide aucune page ;
    - **niveau B réduit au marquage** (`Mark::Pages`) : au repos, si les pages actives
-     dépassent `vivants × 1,15 + R` (+ 1 page de marge) alors que les blocs ne sont plus
+     dépassent `vivants × 1,15 + R` (+ 1 page de marge ; **ramené à `vivants + R` le
+     2026-12-06**, voir la fin de cette étape) alors que les blocs ne sont plus
      fragmentés, une passe marque **tous** les blocs des pages les plus creuses (denses
      compris, pages sans bloc ouvert, dans la réserve) ; ces pages sortent des listes
      (`evacuating`) pour que les survivants n'y retournent pas, et y reviennent en fin de
@@ -1636,9 +1637,20 @@ Chaque étape : tests verts, commit, push (règle du dépôt) ; mesure courte qu
      +8 à 10 Mo (YCSB A ne supprime rien). Le critère de l'étape 7 (« p99.9 identique »)
      n'est pas strictement tenu : à trancher (activer avec ce surcoût, ou d'abord le pool
      court des temporaires, §5).
+   - **Seuil par pages ramené à `vivants + R` (2026-12-06, décision de l'utilisateur)** :
+     après `scripts/bench_prod.sh` (500 K clés de cache + données des profils, 430 Mo
+     vivants, réécritures cache puis session), les blocs n'étaient fragmentés qu'à 4 %, mais
+     248 pages actives tenaient 74 Mo de blocs libres épars : 520 Mo ≤ 430 × 1,15 + 27, donc
+     aucune passe `Pages`, et ce mou restait indéfiniment (seuil franchi ou non selon le
+     hasard du run ; à 10 Go vivants, la marge × 1,15 + R dépasse 2 Go). Avec `vivants + R` :
+     213 pages actives (pleines), pool résident 533 → 476 Mo, RSS 563 → 506 Mo (Valkey
+     517 Mo), une passe `Pages` de 12 ms au repos. Un run, effet sous charge non mesuré.
+     **Restent ouverts** : `Mark::Pages` ne tourne qu'au repos (10 ms sans requête), un
+     serveur toujours sollicité garde ce mou ; R (vivants / 16) gardé en pages vides
+     (~24 Mo ici, 640 Mo à 10 Go), plafond à discuter.
 7. **Pool + GC activés par défaut** (`radixox_pool` retiré, `radixox_nopool` devient
    l'interrupteur) une fois les critères de §8.7 tenus : RSS après −90 % puis GC
-   ≤ vivants × 1,15 + R ; écrasements au hasard 30 s : RSS stable à ±15 % ; débit et
+   ≤ vivants × 1,15 + R (seuil `Pages` ramené à vivants + R le 2026-12-06) ; écrasements au hasard 30 s : RSS stable à ±15 % ; débit et
    p99.9 identiques à mimalloc ; première requête après un creux ≤ une tranche.
    **Fait le 2026-10-23, sur décision de l'utilisateur**, sans attendre le pool court : le
    critère « p99.9 identique » n'est pas strictement tenu (+6 à 20 % à 3 cœurs, débit −1 à

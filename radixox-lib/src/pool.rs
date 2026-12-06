@@ -921,7 +921,7 @@ impl Pool {
 
     /// Déclenchement : ce qu'il faut marquer si une passe doit démarrer. Au repos dès 5 %
     /// de fragmentation des blocs (seuil 90 %), sinon par pages si les pages actives
-    /// dépassent `vivants × 1,15 + réserve` ; sous charge à 15 %, 8 Mio récupérables et
+    /// dépassent `vivants + réserve` (+ 1 page) ; sous charge à 15 %, 8 Mio récupérables et
     /// moins de blocs libres que la réserve (seuil 75 %).
     pub fn gc_want(&self, idle: bool, now: Instant) -> Option<Mark> {
         if self.gc.running || self.suspended_until.is_some_and(|t| now < t) || self.held_blocks == 0 {
@@ -937,7 +937,9 @@ impl Pool {
                 return Some(Mark::Blocks(0.90));
             }
             let active = self.next_page as u64 - self.empty_pages.len() as u64 - self.released_pages.len() as u64;
-            let goal = self.live_bytes + self.live_bytes * 15 / 100 + self.reserve();
+            // Pas de marge proportionnelle : avec × 1,15, ~75 Mo de blocs libres restaient
+            // épars dans des pages actives pour 430 Mo vivants, jamais rendus (§16.10, 2026-12-06).
+            let goal = self.live_bytes + self.reserve();
             return (active * PAGE as u64 > goal + PAGE as u64).then_some(Mark::Pages);
         }
         let recoverable = held - self.live_bytes;
