@@ -260,7 +260,7 @@ impl OxidArt {
     pub fn content_digest(&self, at: u64) -> Digest {
         let mut d = Digest::default();
         let mut path = Vec::new();
-        self.walk(self.root_idx, &mut path, |k: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>| {
+        self.walk(crate::KEYS, &mut path, |k: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>| {
             if !expired(exp, at) {
                 // SAFETY: valeur réelle, tag cohérent (parcours de l'arbre).
                 unsafe { raw_terms(&mut d, k, exp, tag, val) };

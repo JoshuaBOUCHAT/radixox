@@ -145,6 +145,12 @@ pub enum TtlResult {
     KeyWithoutTtl,
 }
 
+/// Racines réservées (ROOTS_DESIGN.md §3) : les slots `0..ROOTS` de la slab des nœuds,
+/// créés par [`OxidArt::new`], jamais libérés ni déplacés. Un idx `< ROOTS` est une racine.
+pub const ROOTS: u32 = 8;
+/// Racine de l'arbre des clés.
+pub const KEYS: u32 = 0;
+
 /// `parent_idx` d'une racine de sous-arbre détaché, pas encore libéré (la
 /// racine de l'arbre a `u32::MAX`).
 const DETACHED: u32 = u32::MAX - 1;
@@ -179,7 +185,6 @@ pub struct OxidArt {
     /// Current timestamp (seconds since UNIX epoch).
     /// The server is responsible for updating this via `set_now()`.
     pub now: u64,
-    pub(crate) root_idx: u32,
     /// Save progressive : barrière COW sur `map` (SAVE_DESIGN.md).
     pub(crate) save: OxidSave,
     /// Valeurs stockées, expirées pas encore nettoyées comprises (comme le
@@ -367,10 +372,14 @@ impl OxidArt {
     pub fn new() -> Self {
         init_slabs();
         let map = TaggedHiSlab::new(20000, 25000000).expect("Can't allocate oxidart");
-        let root_idx = map.insert(Node::new(CompactPath::new(), u32::MAX, 0));
+        // Racines réservées (ROOTS_DESIGN.md §3) : slots `0..ROOTS` d'une slab neuve, jamais
+        // libérées ; `KEYS` est l'arbre des clés, les autres des espaces internes.
+        for r in 0..ROOTS {
+            let idx = map.insert(Node::new(CompactPath::new(), u32::MAX, 0));
+            assert_eq!(idx, r, "racine réservée hors de sa place");
+        }
         Self {
             map,
-            root_idx,
             now: 0,
             save: OxidSave::default(),
             key_count: 0,
@@ -675,7 +684,7 @@ impl OxidArt {
     /// passe par `idx` avec `cur` octets consommés.
     #[cfg(debug_assertions)]
     fn on_path(&self, key: &[u8], idx: u32, cur: usize) -> bool {
-        let (mut x, mut c) = (self.root_idx, 0);
+        let (mut x, mut c) = (KEYS, 0);
         loop {
             if (x, c) == (idx, cur) {
                 return true;
@@ -698,7 +707,7 @@ impl OxidArt {
     }
 
     pub(crate) fn locate(&self, key: &[u8]) -> Option<Loc> {
-        let mut idx = self.root_idx;
+        let mut idx = KEYS;
         let mut cur = 0;
         loop {
             let node = self.node(idx);
@@ -730,7 +739,7 @@ impl OxidArt {
     /// par étage) : emplacement, tag, valeur, échéance. Expirée ou non.
     #[inline]
     pub(crate) fn find_value(&self, key: &[u8]) -> Option<(Loc, Tag, &ValUnion, Option<u64>)> {
-        let mut idx = self.root_idx;
+        let mut idx = KEYS;
         let mut cur = 0;
         loop {
             let node = self.node(idx);
@@ -924,7 +933,7 @@ impl OxidArt {
     /// vaut `want` ; sinon `raw` est libérée et la fonction renvoie `false`.
     /// Dans une fenêtre AMAC, la clé est notée touchée (elle a pu apparaître).
     pub(crate) fn set_raw(&mut self, key: &[u8], raw: RawVal, exp: Option<u64>, cond: Option<bool>) -> bool {
-        self.set_raw_from(key, self.root_idx, 0, raw, exp, cond)
+        self.set_raw_from(key, KEYS, 0, raw, exp, cond)
     }
 
     /// [`set_raw`](Self::set_raw) à partir du nœud `idx`, `cur` octets de `key`
@@ -1205,7 +1214,7 @@ impl OxidArt {
     /// entrée.
     pub(crate) fn normalize(&mut self, mut x: u32) {
         debug_assert!(!self.window.is_open(), "normalize dans une fenêtre AMAC : la forme ne doit pas changer");
-        while x != self.root_idx {
+        while x >= ROOTS {
             let node = self.node(x);
             let (len, has_val) = (node.len(), node.has_val());
             let (p, r) = (node.parent_idx, node.exp_and_radix.parent_radix());
@@ -1270,7 +1279,7 @@ impl OxidArt {
     /// du nœud trouvé, ou de la feuille.
     pub(crate) fn find_prefix(&self, prefix: &[u8], path: &mut Vec<u8>) -> PrefixHit {
         path.clear();
-        let mut idx = self.root_idx;
+        let mut idx = KEYS;
         let mut cur = 0;
         loop {
             if cur == prefix.len() {
@@ -1428,9 +1437,9 @@ impl OxidArt {
                 self.remove_loc(loc);
                 (Vec::new(), live as usize)
             }
-            PrefixHit::Node(idx) if idx == self.root_idx => {
+            PrefixHit::Node(idx) if idx == KEYS => {
                 let now = self.now;
-                let root = self.root_idx;
+                let root = KEYS;
                 let mut freed = 0;
                 let mut kids = Vec::new();
                 let mut removed = 0;
@@ -1560,7 +1569,7 @@ impl OxidArt {
 
     /// Le nœud est dans l'arbre (pas dans un sous-arbre détaché).
     fn attached(&self, mut idx: u32) -> bool {
-        while idx != self.root_idx {
+        while idx >= ROOTS {
             match self.node(idx).parent_idx {
                 DETACHED => return false,
                 p => idx = p,
@@ -1610,7 +1619,7 @@ impl OxidArt {
     fn key_to_node(&self, idx: u32, out: &mut Vec<u8>) {
         let mut chain: radixox_lib::small_vec::SmallVec<16, u32> = radixox_lib::small_vec::SmallVec::new();
         let mut i = idx;
-        while i != self.root_idx {
+        while i >= ROOTS {
             chain.push(i);
             i = self.node(i).parent_idx;
         }
@@ -1748,10 +1757,12 @@ impl OxidArt {
     /// nécessaires, tags TTL, aucun nœud orphelin. Renvoie le nombre de nœuds.
     #[cfg(test)]
     pub(crate) fn check(&self) -> usize {
-        let mut seen = 0;
-        let mut stack = vec![(self.root_idx, None::<(u32, u8)>)];
-        while let Some((idx, parent)) = stack.pop() {
+        // toutes les racines : les espaces internes comptent dans le slab
+        let (mut seen, mut in_keys) = (0, 0);
+        let mut stack: Vec<_> = (0..ROOTS).rev().map(|r| (r, None::<(u32, u8)>, r == KEYS)).collect();
+        while let Some((idx, parent, keys_tree)) = stack.pop() {
             seen += 1;
+            in_keys += keys_tree as usize;
             let node = self.node(idx);
             node.check();
             assert_eq!(self.map.is_tagged(idx), node.has_any_ttl(), "tag TTL du nœud {idx}");
@@ -1766,16 +1777,16 @@ impl OxidArt {
             }
             for (r, e) in node.iter() {
                 if let EntryRef::Child(c) = e {
-                    stack.push((c, Some((idx, r))));
+                    stack.push((c, Some((idx, r)), keys_tree));
                 }
             }
         }
         assert_eq!(seen, self.node_count(), "nœuds orphelins dans le slab");
         let mut keys = 0;
         let mut path = Vec::new();
-        self.walk(self.root_idx, &mut path, |_, _, _, _| keys += 1);
+        self.walk(KEYS, &mut path, |_, _, _, _| keys += 1);
         assert_eq!(self.key_count, keys, "compteur de clés");
-        seen
+        in_keys
     }
 }
 

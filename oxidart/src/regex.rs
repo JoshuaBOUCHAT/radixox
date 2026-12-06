@@ -93,7 +93,7 @@ impl OxidArt {
         let mut results = Vec::new();
         let start = dfa.start_state_forward(&Input::new(b"").anchored(Anchored::Yes))?;
 
-        self.collect_regex(&dfa, self.root_idx, start, &mut results);
+        self.collect_regex(&dfa, crate::KEYS, start, &mut results);
         Ok(results)
     }
 

@@ -949,7 +949,7 @@ mod tests {
                 }
             }
             let mut kinds = alloc::collections::BTreeSet::new();
-            let mut todo = vec![art.root_idx];
+            let mut todo = vec![crate::KEYS];
             while let Some(idx) = todo.pop() {
                 let node = art.node(idx);
                 kinds.insert(node.kind() as u8);

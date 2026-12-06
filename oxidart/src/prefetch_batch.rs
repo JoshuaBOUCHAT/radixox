@@ -151,7 +151,7 @@ impl OxidArt {
             found[0] = self.locate(keys[0]).map_or(NOT_FOUND, encode);
             return;
         }
-        let mut idx = [self.root_idx; PREFETCH_BATCH];
+        let mut idx = [crate::KEYS; PREFETCH_BATCH];
         let mut cursor = [0usize; PREFETCH_BATCH];
         let mut step = [Step::Enter; PREFETCH_BATCH];
         found[..n].fill(NOT_FOUND);
@@ -183,7 +183,7 @@ impl OxidArt {
         if !starts_with_fast(&key[*cursor..], p) {
             // l'insertion coupera ce préfixe depuis le parent (`split_child`),
             // qui y voit l'entrée de ce nœud au radix d'avant
-            if *idx != self.root_idx {
+            if *idx != crate::KEYS {
                 *found = miss_at(node.parent_idx, *cursor - 1);
             }
             return Step::Done;
@@ -487,7 +487,7 @@ impl OxidArt {
             return;
         }
         let k = lanes.clamp(1, PREFETCH_BATCH).min(n);
-        let root = self.root_idx;
+        let root = crate::KEYS;
         let mut idx = [root; PREFETCH_BATCH];
         let mut cursor = [0usize; PREFETCH_BATCH];
         let mut step = [Step::Enter; PREFETCH_BATCH];
@@ -673,7 +673,7 @@ impl OxidArt {
         }
         let depth = |art: &OxidArt, mut x: u32| {
             let mut d = 0u32;
-            while x != art.root_idx {
+            while x >= crate::ROOTS {
                 x = art.node(x).parent_idx;
                 d += 1;
             }
@@ -736,7 +736,7 @@ impl OxidArt {
             return;
         }
         let mut path = Vec::new();
-        self.walk(self.root_idx, &mut path, |k: &[u8], _, _, exp: Option<u64>| {
+        self.walk(crate::KEYS, &mut path, |k: &[u8], _, _, exp: Option<u64>| {
             assert_ne!(exp, Some(0), "valeur morte restée après end_window : {}", k.escape_ascii());
         });
     }
@@ -745,7 +745,7 @@ impl OxidArt {
     /// sinon la laisse (expirée) pour [`end_window`](Self::end_window).
     pub(crate) fn remove_in_window(&mut self, loc: Loc) {
         let node = self.node(loc.node);
-        if loc.node == self.root_idx || node.len() + node.has_val() as usize > 2 {
+        if loc.node == crate::KEYS || node.len() + node.has_val() as usize > 2 {
             // la forme reste canonique : pas de `normalize`
             drop(self.take_loc(loc));
             return;
@@ -949,7 +949,7 @@ impl OxidArt {
         let loc = match self.resolve(key, hint) {
             Some(Some(loc)) => loc,
             Some(None) => {
-                let (idx, cur) = self.insert_point(hint).unwrap_or((self.root_idx, 0));
+                let (idx, cur) = self.insert_point(hint).unwrap_or((crate::KEYS, 0));
                 return self.set_raw_from(key, idx, cur, raw, exp, if_exists);
             }
             // indice inutilisable : descente normale

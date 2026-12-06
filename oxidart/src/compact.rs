@@ -278,15 +278,14 @@ impl OxidArt {
             EntryRef::Child(c) => Some((r, c)),
             EntryRef::Leaf { .. } => None,
         }));
-        if src == self.root_idx {
-            self.root_idx = dst;
-        } else {
-            // Sans `node_mut` : pas de save en cours (interdit), et réécrire un idx vers le
-            // même nœud n'est pas une mutation logique.
-            let p = unsafe { self.map.get_unchecked_mut(parent) };
-            let done = p.set_child_idx(radix, dst);
-            debug_assert!(done, "parent {parent} sans l'enfant {src}");
-        }
+        // Les racines (slots `0..ROOTS`, jamais libérées) ne sont jamais déplacées : le
+        // compactage descend des nœuds du haut dans des trous du bas.
+        debug_assert!(src >= crate::ROOTS, "racine {src} déplacée");
+        // Sans `node_mut` : pas de save en cours (interdit), et réécrire un idx vers le
+        // même nœud n'est pas une mutation logique.
+        let p = unsafe { self.map.get_unchecked_mut(parent) };
+        let done = p.set_child_idx(radix, dst);
+        debug_assert!(done, "parent {parent} sans l'enfant {src}");
         for &(r, c) in children.iter() {
             self.set_parent(c, dst, r);
         }

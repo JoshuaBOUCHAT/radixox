@@ -129,7 +129,7 @@ impl OxidArt {
         let mut path = Vec::new();
         for _ in 0..64 {
             path.clear();
-            let mut idx = self.root_idx;
+            let mut idx = crate::KEYS;
             let found = loop {
                 let node = self.node(idx);
                 let own = node.has_val() as usize;

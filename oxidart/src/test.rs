@@ -942,10 +942,10 @@ fn save_mode_expired_root_kept() {
     art.set_now(200);
     art.begin_save();
     assert_eq!(art.get(b""), None);
-    assert!(art.node(art.root_idx).has_val());
+    assert!(art.node(crate::KEYS).has_val());
     art.finish_save();
     assert_eq!(art.get(b""), None);
-    assert!(!art.node(art.root_idx).has_val());
+    assert!(!art.node(crate::KEYS).has_val());
 }
 
 #[test]

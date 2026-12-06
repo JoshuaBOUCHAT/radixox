@@ -511,7 +511,7 @@ fn fuzz(seed: u64, ops: usize, keys: Keys, stats: &mut Stats) {
         use crate::value::Tag;
         let mut path = Vec::new();
         let c = &mut stats.containers;
-        new.walk(new.root_idx, &mut path, |_, tag, _, _| match tag {
+        new.walk(crate::KEYS, &mut path, |_, tag, _, _| match tag {
             Tag::Hash => c[0] += 1,
             Tag::HashSmall => c[1] += 1,
             Tag::Set => c[2] += 1,
@@ -537,7 +537,7 @@ fn fuzz(seed: u64, ops: usize, keys: Keys, stats: &mut Stats) {
     // fois ses clés expirées (pas encore nettoyées) supprimées
     let mut stale = Vec::new();
     let mut path = Vec::new();
-    new.walk(new.root_idx, &mut path, |k, _, _, exp| {
+    new.walk(crate::KEYS, &mut path, |k, _, _, exp| {
         if crate::expired(exp, now) {
             stale.push(k.to_vec());
         }
@@ -707,7 +707,7 @@ fn fuzz_containers(seed: u64, ops: usize, seen: &mut [usize; 4]) {
         gc_check(&mut new, seed, step);
         assert_eq!(content_new(&new, b""), content_old(&old, b""), "contenu (seed {seed}, pas {step})");
         let mut path = Vec::new();
-        new.walk(new.root_idx, &mut path, |_, tag, _, _| match tag {
+        new.walk(crate::KEYS, &mut path, |_, tag, _, _| match tag {
             Tag::Hash => seen[0] += 1,
             Tag::HashSmall => seen[1] += 1,
             Tag::Set => seen[2] += 1,

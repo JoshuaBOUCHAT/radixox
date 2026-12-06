@@ -690,7 +690,7 @@ impl OxidArt {
 
     fn check_empty(&self) -> Result<(), DumpError> {
         assert!(!self.is_saving(), "reload pendant une save");
-        let root = self.node(self.root_idx);
+        let root = self.node(crate::KEYS);
         if root.has_val() || root.len() > 0 {
             return Err(DumpError("arbre non vide"));
         }
@@ -750,7 +750,7 @@ impl OxidArt {
         // La racine existe déjà : on y pose sa valeur et ses entrées.
         let root = stack.pop().expect("racine");
         debug_assert!(stack.is_empty() && root.childs_start == 0);
-        let root_idx = self.root_idx;
+        let root_idx = crate::KEYS;
         if let Some((val, exp)) = root.val {
             let (tag, val) = val.into_parts();
             let node = self.node_mut(root_idx);

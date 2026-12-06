@@ -571,7 +571,7 @@ impl OxidArt {
 
         SaveCursor {
             stack: vec![Frame {
-                idx: self.root_idx,
+                idx: crate::KEYS,
                 depth: 0,
                 radix: ROOT_RADIX,
             }],
