@@ -18,11 +18,11 @@ use crate::prelude::*;
 use core::cmp::Reverse;
 use alloc::collections::BinaryHeap;
 
-use hashbrown::HashMap;
 use core::time::Duration;
 use radixox_lib::sys::Instant;
 
 use oxidart::OxidArt;
+use oxidart::space::{ByConn, Channels, Patterns};
 use radixox_lib::small_vec::SmallVec;
 use radixox_lib::cmd::{Cmd, FrameLen, frame_len};
 use radixox_lib::shared_byte::SharedByte;
@@ -565,6 +565,71 @@ fn bulk(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 /// `[kind, channel, count]` (réponses de SUBSCRIBE / UNSUBSCRIBE).
+/// Ajoute `msg` à l'`out` de chaque abonné vivant de `list` ; rend le nombre atteint. Les
+/// abonnés au-delà de leurs limites de sortie sont notés dans `over` (fermés après le
+/// parcours : aucun retrait pendant qu'on lit la liste).
+fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list: &[u64], msg: &[u8], over: &mut Window<Slot>) -> usize {
+    let mut sent = 0;
+    for &e in list {
+        let (slot, epoch) = ((e >> 32) as Slot, e as u32);
+        let o = &mut outs[slot as usize];
+        if o.epoch != epoch || !matches!(o.mode, Mode::Normal | Mode::Closing) {
+            continue;
+        }
+        o.out.extend_from_slice(msg);
+        sent += 1;
+        if o.out.len() > PUBSUB_HARD {
+            over.push(slot);
+        } else if o.out.len() > PUBSUB_SOFT {
+            let since = *o.over_soft.get_or_insert(now);
+            if now.saturating_duration_since(since) > PUBSUB_SOFT_FOR {
+                over.push(slot);
+            }
+        } else {
+            o.over_soft = None;
+        }
+        if !o.dirty {
+            o.dirty = true;
+            dirty.push(slot);
+        }
+    }
+    sent
+}
+
+/// Genre d'un abonnement, octet de la clé `ByConn` (`slot · genre · nom`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum SubKind {
+    Channel = b'c',
+    Pattern = b'p',
+}
+
+impl SubKind {
+    fn reply(self, sub: bool) -> &'static [u8] {
+        match (self, sub) {
+            (SubKind::Channel, true) => b"subscribe",
+            (SubKind::Channel, false) => b"unsubscribe",
+            (SubKind::Pattern, true) => b"psubscribe",
+            (SubKind::Pattern, false) => b"punsubscribe",
+        }
+    }
+}
+
+/// Entrée d'une liste d'abonnés : (slot, époque de l'abonnement).
+#[inline]
+fn sub_entry(slot: Slot, epoch: u32) -> u64 {
+    (slot as u64) << 32 | epoch as u64
+}
+
+/// Clé `ByConn` : slot (BE, pour que le préfixe d'une connexion soit contigu), genre, nom.
+fn by_conn_key(slot: Slot, kind: SubKind, name: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(5 + name.len());
+    k.extend_from_slice(&slot.to_be_bytes());
+    k.push(kind as u8);
+    k.extend_from_slice(name);
+    k
+}
+
 fn encode_sub_reply(out: &mut Vec<u8>, kind: &[u8], channel: Option<&[u8]>, count: usize) {
     radixox_lib::shared_frame::encode_array_len(out, 3);
     bulk(out, kind);
@@ -716,8 +781,8 @@ pub struct Core {
     /// fichier est en vol : gardés jusqu'à son CQE ; numéro du dernier lancé.
     bgsave_dead: Vec<BgSave>,
     bgsave_seq: u32,
-    /// Pub/Sub : canal → abonnés (slot, époque de l'abonnement).
-    subs: HashMap<SharedByte, Vec<(Slot, u32)>>,
+    /// Motifs de PSUBSCRIBE distincts (`PUBSUB NUMPAT`).
+    numpat: usize,
     /// Part du thread accordée au BGSAVE sous charge.
     save_share: f64,
     /// Dernière réception, toutes connexions : sans réception depuis 1 ms, le
@@ -812,7 +877,7 @@ impl Core {
             bgsave: None,
             bgsave_dead: Vec::new(),
             bgsave_seq: 0,
-            subs: HashMap::new(),
+            numpat: 0,
             save_share: cpu_share(),
             last_rx: now,
             gc: Gc::from_env(),
@@ -1601,7 +1666,7 @@ impl Core {
         o.repl_wait = false;
         o.block_wait = None;
         o.write_mark = 0;
-        o.channels.clear();
+        o.subs = 0;
         o.over_soft = None;
         o.dirty = false;
         o.ready = false;
@@ -2489,8 +2554,8 @@ impl Core {
             After::Block(_) => unreachable!("inscrite dans la fenêtre"),
             After::Blocked => self.block_park(slot),
             After::Shutdown { save, force } => self.shutdown = Some((slot, self.outs[s].epoch, save, force)),
-            After::Subscribe(channels) => self.subscribe(slot, &channels),
-            After::Unsubscribe(channels) => self.unsubscribe(slot, &channels),
+            After::Subscribe(channels) => self.subscribe(slot, &channels, SubKind::Channel),
+            After::Unsubscribe(channels) => self.unsubscribe(slot, &channels, SubKind::Channel),
             After::Publish { channel, message } => {
                 let n = self.publish(&channel, &message);
                 extend_encode(&mut self.outs[s].out, &Frame::Integer(n as i64));
@@ -2526,56 +2591,87 @@ impl Core {
 
     // ── Pub/Sub (§10) ────────────────────────────────────────────────────
 
-    fn subscribe(&mut self, slot: Slot, channels: &[SharedByte]) {
+    fn subscribe(&mut self, slot: Slot, names: &[SharedByte], kind: SubKind) {
         let s = slot as usize;
-        let epoch = self.outs[s].epoch;
-        for ch in channels {
-            let o = &mut self.outs[s];
+        let entry = sub_entry(slot, self.outs[s].epoch);
+        for name in names {
+            let key = by_conn_key(slot, kind, name);
             // Déjà abonné : pas compté deux fois (comme Redis).
-            if !o.channels.contains(ch) {
-                // Externe : vit hors de l'arbre, le GC ne le voit pas (MEMORY_ARCH.md §16.9).
-                let ch = ch.clone().into_external();
-                o.channels.push(ch.clone());
-                self.subs.entry(ch).or_default().push((slot, epoch));
+            if self.art.pos_get::<ByConn>(&key).is_none() {
+                let pos = match kind {
+                    SubKind::Channel => self.art.subs_push::<Channels>(name, entry),
+                    SubKind::Pattern => {
+                        let pos = self.art.subs_push::<Patterns>(name, entry);
+                        self.numpat += (pos == 0) as usize;
+                        pos
+                    }
+                };
+                self.art.pos_set::<ByConn>(&key, pos);
+                self.outs[s].subs += 1;
             }
             let o = &mut self.outs[s];
-            encode_sub_reply(&mut o.out, b"subscribe", Some(ch), o.channels.len());
+            encode_sub_reply(&mut o.out, kind.reply(true), Some(name), o.subs as usize);
         }
     }
 
-    /// Sans argument : tous les canaux. Plus aucun canal : mode normal.
-    fn unsubscribe(&mut self, slot: Slot, channels: &[SharedByte]) {
+    /// Sans argument : tous les canaux (ou motifs) de la connexion, dans l'ordre des
+    /// octets. Plus aucun abonnement : mode normal.
+    fn unsubscribe(&mut self, slot: Slot, names: &[SharedByte], kind: SubKind) {
         let s = slot as usize;
-        let targets: Vec<SharedByte> =
-            if channels.is_empty() { self.outs[s].channels.clone() } else { channels.to_vec() };
+        let targets: Vec<SharedByte> = if names.is_empty() {
+            let mut all = Vec::new();
+            self.art.space_walk::<ByConn>(&by_conn_key(slot, kind, b""), |k, _| all.push(SharedByte::from_slice(&k[5..])));
+            all
+        } else {
+            names.to_vec()
+        };
         if targets.is_empty() {
-            encode_sub_reply(&mut self.outs[s].out, b"unsubscribe", None, 0);
+            let o = &mut self.outs[s];
+            encode_sub_reply(&mut o.out, kind.reply(false), None, o.subs as usize);
             return;
         }
-        for ch in &targets {
-            let o = &mut self.outs[s];
-            if let Some(pos) = o.channels.iter().position(|c| c == ch) {
-                o.channels.swap_remove(pos);
-                self.remove_sub(ch, slot);
+        for name in &targets {
+            if self.remove_sub(slot, kind, name) {
+                self.outs[s].subs -= 1;
             }
             let o = &mut self.outs[s];
-            encode_sub_reply(&mut o.out, b"unsubscribe", Some(ch), o.channels.len());
+            encode_sub_reply(&mut o.out, kind.reply(false), Some(name), o.subs as usize);
         }
     }
 
-    fn remove_sub(&mut self, ch: &SharedByte, slot: Slot) {
-        if let Some(list) = self.subs.get_mut(ch) {
-            list.retain(|&(sl, _)| sl != slot);
-            if list.is_empty() {
-                self.subs.remove(ch);
+    /// Retire l'abonnement (slot, genre, nom) en O(longueur du nom) : la dernière entrée
+    /// de la liste prend sa place, sa position est réécrite chez son propriétaire
+    /// (ROOTS_DESIGN.md §5.2). `false` : pas abonné.
+    fn remove_sub(&mut self, slot: Slot, kind: SubKind, name: &[u8]) -> bool {
+        let key = by_conn_key(slot, kind, name);
+        let Some(pos) = self.art.pos_get::<ByConn>(&key) else { return false };
+        let (moved, empty) = match kind {
+            SubKind::Channel => (self.art.subs_swap_remove::<Channels>(name, pos), false),
+            SubKind::Pattern => {
+                let moved = self.art.subs_swap_remove::<Patterns>(name, pos);
+                (moved, self.art.subs_get::<Patterns>(name).is_empty())
             }
+        };
+        if let Some(e) = moved {
+            self.art.pos_set::<ByConn>(&by_conn_key((e >> 32) as Slot, kind, name), pos);
         }
+        self.numpat -= empty as usize;
+        self.art.space_del::<ByConn>(&key);
+        true
     }
 
-    /// Retire la connexion de tous ses canaux (fermeture).
+    /// Retire la connexion de tous ses canaux et motifs (fermeture).
     fn unsubscribe_all(&mut self, slot: Slot) {
-        for ch in core::mem::take(&mut self.outs[slot as usize].channels) {
-            self.remove_sub(&ch, slot);
+        if core::mem::take(&mut self.outs[slot as usize].subs) == 0 {
+            return;
+        }
+        let mut all: Vec<(SubKind, Vec<u8>)> = Vec::new();
+        self.art.space_walk::<ByConn>(&slot.to_be_bytes(), |k, _| {
+            let kind = if k[4] == SubKind::Pattern as u8 { SubKind::Pattern } else { SubKind::Channel };
+            all.push((kind, k[5..].to_vec()));
+        });
+        for (kind, name) in all {
+            self.remove_sub(slot, kind, &name);
         }
     }
 
@@ -2583,35 +2679,20 @@ impl Core {
     /// le nombre d'abonnés atteints. Abonné au-delà de ses limites de sortie :
     /// fermé.
     fn publish(&mut self, channel: &SharedByte, message: &SharedByte) -> usize {
-        let Some(list) = self.subs.get(channel) else { return 0 };
-        let mut msg = Vec::with_capacity(32 + channel.len() + message.len());
-        radixox_lib::shared_frame::encode_array_len(&mut msg, 3);
-        bulk(&mut msg, b"message");
-        bulk(&mut msg, channel);
-        bulk(&mut msg, message);
-        let mut sent = 0;
+        if self.art.space_is_empty::<Channels>() {
+            return 0;
+        }
         let mut over: Window<Slot> = SmallVec::new();
-        for &(slot, epoch) in list {
-            let o = &mut self.outs[slot as usize];
-            if o.epoch != epoch || !matches!(o.mode, Mode::Normal | Mode::Closing) {
-                continue;
-            }
-            o.out.extend_from_slice(&msg);
-            sent += 1;
-            if o.out.len() > PUBSUB_HARD {
-                over.push(slot);
-            } else if o.out.len() > PUBSUB_SOFT {
-                let since = *o.over_soft.get_or_insert(self.now);
-                if self.now.saturating_duration_since(since) > PUBSUB_SOFT_FOR {
-                    over.push(slot);
-                }
-            } else {
-                o.over_soft = None;
-            }
-            if !o.dirty {
-                o.dirty = true;
-                self.dirty.push(slot);
-            }
+        let Self { art, outs, dirty, now, .. } = self;
+        let list = art.subs_get::<Channels>(channel);
+        let mut sent = 0;
+        if !list.is_empty() {
+            let mut msg = Vec::with_capacity(32 + channel.len() + message.len());
+            radixox_lib::shared_frame::encode_array_len(&mut msg, 3);
+            bulk(&mut msg, b"message");
+            bulk(&mut msg, channel);
+            bulk(&mut msg, message);
+            sent += deliver(outs, dirty, *now, list, &msg, &mut over);
         }
         for slot in over {
             radixox_lib::rx_eprintln!("[pubsub] abonné {slot} trop lent : limite de sortie dépassée, connexion fermée");
@@ -3035,7 +3116,7 @@ impl Core {
         // réplication : ses propres plafonds) : fermé, comme `client-output-buffer-limit`.
         // Ici : tout envoi passe par `send` (fin de tour, envoi anticipé, suite d'un CQE).
         let o = &self.outs[slot as usize];
-        if !o.link && o.channels.is_empty() && o.pending_out() > self.cfg.client_output_limit {
+        if !o.link && o.subs == 0 && o.pending_out() > self.cfg.client_output_limit {
             radixox_lib::rx_eprintln!(
                 "[client] connexion {slot} : {} o de sortie en attente, au-delà de la limite ({} o) : fermée",
                 o.pending_out(),
@@ -3183,6 +3264,27 @@ impl Core {
 
     /// Vérifie la cohérence de tout l'état ; panique au premier écart.
     pub fn check_invariants(&self) {
+        // Pub/Sub : autant d'entrées dans les listes que de positions dans `ByConn`, et
+        // autant de positions que d'abonnements comptés par les connexions (chaque
+        // position est vérifiée slot par slot plus bas).
+        let mut in_lists = 0;
+        let mut patterns = 0;
+        let mut count = |_: &[u8], v: oxidart::space::SpaceVal<'_>| {
+            let oxidart::space::SpaceVal::Subs(l) = v else { panic!("liste attendue") };
+            assert!(!l.is_empty(), "liste d'abonnés vide gardée");
+            in_lists += l.len();
+        };
+        self.art.space_walk::<Channels>(b"", &mut count);
+        self.art.space_walk::<Patterns>(b"", |k, v| {
+            patterns += 1;
+            count(k, v)
+        });
+        let mut positions = 0;
+        self.art.space_walk::<ByConn>(b"", |_, _| positions += 1);
+        let counted: u64 = self.outs.iter().map(|o| o.subs as u64).sum();
+        assert_eq!(in_lists, positions, "Pub/Sub : listes et ByConn");
+        assert_eq!(positions as u64, counted, "Pub/Sub : ByConn et compteurs des connexions");
+        assert_eq!(patterns, self.numpat, "PUBSUB NUMPAT");
         let mut ring_items = vec![0u32; self.bufs.count() as usize];
         let n = self.outs.len().max(self.ins.len());
         assert!(self.fresh as usize <= n && self.fresh <= self.cfg.max_conn);
@@ -3207,12 +3309,15 @@ impl Core {
                 ring_items[span.bid as usize] += 1;
             }
             assert!(i.rx_ready <= i.rx.len());
-            for ch in &o.channels {
-                assert!(
-                    self.subs.get(ch).is_some_and(|l| l.contains(&(s as Slot, o.epoch))),
-                    "slot {s} abonné hors registre"
-                );
-            }
+            let mut n = 0;
+            self.art.space_walk::<ByConn>(&(s as Slot).to_be_bytes(), |k, v| {
+                let oxidart::space::SpaceVal::Pos(pos) = v else { panic!("ByConn : pas une position") };
+                let (kind, name) = (k[4], &k[5..]);
+                let list = if kind == SubKind::Pattern as u8 { self.art.subs_get::<Patterns>(name) } else { self.art.subs_get::<Channels>(name) };
+                assert_eq!(list.get(pos as usize), Some(&sub_entry(s as Slot, o.epoch)), "slot {s} : abonnement {} mal placé", name.escape_ascii());
+                n += 1;
+            });
+            assert_eq!(n, o.subs, "slot {s} : compteur d'abonnements");
             if o.aof_wait {
                 assert!(i.spans.is_empty(), "slot {s} parqué (AOF) : l'anneau ne doit pas être retenu");
                 assert!(self.aof_waiting.contains(&(s as Slot)), "slot {s} parqué (AOF) hors liste");
@@ -3330,7 +3435,7 @@ fn journal_finish(
 /// Exécute une commande d'une connexion.
 fn run_cmd(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) -> After {
     // Mode abonné : seules les commandes Pub/Sub, PING et QUIT passent.
-    if !o.channels.is_empty() && o.client.authed {
+    if o.subs != 0 && o.client.authed {
         match cmd {
             Cmd::Ping(msg) => {
                 // RESP2 en mode abonné : [pong, message], comme Redis.

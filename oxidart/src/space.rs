@@ -247,6 +247,11 @@ impl OxidArt {
         }
         debug_assert!(!self.window.is_open(), "espace interne dans une fenêtre AMAC");
         let count = self.key_count;
+        if !S::COUNTED {
+            // les chemins d'écriture comptent toujours : loin de 0, aucun débordement (vérifié
+            // en debug) avant la remise en place
+            self.key_count = usize::MAX / 2;
+        }
         self.cow_off = !S::COW;
         let r = f(self);
         self.cow_off = false;

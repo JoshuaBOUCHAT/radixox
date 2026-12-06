@@ -210,8 +210,9 @@ pub struct ConnOut {
     /// DURABILITY_DESIGN.md §7.5) : (début de la réponse dans `out`, marque).
     /// Rien à partir du premier début retenu ne part (ordre des réponses).
     pub holds: alloc::collections::VecDeque<(usize, u64)>,
-    /// Canaux abonnés (Pub/Sub) ; non vide = mode abonné.
-    pub channels: Vec<SharedByte>,
+    /// Abonnements (canaux + motifs) ; non nul = mode abonné. Les abonnements eux-mêmes
+    /// sont dans l'arbre (`ByConn`, ROOTS_DESIGN.md §5.2).
+    pub subs: u32,
     /// Depuis quand `out` dépasse la limite souple des abonnés.
     pub over_soft: Option<Instant>,
     /// Lien sortant de réplication (DURABILITY_DESIGN.md §10) : ce qu'il reçoit
@@ -249,7 +250,7 @@ impl ConnOut {
             block_wait: None,
             write_mark: 0,
             holds: Default::default(),
-            channels: Vec::new(),
+            subs: 0,
             over_soft: None,
             link: false,
             connecting: false,

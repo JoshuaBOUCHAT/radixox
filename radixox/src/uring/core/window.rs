@@ -399,7 +399,7 @@ impl<'f> Amac<'f> {
             let from = n;
             let mut fits = true;
             let hinted = o.client.authed
-                && o.channels.is_empty()
+                && o.subs == 0
                 && (blocked.is_empty() || produced_key(&it.cmd).is_none_or(|k| !blocked.watched(k)))
                 && crate::exec::hint_keys(&it.cmd, |k| {
                     if n < B {
@@ -628,7 +628,7 @@ impl Exec<'_> {
         let plan = self.journal.is_some().then(|| (journal::plan(&cmd), o.out.len()));
         // Producteur sur une clé attendue (§14.3). LPUSH / RPUSH sur clé absente :
         // service direct, seul le reste est posé ; les autres : exécutés, puis servis.
-        let produced = if self.blocked.is_empty() || !o.client.authed || !o.channels.is_empty() {
+        let produced = if self.blocked.is_empty() || !o.client.authed || o.subs != 0 {
             None
         } else {
             produced_key(&cmd).filter(|k| self.blocked.watched(k))
