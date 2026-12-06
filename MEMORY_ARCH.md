@@ -2328,3 +2328,110 @@ justes.
 - `INFO` : `mem_handles_live`, `mem_handles_table_bytes`.
 - La liste différée pendant une save (§19.4) n'est pas encore faite : la save écrit encore
   les ZSet d'un bloc au `begin` (ANALYSE_ART_UNIFIE §13.12).
+
+## 20. Contrôle des mappings et huge pages (2026-12-06, conception)
+
+Rien d'implémenté. Décisions et pistes de la session du 2026-12-06 (audit des connexions).
+
+### 20.1 Ce que le noyau fait sans qu'on le demande
+
+- Machine de dev : THP `always`, `defrag` `defer+madvise`, `khugepaged/max_ptes_none` 511, mTHP
+  (16 Kio à 1 Mio) à `never`, seule la taille 2 Mio active (`inherit`). Arch, CachyOS et RHEL
+  sont en `always` par défaut ; Debian et Ubuntu en `madvise`.
+- En `always`, toute plage anonyme non marquée peut recevoir une huge page à la faute **ou
+  plus tard par khugepaged** ; avec `max_ptes_none` 511, une seule page de 4 Kio touchée dans
+  une zone de 2 Mio suffit à la faire monter à 2 Mio résidents.
+- `MADV_NOHUGEPAGE` (drapeau `VM_NOHUGEPAGE` de la VMA) interdit la faute en huge page,
+  khugepaged et les mTHP ; `MADV_COLLAPSE` le respecte aussi. Il vaut pour la plage telle
+  qu'elle est au moment de l'appel : à poser juste après le `mmap`, avant toute écriture.
+- `madvise` vaut sur toute sous-plage alignée sur 4 Kio : une réservation peut avoir des
+  sections en 2 Mio et d'autres en 4 Kio (la VMA est découpée). Une section huge doit être
+  alignée sur 2 Mio, début et fin. Passer de huge à 4 Kio ne casse pas les huge pages déjà
+  en place.
+- **`defrag` `defer+madvise`** : une faute dans une plage `MADV_HUGEPAGE` sans page de 2 Mio
+  libre fait un **compactage synchrone** dans la faute, sur le thread métier. C'est déjà le cas
+  du pool, de HiSlab et de `BigBuf` : source possible de p99.99 jamais mesurée (§20.4).
+
+### 20.2 Prendre le contrôle en amont
+
+- **`prctl(PR_SET_THP_DISABLE, 1, PR_THP_DISABLE_EXCEPT_ADVISED)`** au démarrage : le
+  processus se comporte comme en `madvise` quel que soit le réglage système ; aucune plage
+  ne reçoit de huge page sans `MADV_HUGEPAGE` explicite (libc, pile, anneaux io_uring
+  compris). Constante présente dans les en-têtes de la machine (`linux/prctl.h`) ; version
+  du noyau qui l'a fusionnée à vérifier (série de 2025, man-pages 6.18). Repli sur un noyau
+  plus ancien (`EINVAL`, cible ≥ 6.12) : `MADV_NOHUGEPAGE` explicite sur tout ce qui n'est
+  pas voulu en huge.
+- Journaliser au démarrage la politique THP (`enabled`, `defrag`, `max_ptes_none`).
+- `INFO` : `AnonHugePages` de `/proc/self/smaps_rollup` et les compteurs THP de
+  `/proc/vmstat` (`thp_fault_alloc`, `thp_fault_fallback`, `thp_collapse_alloc`,
+  `compact_stall` ; système, pas par processus) ; `tests/memory.rs` : `smaps_rollup` contre
+  le registre des pages.
+- Autres leviers : `MAP_NORESERVE` (réserver sans engager), `MAP_FIXED_NOREPLACE`,
+  `MADV_POPULATE_WRITE` (5.14, préfaute sans écrire), `MADV_GUARD_INSTALL` (pages de garde
+  sans découper la VMA), `MAP_HUGETLB` (pool hugetlbfs réservé par l'admin : 2 Mio garantis,
+  sans compactage ; écarté tant qu'il faut une config système).
+
+### 20.3 `Region` : 4 Kio au départ, promotion dynamique
+
+Décidé (utilisateur, 2026-12-06) : **promotion dynamique**. Une région (réservation virtuelle
+large, `MADV_NOHUGEPAGE` au départ) passe en huge chaque zone de 2 Mio alignée
+**entièrement remplie** : même résident qu'en 4 Kio, une entrée de TLB au lieu de 512 ; la
+dernière zone, partielle, ne gaspille rien.
+
+- La faute reste en 4 Kio : jamais de compactage sur le thread métier.
+- Promotion : `MADV_HUGEPAGE` puis `MADV_COLLAPSE` sur la zone pleine, **envoyés par
+  io_uring** (`IORING_OP_MADVISE`) : `io_madvise_prep` force toujours l'asynchrone
+  (`REQ_F_FORCE_ASYNC`), l'appel `do_madvise` tourne dans un worker io-wq du noyau ; aucune
+  restriction sur la valeur d'advice côté io_uring. Le compactage et la copie de 2 Mio se font
+  hors du thread métier. **À mesurer** : attente du thread métier s'il touche la zone pendant
+  la fusion (verrous de la VMA / des tables de pages ; ordre de grandeur attendu : la copie,
+  ~100 µs).
+- Variante « service de fond » : `MADV_POPULATE_WRITE` par io_uring sur la zone suivante,
+  marquée huge, pour l'avoir résidente avant d'y arriver ; coûte jusqu'à 2 Mio d'avance,
+  réservé aux régions déjà grandes.
+- Registre des pages : une zone compte selon son état (pleine : 2 Mio dans les deux cas).
+- Utilisateurs, dans l'ordre : table des connexions `ins` / `outs` (`VirtualVec`, 64 K slots
+  réservés, ~24 Mo virtuels, 368 o par slot mesurés le 2026-12-06 : 96 + 272) ; table des
+  curseurs SCAN (`Cursors::slots`, bornée par `max` = 65 536) ; arène FIFO du journal ;
+  **HiSlab** (aujourd'hui une huge page dès le premier nœud par slab, ~14 Mo minimum pour une
+  base presque vide), chantier mesuré à part (A/B débit et résident d'une petite base).
+- Base existante : `MapArr` (`radixox-lib/src/large.rs:105`).
+
+### 20.4 À investiguer : p99.99, lectures ou écritures ?
+
+Hypothèse : les fautes de page n'arrivent qu'à la première écriture d'une page neuve
+(croissance d'une slab, page neuve du pool), donc la queue de latence liée au compactage
+serait côté écritures. Les lectures peuvent aussi attendre une fusion khugepaged en cours
+sur leur zone, ou les invalidations de TLB après un rendu de pages (`MADV_DONTNEED`).
+Mesure à faire : p99.99 d'une charge en lecture seule sur base préchargée contre une charge
+d'écriture en croissance, deltas de `/proc/vmstat` (`thp_fault_alloc`, `compact_stall`,
+`thp_collapse_alloc`) pendant la fenêtre ; corréler les pics.
+
+**Mesures du 2026-12-06** (`scripts/thp_bench.sh run`, af60817, `radixox-nostd` sur le CPU 0,
+memtier 4 × 20 clients sur 2-5, 1 M clés de 100 o, THP `always` + `defrag` `defer+madvise`,
+profil `performance`, un passage par cas : ordres de grandeur). Mémoire fragmentée par
+`FRAGMENT_GB=15` (`scripts/thp_fragment.py` : 15 Gio pris, une page de 4 Kio sur deux rendue,
+derniers blocs de 2 Mio pris en huge pages ; reste 10 Mio en blocs de 2 Mio libres).
+
+| Cas | Phase | p1 : ops/s, p99.9 / p99.99 (ms) | p16 : ops/s, p99.9 / p99.99 (ms) | Noyau pendant la phase (p1) |
+|---|---|---|---|---|
+| non fragmentée (14 Gio de blocs libres) | croissance | 278 k, 0,48 / 0,79 | 2,41 M, 0,94 / 1,08 | 70 huge pages, 0 compactage |
+| | lecture | 276 k, 0,42 / 0,78 | 2,41 M, 0,86 / 1,10 | rien |
+| | réécriture | 277 k, 0,45 / 0,85 | 2,34 M, 0,91 / 1,15 | rien |
+| fragmentée (passage 3) | croissance | 274 k, **1,13 / 2,51** | 2,39 M, 1,42 / 1,42 | **17 compactages synchrones**, 3 replis en 4 Kio, 11,6 k pages migrées, 55 k pages de cache reprises par kswapd |
+| | lecture | 275 k, 0,42 / 0,79 | 2,37 M, 0,74 / 1,09 | rien |
+| | réécriture | 274 k, 0,43 / 0,80 | 2,30 M, 0,90 / 1,27 | rien |
+
+- **Hypothèse confirmée pour la croissance** : sans bloc de 2 Mio libre, les fautes en huge
+  page des régions `MADV_HUGEPAGE` (pool, HiSlab) compactent sur le thread métier ; p99.99
+  ×3 en p1 (0,79 → 2,51 ms), ×1,3 en p16 ; le débit ne bouge pas.
+- **Lecture et réécriture sans croissance : pas d'effet** quand le noyau est calme. Un
+  passage précédent (passage 2, même réglage) avait montré lecture p99.99 4,96 ms et
+  réécriture 6,66 ms en p1, avec 31 huge pages allouées ailleurs dans le système pendant la
+  lecture : activité de fond du noyau (kcompactd, kswapd) encore en cours après la
+  croissance, **non reproduit** au passage 3. À confirmer avec plusieurs passages : les
+  lectures peuvent pâtir de la migration de nos pages par le compactage de fond.
+- Conséquence pour §20.3 : la faute en 4 Kio + promotion par `MADV_COLLAPSE` via io_uring
+  retire ce coût du thread métier ; à mesurer avec le même script quand `Region` existera.
+- Sans sudo, `defrag` n'a pas été varié (`thp_bench.sh defrag never|always` à lancer par
+  l'utilisateur) ; `thp_bench.sh compact` (sudo) remet la mémoire en état.
