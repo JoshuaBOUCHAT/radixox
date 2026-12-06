@@ -4,3 +4,4 @@ callgrind.out*
 vgcore*
 IR:
 scripts/uuidload/target
+scripts/pubsubload/target
