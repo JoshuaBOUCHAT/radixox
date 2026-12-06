@@ -740,7 +740,7 @@ impl SaveCursor {
             Tag::ZSet => format::T_ZSET,
             Tag::List => format::T_LIST,
             Tag::Bitset => format::T_BITSET,
-            Tag::None => unreachable!(),
+            Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
         };
         // I1 : lcp calculé à la visite, valide à l'écriture (ordre FIFO).
         let lcp = self.min_trunc.min(self.prev_len);
@@ -793,7 +793,7 @@ impl SaveCursor {
                 }
                 // ZSet, List : terme ajouté par leur sérialiseur, qui lit la vue T0
                 Tag::Hash | Tag::Set | Tag::ZSet | Tag::List | Tag::Bitset => key = Some((p(), self.path.clone(), exp)),
-                Tag::None => unreachable!(),
+                Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
             }
         }
         let val = unsafe {
@@ -833,7 +833,7 @@ impl SaveCursor {
                 Tag::ZSet => PVal::ZSet(val.idx),
                 Tag::List => PVal::List(val.idx),
                 Tag::Bitset => PVal::Bitset(val.idx),
-                Tag::None => unreachable!(),
+                Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
             }
         };
         self.pending.push_back(Pending { head, val, key });

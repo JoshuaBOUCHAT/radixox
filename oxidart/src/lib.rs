@@ -86,6 +86,7 @@ mod load;
 pub(crate) mod node;
 pub mod save;
 pub mod scommand;
+pub mod space;
 pub(crate) mod small;
 pub mod value;
 pub mod zcommand;
@@ -119,6 +120,9 @@ mod test_diff;
 
 #[cfg(test)]
 mod test_detached;
+
+#[cfg(all(test, feature = "regex"))]
+mod test_space;
 
 use radixox_lib::hislab::TaggedHiSlab;
 use radixox_lib::shared_byte::SharedByte;
@@ -199,6 +203,9 @@ pub struct OxidArt {
     pub amac_stats: AmacStats,
     /// Curseur de l'évicteur TTL : prochain slot à examiner dans le bitmap tagué.
     evict_cursor: u32,
+    /// Opération d'un espace interne sans COW en cours ([`space`]) : la barrière de save
+    /// oublie les nœuds touchés au lieu de les capturer.
+    pub(crate) cow_off: bool,
     /// Curseur de l'éviction `maxmemory` (bitmap d'occupation ou tagué selon la politique).
     mem_cursor: u32,
     _live: gc::LiveTree,
@@ -387,6 +394,7 @@ impl OxidArt {
             window: prefetch_batch::WindowState::new(),
             amac_stats: AmacStats::default(),
             evict_cursor: 0,
+            cow_off: false,
             mem_cursor: 0,
             _live: gc::LiveTree::new(),
         }
@@ -634,12 +642,14 @@ impl OxidArt {
         self.map.remove(idx).expect("remove_node : slot libre")
     }
 
-    /// Barrière : capture l'image T0 du nœud s'il est encore intact.
+    /// Barrière : capture l'image T0 du nœud s'il est encore intact. Dans un espace sans
+    /// COW (`cow_off`, [`space`]), le nœud est seulement oublié : la save ne le lit jamais,
+    /// et son slot, s'il est réutilisé par une clé, ne passe plus pour intact.
     #[inline]
     fn before_write(&mut self, idx: u32) {
-        let Self { map, save, .. } = self;
+        let Self { map, save, cow_off, .. } = self;
         let OxidSave { barrier, childs, leaves, .. } = save;
-        barrier.before_write(idx, || {
+        barrier.before_write_or_forget(idx, *cow_off, || {
             let node = map.get(idx).expect("intact à T0 ⇒ encore occupé");
             NodeImage::capture(node, childs, leaves)
         });
@@ -684,7 +694,12 @@ impl OxidArt {
     /// passe par `idx` avec `cur` octets consommés.
     #[cfg(debug_assertions)]
     fn on_path(&self, key: &[u8], idx: u32, cur: usize) -> bool {
-        let (mut x, mut c) = (KEYS, 0);
+        // la racine de l'espace de `idx`
+        let mut root = idx;
+        while root >= ROOTS {
+            root = self.node(root).parent_idx;
+        }
+        let (mut x, mut c) = (root, 0);
         loop {
             if (x, c) == (idx, cur) {
                 return true;
@@ -707,7 +722,13 @@ impl OxidArt {
     }
 
     pub(crate) fn locate(&self, key: &[u8]) -> Option<Loc> {
-        let mut idx = KEYS;
+        self.locate_from(KEYS, key)
+    }
+
+    /// [`locate`](Self::locate) sous la racine `root` (espaces internes).
+    #[inline]
+    pub(crate) fn locate_from(&self, root: u32, key: &[u8]) -> Option<Loc> {
+        let mut idx = root;
         let mut cur = 0;
         loop {
             let node = self.node(idx);
@@ -1278,8 +1299,13 @@ impl OxidArt {
     /// Descente vers `prefix`. `path` (vidé d'abord) reçoit la clé complète
     /// du nœud trouvé, ou de la feuille.
     pub(crate) fn find_prefix(&self, prefix: &[u8], path: &mut Vec<u8>) -> PrefixHit {
+        self.find_prefix_from(KEYS, prefix, path)
+    }
+
+    /// [`find_prefix`](Self::find_prefix) sous la racine `root`.
+    pub(crate) fn find_prefix_from(&self, root: u32, prefix: &[u8], path: &mut Vec<u8>) -> PrefixHit {
         path.clear();
-        let mut idx = KEYS;
+        let mut idx = root;
         let mut cur = 0;
         loop {
             if cur == prefix.len() {
@@ -1711,6 +1737,8 @@ impl OxidArt {
         pick: impl Fn(Option<u64>, Tag, &ValUnion) -> bool,
         on_key: &mut impl FnMut(&[u8]),
     ) -> usize {
+        // les espaces internes ne sont jamais évincés (ROOTS_DESIGN.md §3.5)
+        let pick = |ttl: Option<u64>, tag: Tag, val: &ValUnion| !tag.is_internal() && pick(ttl, tag, val);
         let node = self.node(idx);
         let own = node.has_val() && pick(node.exp_and_radix.exp(), node.tag, &node.val);
         let mut leaves: radixox_lib::small_vec::SmallVec<16, (u8, radixox_lib::small_vec::SmallVec<16, u8>)> = radixox_lib::small_vec::SmallVec::new();

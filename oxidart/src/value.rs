@@ -31,12 +31,24 @@ pub(crate) enum Tag {
     SetSmall = 8,
     /// Bitset (BITSET_DESIGN.md §10) : `ValUnion::idx` = en-tête dans `crate::bitset`.
     Bitset = 9,
+    /// Espaces internes seulement (ROOTS_DESIGN.md §3.7) : liste d'entrées `u64` d'un canal
+    /// ou d'un motif, `ValUnion::ptr` vers un bloc `crate::space::subs` du pool.
+    Subs = 10,
+    /// Espaces internes seulement : un `u32` (position d'une entrée dans sa liste),
+    /// `ValUnion::integer`.
+    Pos = 11,
 }
 
 impl Tag {
+    /// Valeur d'un espace interne : jamais vue par une commande de données, jamais évincée.
+    #[inline]
+    pub(crate) fn is_internal(self) -> bool {
+        self as u8 >= Tag::Subs as u8
+    }
+
     pub(crate) fn redis_type(self) -> RedisType {
         match self {
-            Tag::None => RedisType::None,
+            Tag::None | Tag::Subs | Tag::Pos => RedisType::None,
             Tag::Int | Tag::Bytes => RedisType::String,
             Tag::Hash | Tag::HashSmall => RedisType::Hash,
             Tag::List => RedisType::List,
@@ -404,6 +416,7 @@ pub(crate) unsafe fn value_from_raw_ref(tag: Tag, val: &ValUnion) -> Value {
             Tag::ZSet => Value::ZSet(zset_ref(val.idx).clone()),
             Tag::List => Value::List(list_ref(val.idx).iter().cloned().collect()),
             Tag::Bitset => Value::Bitset(crate::bitset::get(val.idx).to_vec()),
+            Tag::Subs | Tag::Pos => panic!("value_from_raw_ref : valeur d'un espace interne"),
         }
     }
 }
@@ -451,6 +464,7 @@ pub(crate) unsafe fn value_take_raw(tag: Tag, val: ValUnion) -> Value {
                 crate::bitset::free(val.idx);
                 Value::Bitset(v)
             }
+            Tag::Subs | Tag::Pos => panic!("value_take_raw : valeur d'un espace interne"),
         }
     }
 }
@@ -470,7 +484,8 @@ pub(crate) unsafe fn drop_raw(tag: Tag, val: &mut ValUnion) {
             Tag::ZSet => free_zset(val.idx),
             Tag::List => free_list(val.idx),
             Tag::Bitset => crate::bitset::free(val.idx),
-            Tag::Int | Tag::None => {}
+            Tag::Subs => crate::space::subs::free(val.ptr),
+            Tag::Int | Tag::None | Tag::Pos => {}
         }
     }
 }

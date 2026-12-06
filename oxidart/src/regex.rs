@@ -9,7 +9,7 @@ use regex_automata::util::syntax;
 use regex_automata::{Anchored, Input, MatchError};
 
 use crate::node::EntryRef;
-use crate::value::{Value, value_from_raw_ref};
+use crate::value::{Tag, ValUnion, Value, value_from_raw_ref};
 use crate::{OxidArt, expired};
 use radixox_lib::shared_byte::SharedByte;
 
@@ -73,10 +73,38 @@ impl OxidArt {
     /// `.` matches any single byte (including `\n`), and `\xNN` matches the
     /// raw byte `NN` (e.g. `\xFF`, which is not valid UTF-8 on its own).
     pub fn getn_regex(&self, pattern: &str) -> Result<Vec<(SharedByte, Value)>, RegexError> {
-        let dfa = DFA::builder()
-            // Bornes : un motif comme `*a` + 40 `?` (`.*a.{40}`) a ~2^40 états
-            // déterministes ; sans limite, un seul KEYS fige le serveur. Au-delà,
-            // erreur (« motif trop complexe ») en quelques ms.
+        // Bornes : un motif comme `*a` + 40 `?` (`.*a.{40}`) a ~2^40 états déterministes ;
+        // sans limite, un seul KEYS fige le serveur. Au-delà, erreur (« motif trop
+        // complexe ») en quelques ms (`glob_dfa`).
+        let dfa = Self::glob_dfa(pattern)?;
+        let mut results = Vec::new();
+        let start = dfa.start_state_forward(&Input::new(b"").anchored(Anchored::Yes))?;
+        let now = self.now;
+        self.collect_regex(&dfa, crate::KEYS, start, &mut |k: &[u8], tag, val: &ValUnion, exp| {
+            if !expired(exp, now) {
+                // SAFETY: valeur réelle, tag cohérent.
+                results.push((SharedByte::from_slice(k), unsafe { value_from_raw_ref(tag, val) }));
+            }
+        });
+        Ok(results)
+    }
+
+    /// Clés de la racine `root` qui vérifient le glob Redis `glob` (espaces internes :
+    /// `PUBSUB CHANNELS motif`), élaguées par la DFA ; `f(clé, tag, valeur)`.
+    pub(crate) fn glob_walk_from(
+        &self,
+        root: u32,
+        glob: &[u8],
+        f: &mut impl FnMut(&[u8], Tag, &ValUnion),
+    ) -> Result<(), RegexError> {
+        let dfa = Self::glob_dfa(&glob_to_regex(glob))?;
+        let start = dfa.start_state_forward(&Input::new(b"").anchored(Anchored::Yes))?;
+        self.collect_regex(&dfa, root, start, &mut |k: &[u8], tag, val: &ValUnion, _| f(k, tag, val));
+        Ok(())
+    }
+
+    fn glob_dfa(pattern: &str) -> Result<DFA<Vec<u32>>, RegexError> {
+        Ok(DFA::builder()
             .configure(
                 DFA::config()
                     .dfa_size_limit(Some(DFA_SIZE_LIMIT))
@@ -89,12 +117,7 @@ impl OxidArt {
                     .dot_matches_new_line(true),
             )
             .thompson(thompson::Config::new().utf8(false))
-            .build(pattern)?;
-        let mut results = Vec::new();
-        let start = dfa.start_state_forward(&Input::new(b"").anchored(Anchored::Yes))?;
-
-        self.collect_regex(&dfa, crate::KEYS, start, &mut results);
-        Ok(results)
+            .build(pattern)?)
     }
 
     /// Keys matching a Redis glob pattern (`*`, `?`, `[...]`, `\x`), byte-wise.
@@ -113,9 +136,8 @@ impl OxidArt {
         dfa: &DFA<Vec<u32>>,
         root_idx: u32,
         start_state: StateID,
-        results: &mut Vec<(SharedByte, Value)>,
+        f: &mut impl FnMut(&[u8], Tag, &ValUnion, Option<u64>),
     ) {
-        let now = self.now;
         let mut path: Vec<u8> = Vec::new();
         // (nœud, longueur de la clé du parent, radix vers le nœud, état après
         // le radix ; la racine n'a pas de radix)
@@ -134,12 +156,8 @@ impl OxidArt {
                 }
             }
             path.extend_from_slice(&node.prefix);
-            if node.has_val()
-                && !expired(node.exp_and_radix.exp(), now)
-                && dfa.is_match_state(dfa.next_eoi_state(state))
-            {
-                // SAFETY: valeur réelle, tag cohérent.
-                results.push((SharedByte::from_slice(&path), unsafe { value_from_raw_ref(node.tag, &node.val) }));
+            if node.has_val() && dfa.is_match_state(dfa.next_eoi_state(state)) {
+                f(&path, node.tag, &node.val, node.exp_and_radix.exp());
             }
             let base = path.len();
             'entry: for (radix, e) in node.iter() {
@@ -165,9 +183,8 @@ impl OxidArt {
                             }
                             path.extend_from_slice(sfx);
                         }
-                        if !expired(ttl, now) && dfa.is_match_state(dfa.next_eoi_state(s)) {
-                            // SAFETY: valeur réelle, tag cohérent.
-                            results.push((SharedByte::from_slice(&path), unsafe { value_from_raw_ref(tag, val) }));
+                        if dfa.is_match_state(dfa.next_eoi_state(s)) {
+                            f(&path, tag, val, ttl);
                         }
                     }
                 }

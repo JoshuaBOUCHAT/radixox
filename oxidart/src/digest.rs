@@ -248,7 +248,7 @@ unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val:
                 });
                 d.add(seq_term(key, format::T_BITSET, exp, (sum, n)));
             }
-            Tag::None => unreachable!("valeur sans tag"),
+            Tag::None | Tag::Subs | Tag::Pos => unreachable!("valeur sans tag ou interne"),
         }
     }
 }

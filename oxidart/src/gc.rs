@@ -165,7 +165,12 @@ fn visit_val(tag: Tag, val: &mut ValUnion, v: &mut impl GcVisitor) {
                 v.page(&mut val.ptr, size);
                 small::entries_mut::<1>(val.ptr).iter_mut().flatten().for_each(|sb| v.bytes(sb));
             }
-            // Int, conteneurs par idx (visités dans leur slab)
+            // liste d'un canal ou d'un motif : objet de structure, seul le nœud la tient
+            Tag::Subs => {
+                let size = crate::space::subs::block_bytes(val.ptr);
+                v.page(&mut val.ptr, size);
+            }
+            // Int, Pos, conteneurs par idx (visités dans leur slab)
             _ => {}
         }
     }

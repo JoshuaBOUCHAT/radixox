@@ -152,6 +152,20 @@ impl<I> SaveBarrier<I> {
         }
     }
 
+    /// Comme [`Self::before_write`] ; avec `forget`, le slot intact est seulement marqué
+    /// « plus à lire » sans image (nœud que la save ne parcourt pas : espaces internes
+    /// d'oxidart). Son slot, réutilisé plus tard, ne passe pas pour intact.
+    #[inline]
+    pub fn before_write_or_forget(&mut self, idx: u32, forget: bool, capture: impl FnOnce() -> I) {
+        if self.active && self.intact.get(idx as usize) {
+            if forget {
+                self.intact.clear(idx as usize);
+            } else {
+                self.capture(idx, capture);
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn capture(&mut self, idx: u32, capture: impl FnOnce() -> I) {
