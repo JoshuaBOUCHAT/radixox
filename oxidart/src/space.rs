@@ -395,4 +395,105 @@ impl OxidArt {
             moved
         })
     }
+
+    /// Motifs de [`Patterns`] qui vérifient `channel` (ROOTS_DESIGN.md §5.4), chacun une
+    /// fois avec sa liste d'abonnés. Descente de `channel` depuis la racine en comparant
+    /// chaque octet de l'arbre (chemins compressés, radix, suffixes) : littéral égal →
+    /// on continue, différent → branche coupée ; un octet spécial (`*` `?` `[` `\`) rend
+    /// candidat tout ce qui est en dessous, vérifié par `glob_match` (sauf « préfixe +
+    /// `*` », déjà vérifié par la descente). Un spécial n'est jamais suivi comme un
+    /// littéral, même si `channel` contient le même octet. Coût : O(longueur du canal)
+    /// plus un `glob_match` par candidat.
+    #[cfg(feature = "regex")]
+    pub fn patterns_matching(&self, channel: &[u8], mut f: impl FnMut(&[u8], &[u64])) {
+        const SPECIAL: [u8; 4] = [b'*', b'?', b'[', b'\\'];
+        let special = |b: u8| SPECIAL.contains(&b);
+        // candidat : `lit` octets du motif déjà vérifiés littéralement
+        let mut cand = |k: &[u8], lit: usize, tag: Tag, val: &ValUnion| {
+            let fast = k.len() == lit + 1 && k[lit] == b'*';
+            if fast || crate::regex::glob_match(k, channel) {
+                // SAFETY: valeur de l'arbre, tag cohérent.
+                if let SpaceVal::Subs(l) = unsafe { SpaceVal::view(tag, val) } {
+                    f(k, l);
+                }
+            }
+        };
+        let mut path: Vec<u8> = Vec::new();
+        // (nœud, octets du canal consommés après son radix, longueur de `path` avant son
+        // radix, radix vers le nœud)
+        let mut stack: Vec<(u32, usize, usize, Option<u8>)> = vec![(Patterns::ROOT, 0, 0, None)];
+        'node: while let Some((idx, mut cur, plen, radix)) = stack.pop() {
+            path.truncate(plen);
+            path.extend(radix);
+            let node = self.node(idx);
+            let start = path.len();
+            for (i, &b) in node.prefix.iter().enumerate() {
+                if special(b) {
+                    path.extend_from_slice(&node.prefix);
+                    self.walk(idx, &mut path, |k, tag, val, _| cand(k, start + i, tag, val));
+                    continue 'node;
+                }
+                if channel.get(cur) != Some(&b) {
+                    continue 'node;
+                }
+                cur += 1;
+            }
+            path.extend_from_slice(&node.prefix);
+            let base = path.len();
+            if cur == channel.len() && node.has_val() {
+                // motif sans spécial, égal au canal
+                cand(&path, base, node.tag, &node.val);
+            }
+            // entrées spéciales : tout ce qui est dessous est candidat
+            for sp in SPECIAL {
+                match node.get(sp) {
+                    None => {}
+                    Some(EntryRef::Leaf { tag, val, sfx, .. }) => {
+                        path.truncate(base);
+                        path.push(sp);
+                        path.extend_from_slice(sfx.map_or(&[][..], |p| p));
+                        cand(&path, base, tag, val);
+                    }
+                    Some(EntryRef::Child(c)) => {
+                        path.truncate(base);
+                        path.push(sp);
+                        path.extend_from_slice(&self.node(c).prefix);
+                        self.walk(c, &mut path, |k, tag, val, _| cand(k, base, tag, val));
+                    }
+                }
+            }
+            path.truncate(base);
+            // l'entrée littérale du prochain octet du canal
+            let Some(&r) = channel.get(cur) else { continue };
+            if special(r) {
+                continue;
+            }
+            match node.get(r) {
+                None => {}
+                Some(EntryRef::Child(c)) => stack.push((c, cur + 1, base, Some(r))),
+                Some(EntryRef::Leaf { tag, val, sfx, .. }) => {
+                    let sfx: &[u8] = sfx.map_or(&[], |p| p);
+                    path.push(r);
+                    path.extend_from_slice(sfx);
+                    let mut c = cur + 1;
+                    let mut matched = true;
+                    for (i, &b) in sfx.iter().enumerate() {
+                        if special(b) {
+                            cand(&path, base + 1 + i, tag, val);
+                            matched = false;
+                            break;
+                        }
+                        if channel.get(c) != Some(&b) {
+                            matched = false;
+                            break;
+                        }
+                        c += 1;
+                    }
+                    if matched && c == channel.len() {
+                        cand(&path, path.len(), tag, val);
+                    }
+                }
+            }
+        }
+    }
 }

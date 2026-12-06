@@ -742,6 +742,124 @@ fn pubsub_flow() {
     assert_eq!(f.take(publ), ":0\r\n");
 }
 
+/// PSUBSCRIBE : `pmessage` (motif, canal, message), une livraison par (abonnement,
+/// message) ; PUBSUB CHANNELS / NUMSUB / NUMPAT.
+#[test]
+fn psubscribe_and_pubsub_introspection() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let sub = f.connect();
+    let publ = f.connect();
+    f.send(sub, b"PSUBSCRIBE news.* n*\r\nSUBSCRIBE news.it\r\n");
+    f.settle();
+    assert_eq!(
+        f.take(sub),
+        "*3\r\n$10\r\npsubscribe\r\n$6\r\nnews.*\r\n:1\r\n\
+         *3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:2\r\n\
+         *3\r\n$9\r\nsubscribe\r\n$7\r\nnews.it\r\n:3\r\n"
+    );
+    f.send(publ, b"PUBLISH news.it hi\r\nPUBLISH nope x\r\nPUBLISH other y\r\n");
+    f.settle();
+    assert_eq!(f.take(publ), ":3\r\n:1\r\n:0\r\n");
+    let got = f.take(sub);
+    assert!(got.starts_with("*3\r\n$7\r\nmessage\r\n$7\r\nnews.it\r\n$2\r\nhi\r\n"), "{got}");
+    assert!(got.contains("*4\r\n$8\r\npmessage\r\n$6\r\nnews.*\r\n$7\r\nnews.it\r\n$2\r\nhi\r\n"), "{got}");
+    assert!(got.contains("*4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$7\r\nnews.it\r\n$2\r\nhi\r\n"), "{got}");
+    assert!(got.ends_with("*4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnope\r\n$1\r\nx\r\n"), "{got}");
+    f.send(publ, b"PUBSUB NUMPAT\r\nPUBSUB CHANNELS\r\nPUBSUB CHANNELS n?ws*\r\nPUBSUB NUMSUB news.it zz\r\nPUBSUB FOO\r\n");
+    f.settle();
+    assert_eq!(
+        f.take(publ),
+        ":2\r\n*1\r\n$7\r\nnews.it\r\n*1\r\n$7\r\nnews.it\r\n*4\r\n$7\r\nnews.it\r\n:1\r\n$2\r\nzz\r\n:0\r\n\
+         -ERR unknown subcommand 'FOO'. Try PUBSUB HELP.\r\n"
+    );
+    f.send(sub, b"PUNSUBSCRIBE\r\n");
+    f.settle();
+    assert_eq!(
+        f.take(sub),
+        "*3\r\n$12\r\npunsubscribe\r\n$2\r\nn*\r\n:2\r\n*3\r\n$12\r\npunsubscribe\r\n$6\r\nnews.*\r\n:1\r\n"
+    );
+    f.send(publ, b"PUBSUB NUMPAT\r\nPUBLISH news.it z\r\n");
+    f.settle();
+    assert_eq!(f.take(publ), ":0\r\n:1\r\n");
+}
+
+/// Abonnements aléatoires (canaux et motifs, désabonnements avec ou sans argument,
+/// fermetures et reconnexions) contre un modèle : chaque PUBLISH compte exactement les
+/// livraisons attendues ; `check_invariants` (à chaque `settle`) vérifie chaque position
+/// de `ByConn` et les comptes.
+#[test]
+fn pubsub_random_against_model() {
+    use oxidart::regex::glob_match;
+    use std::collections::BTreeSet;
+    let chans = ["news", "news:1", "news:12", "user:1", "a[b]", "x", "h*llo"];
+    let pats = ["news*", "news:?", "*", "user:*", "a[b]", "h\\*llo", "x", "n[a-f]ws*"];
+    let mut f = Fake::new(Config { max_conn: 64, reserved: 0, ..Config::default() });
+    let publ = f.connect();
+    let mut rng = Rng(0x5EED_0F_0B5);
+    // (slot, canaux, motifs)
+    let mut subs: Vec<(Slot, BTreeSet<&str>, BTreeSet<&str>)> = (0..12).map(|_| (f.connect(), BTreeSet::new(), BTreeSet::new())).collect();
+    for step in 0..3000 {
+        let i = rng.below(subs.len() as u64) as usize;
+        let pick = |rng: &mut Rng, pool: &[&'static str]| -> Vec<&'static str> {
+            (0..1 + rng.below(3)).map(|_| pool[rng.below(pool.len() as u64) as usize]).collect()
+        };
+        match rng.below(10) {
+            0..=2 => {
+                let names = pick(&mut rng, &chans);
+                f.send(subs[i].0, format!("SUBSCRIBE {}\r\n", names.join(" ")).as_bytes());
+                subs[i].1.extend(names);
+            }
+            3..=4 => {
+                let names = pick(&mut rng, &pats);
+                f.send(subs[i].0, format!("PSUBSCRIBE {}\r\n", names.join(" ")).as_bytes());
+                subs[i].2.extend(names);
+            }
+            5 => {
+                if rng.below(2) == 0 {
+                    f.send(subs[i].0, b"UNSUBSCRIBE\r\n");
+                    subs[i].1.clear();
+                } else {
+                    let names = pick(&mut rng, &chans);
+                    f.send(subs[i].0, format!("UNSUBSCRIBE {}\r\n", names.join(" ")).as_bytes());
+                    names.iter().for_each(|n| drop(subs[i].1.remove(n)));
+                }
+            }
+            6 => {
+                if rng.below(2) == 0 {
+                    f.send(subs[i].0, b"PUNSUBSCRIBE\r\n");
+                    subs[i].2.clear();
+                } else {
+                    let names = pick(&mut rng, &pats);
+                    f.send(subs[i].0, format!("PUNSUBSCRIBE {}\r\n", names.join(" ")).as_bytes());
+                    names.iter().for_each(|n| drop(subs[i].2.remove(n)));
+                }
+            }
+            7 => {
+                // fermeture, puis une connexion neuve (souvent le même slot, autre époque)
+                f.send(subs[i].0, b"QUIT\r\n");
+                f.settle();
+                subs[i] = (f.connect(), BTreeSet::new(), BTreeSet::new());
+            }
+            _ => {
+                let ch = chans[rng.below(chans.len() as u64) as usize];
+                f.settle();
+                f.send(publ, format!("PUBLISH {ch} m{step}\r\n").as_bytes());
+                f.settle();
+                let want: usize = subs
+                    .iter()
+                    .map(|(_, c, p)| c.contains(ch) as usize + p.iter().filter(|p| glob_match(p.as_bytes(), ch.as_bytes())).count())
+                    .sum();
+                assert_eq!(f.take(publ), format!(":{want}\r\n"), "pas {step}, canal {ch}");
+            }
+        }
+    }
+    f.settle();
+    f.send(publ, b"PUBSUB NUMPAT\r\n");
+    f.settle();
+    let numpat = subs.iter().flat_map(|(_, _, p)| p.iter()).collect::<BTreeSet<_>>().len();
+    assert_eq!(f.take(publ), format!(":{numpat}\r\n"));
+}
+
 /// Abonné qui ne lit plus : au-delà de la limite dure de sortie, il est fermé
 /// et ne compte plus parmi les abonnés.
 #[test]
@@ -2556,7 +2674,7 @@ fn huge_expire_on_self_val_does_not_panic() {
 fn fuzz_commands_never_panic() {
     const SKIP: &[&str] = &[
         "shutdown", "quit", "debug", "replicaof", "slaveof", "save", "bgsave", "bgrewriteaof", "config",
-        "subscribe", "unsubscribe", "blpop", "brpop", "brpoplpush", "blmove", "bzpopmin", "bzpopmax", "wait",
+        "subscribe", "unsubscribe", "psubscribe", "punsubscribe", "blpop", "brpop", "brpoplpush", "blmove", "bzpopmin", "bzpopmax", "wait",
         "client", "auth", "hello",
     ];
     const ARGS: &[&str] = &[

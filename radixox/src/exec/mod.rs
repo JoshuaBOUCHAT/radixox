@@ -134,6 +134,9 @@ pub fn execute_into<'a>(
         | Cmd::Subscribe(_)
         | Cmd::Unsubscribe(_)
         | Cmd::Publish { .. }
+        | Cmd::PSubscribe(_)
+        | Cmd::PUnsubscribe(_)
+        | Cmd::Pubsub(_)
         | Cmd::Keys(_)
         | Cmd::Unlink(_)
         | Cmd::FlushDb
@@ -507,6 +510,9 @@ pub fn execute_sync(cmd: Cmd<'_>, art: &mut OxidArt) -> Frame {
         | Cmd::Subscribe(_)
         | Cmd::Unsubscribe(_)
         | Cmd::Publish { .. }
+        | Cmd::PSubscribe(_)
+        | Cmd::PUnsubscribe(_)
+        | Cmd::Pubsub(_)
         | Cmd::Keys(_)
         | Cmd::KRange { .. }
         | Cmd::Scan { .. }

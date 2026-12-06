@@ -585,6 +585,39 @@ pub enum Cmd<'a> {
         channel: SharedByte,
         message: SharedByte,
     },
+
+    /// PSUBSCRIBE pattern [pattern ...]
+    PSubscribe(SmallVec<5, SharedByte>),
+
+    /// PUNSUBSCRIBE [pattern ...]
+    PUnsubscribe(SmallVec<5, SharedByte>),
+
+    /// PUBSUB CHANNELS [pattern] | NUMSUB [channel ...] | NUMPAT
+    Pubsub(PubsubCmd),
+}
+
+/// PUBSUB : sous-commande (insensible à la casse) et arité, messages de Valkey.
+fn parse_pubsub(args: &[&[u8]], n: usize) -> Result<PubsubCmd, CmdError> {
+    let sb = |a: &[u8]| SharedByte::from_slice(a);
+    let sub = args[0].to_ascii_lowercase();
+    Ok(match &sub[..] {
+        b"channels" if n <= 2 => PubsubCmd::Channels(args.get(1).map(|p| sb(p))),
+        b"channels" => return Err(CmdError::Msg("ERR wrong number of arguments for 'pubsub|channels' command")),
+        b"numsub" => PubsubCmd::NumSub(args[1..].iter().map(|a| sb(a)).collect()),
+        b"numpat" if n == 1 => PubsubCmd::NumPat,
+        b"numpat" => return Err(CmdError::Msg("ERR wrong number of arguments for 'pubsub|numpat' command")),
+        _ => PubsubCmd::Unknown(sb(args[0])),
+    })
+}
+
+/// Sous-commande de PUBSUB.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PubsubCmd {
+    Channels(Option<SharedByte>),
+    NumSub(SmallVec<5, SharedByte>),
+    NumPat,
+    /// Sous-commande inconnue (nom d'origine, pour le message d'erreur).
+    Unknown(SharedByte),
 }
 // ---------------------------------------------------------------------------
 // Découpage du flux : RESP (`*N` + bulk strings) ou commande inline
@@ -1842,6 +1875,9 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         b"subscribe" => { at_least!(1); Cmd::Subscribe(owned!(0)) }
         b"unsubscribe" => Cmd::Unsubscribe(owned!(0)),
         b"publish" => { exact!(2); Cmd::Publish { channel: sb(args[0]), message: sb(args[1]) } }
+        b"psubscribe" => { at_least!(1); Cmd::PSubscribe(owned!(0)) }
+        b"punsubscribe" => Cmd::PUnsubscribe(owned!(0)),
+        b"pubsub" => { at_least!(1); Cmd::Pubsub(parse_pubsub(args, n)?) }
 
         // ── Connexion / serveur ──────────────────────────────────────────
         b"ping" => { at_most!(1); Cmd::Ping(args.first().copied()) }
@@ -1953,7 +1989,7 @@ pub const COMMANDS: &[&str] = &[
     "hstrlen", "hvals", "incr", "incrby", "incrbyfloat", "info", "keys", "lastsave", "lindex",
     "linsert", "llen", "lmove", "lpop", "lpos", "lpush", "lpushx", "lrange", "lrem", "lset",
     "ltrim", "mget", "mset", "msetnx", "persist", "pexpire", "pexpireat", "pexpiretime", "ping",
-    "psetex", "pttl", "publish", "quit", "randomkey", "rename", "renamenx", "replicaof", "rpop",
+    "psetex", "psubscribe", "pttl", "publish", "pubsub", "punsubscribe", "quit", "randomkey", "rename", "renamenx", "replicaof", "rpop",
     "rpoplpush", "rpush", "rpushx", "sadd", "save", "scan", "scard", "select", "set", "setbit",
     "setex", "setnx", "setrange", "shutdown", "sismember", "slaveof", "smembers", "smismember",
     "smove", "spop", "srandmember", "srem", "sscan", "strlen", "subscribe", "substr", "time",
@@ -2060,7 +2096,13 @@ impl<'a> Cmd<'a> {
     pub fn is_barrier(&self) -> bool {
         matches!(
             self,
-            Cmd::Auth { .. } | Cmd::Hello(_) | Cmd::Subscribe(_) | Cmd::Unsubscribe(_) | Cmd::Quit
+            Cmd::Auth { .. }
+                | Cmd::Hello(_)
+                | Cmd::Subscribe(_)
+                | Cmd::Unsubscribe(_)
+                | Cmd::PSubscribe(_)
+                | Cmd::PUnsubscribe(_)
+                | Cmd::Quit
         )
     }
 
@@ -2073,7 +2115,13 @@ impl<'a> Cmd<'a> {
     pub fn allowed_in_pubsub(&self) -> bool {
         matches!(
             self,
-            Cmd::Subscribe(_) | Cmd::Unsubscribe(_) | Cmd::Ping(_) | Cmd::Quit | Cmd::Empty
+            Cmd::Subscribe(_)
+                | Cmd::Unsubscribe(_)
+                | Cmd::PSubscribe(_)
+                | Cmd::PUnsubscribe(_)
+                | Cmd::Ping(_)
+                | Cmd::Quit
+                | Cmd::Empty
         )
     }
 

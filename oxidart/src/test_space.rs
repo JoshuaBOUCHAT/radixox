@@ -231,3 +231,72 @@ fn save_ignores_internal_spaces() {
     verify(&art, &o);
     art.check();
 }
+
+/// Descente de motifs (ROOTS_DESIGN.md §5.4) contre `glob_match` sur tous les motifs :
+/// motifs aléatoires sur un petit alphabet (chemins compressés partagés, spéciaux au milieu
+/// des chemins, en radix et en suffixe), canaux aléatoires (y compris des spéciaux).
+#[test]
+fn pattern_descent_matches_glob_on_all_patterns() {
+    use crate::regex::glob_match;
+    let alpha = b"ab:*?[]\\-c";
+    let mut rng = Rng(0xA5A5_5A5A_1234_4321);
+    for round in 0..40 {
+        let mut art = OxidArt::new();
+        let mut pats: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for i in 0..(20 + rng.below(200)) {
+            let len = rng.below(9) as usize;
+            let mut p: Vec<u8> = (0..len).map(|_| alpha[rng.below(alpha.len() as u64) as usize]).collect();
+            // des préfixes communs littéraux, et des « préfixe + * »
+            if rng.below(3) == 0 {
+                p.splice(0..0, b"user:".iter().copied());
+            }
+            if rng.below(4) == 0 {
+                p.push(b'*');
+            }
+            if !pats.contains_key(&p) {
+                art.subs_push::<Patterns>(&p, i);
+                pats.insert(p, i);
+            }
+        }
+        art.check();
+        for _ in 0..300 {
+            let len = rng.below(12) as usize;
+            let mut ch: Vec<u8> = (0..len).map(|_| alpha[rng.below(alpha.len() as u64) as usize]).collect();
+            if rng.below(2) == 0 {
+                ch.splice(0..0, b"user:".iter().copied());
+            }
+            let mut got = Vec::new();
+            art.patterns_matching(&ch, |p, l| {
+                assert_eq!(l, &[pats[p]]);
+                got.push(p.to_vec());
+            });
+            got.sort();
+            let n = got.len();
+            got.dedup();
+            assert_eq!(n, got.len(), "motif livré deux fois");
+            let want: Vec<Vec<u8>> = pats.keys().filter(|p| glob_match(p, &ch)).cloned().collect();
+            assert_eq!(got, want, "round {round}, canal {}", ch.escape_ascii());
+        }
+    }
+}
+
+#[test]
+fn pattern_special_is_never_a_literal() {
+    let mut art = OxidArt::new();
+    for p in ["a[b]", "news.*", "user:*", "user:?", "user:1", "h\\*llo", "*"] {
+        art.subs_push::<Patterns>(p.as_bytes(), 0);
+    }
+    let matching = |art: &OxidArt, ch: &str| {
+        let mut v = Vec::new();
+        art.patterns_matching(ch.as_bytes(), |p, _| v.push(String::from_utf8(p.to_vec()).unwrap()));
+        v.sort();
+        v
+    };
+    assert_eq!(matching(&art, "a[b]"), ["*"]);
+    assert_eq!(matching(&art, "ab"), ["*", "a[b]"]);
+    assert_eq!(matching(&art, "user:1"), ["*", "user:*", "user:1", "user:?"]);
+    assert_eq!(matching(&art, "user:12"), ["*", "user:*"]);
+    assert_eq!(matching(&art, "h*llo"), ["*", "h\\*llo"]);
+    assert_eq!(matching(&art, "hello"), ["*"]);
+    assert_eq!(matching(&art, ""), ["*"]);
+}

@@ -530,7 +530,10 @@ enum After {
     /// Pub/Sub : touchent le registre et l'`out` d'autres connexions (§10).
     Subscribe(SmallVec<4, SharedByte>),
     Unsubscribe(SmallVec<4, SharedByte>),
+    PSubscribe(SmallVec<4, SharedByte>),
+    PUnsubscribe(SmallVec<4, SharedByte>),
     Publish { channel: SharedByte, message: SharedByte },
+    Pubsub(radixox_lib::cmd::PubsubCmd),
     /// Réplication (DURABILITY_DESIGN.md §10) : état du serveur ; les
     /// octets reçus sont recopiés (la frame est rendue à l'anneau avant).
     Replicate { host: String, port: u16, auth: Option<Vec<u8>> },
@@ -681,6 +684,7 @@ fn stops_window(cmd: &Cmd<'_>) -> bool {
                 | Cmd::BgRewriteAof
                 | Cmd::Save
                 | Cmd::Publish { .. }
+                | Cmd::Pubsub(_)
                 | Cmd::Replicate(_)
                 | Cmd::ReplicaOf(_)
                 | Cmd::RxHello(_)
@@ -2556,6 +2560,12 @@ impl Core {
             After::Shutdown { save, force } => self.shutdown = Some((slot, self.outs[s].epoch, save, force)),
             After::Subscribe(channels) => self.subscribe(slot, &channels, SubKind::Channel),
             After::Unsubscribe(channels) => self.unsubscribe(slot, &channels, SubKind::Channel),
+            After::PSubscribe(patterns) => self.subscribe(slot, &patterns, SubKind::Pattern),
+            After::PUnsubscribe(patterns) => self.unsubscribe(slot, &patterns, SubKind::Pattern),
+            After::Pubsub(c) => {
+                let frame = self.pubsub(c);
+                extend_encode(&mut self.outs[s].out, &frame);
+            }
             After::Publish { channel, message } => {
                 let n = self.publish(&channel, &message);
                 extend_encode(&mut self.outs[s].out, &Frame::Integer(n as i64));
@@ -2660,6 +2670,42 @@ impl Core {
         true
     }
 
+    /// PUBSUB CHANNELS / NUMSUB / NUMPAT (ROOTS_DESIGN.md §5.6).
+    fn pubsub(&self, c: radixox_lib::cmd::PubsubCmd) -> Frame {
+        use oxidart::space::SpaceVal;
+        use radixox_lib::cmd::PubsubCmd;
+        match c {
+            PubsubCmd::Channels(pattern) => {
+                let mut out = Vec::new();
+                let mut push = |k: &[u8], _: SpaceVal<'_>| out.push(Frame::BulkString(SharedByte::from_slice(k)));
+                match pattern {
+                    None => self.art.space_walk::<Channels>(b"", &mut push),
+                    Some(p) => {
+                        if let Err(e) = self.art.space_glob::<Channels>(&p, &mut push) {
+                            let _ = e;
+                            return Frame::Error("ERR pattern too complex".into());
+                        }
+                    }
+                }
+                Frame::Array(out)
+            }
+            PubsubCmd::NumSub(channels) => Frame::Array(
+                channels
+                    .into_iter()
+                    .flat_map(|ch| {
+                        let n = self.art.subs_get::<Channels>(&ch).len() as i64;
+                        [Frame::BulkString(ch), Frame::Integer(n)]
+                    })
+                    .collect(),
+            ),
+            PubsubCmd::NumPat => Frame::Integer(self.numpat as i64),
+            PubsubCmd::Unknown(name) => Frame::Error(format!(
+                "ERR unknown subcommand '{}'. Try PUBSUB HELP.",
+                String::from_utf8_lossy(&name)
+            )),
+        }
+    }
+
     /// Retire la connexion de tous ses canaux et motifs (fermeture).
     fn unsubscribe_all(&mut self, slot: Slot) {
         if core::mem::take(&mut self.outs[slot as usize].subs) == 0 {
@@ -2679,7 +2725,7 @@ impl Core {
     /// le nombre d'abonnés atteints. Abonné au-delà de ses limites de sortie :
     /// fermé.
     fn publish(&mut self, channel: &SharedByte, message: &SharedByte) -> usize {
-        if self.art.space_is_empty::<Channels>() {
+        if self.art.space_is_empty::<Channels>() && self.art.space_is_empty::<Patterns>() {
             return 0;
         }
         let mut over: Window<Slot> = SmallVec::new();
@@ -2693,6 +2739,18 @@ impl Core {
             bulk(&mut msg, channel);
             bulk(&mut msg, message);
             sent += deliver(outs, dirty, *now, list, &msg, &mut over);
+        }
+        if !art.space_is_empty::<Patterns>() {
+            let mut msg = Vec::new();
+            art.patterns_matching(channel, |pattern, list| {
+                msg.clear();
+                radixox_lib::shared_frame::encode_array_len(&mut msg, 4);
+                bulk(&mut msg, b"pmessage");
+                bulk(&mut msg, pattern);
+                bulk(&mut msg, channel);
+                bulk(&mut msg, message);
+                sent += deliver(outs, dirty, *now, list, &msg, &mut over);
+            });
         }
         for slot in over {
             radixox_lib::rx_eprintln!("[pubsub] abonné {slot} trop lent : limite de sortie dépassée, connexion fermée");
@@ -3571,6 +3629,9 @@ fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
         Cmd::LastSave => After::LastSave,
         Cmd::Info => After::Info,
         Cmd::Subscribe(ch) => After::Subscribe(ch.into_iter().collect()),
+        Cmd::PSubscribe(p) => After::PSubscribe(p.into_iter().collect()),
+        Cmd::PUnsubscribe(p) => After::PUnsubscribe(p.into_iter().collect()),
+        Cmd::Pubsub(c) => After::Pubsub(c),
         Cmd::Unsubscribe(ch) => After::Unsubscribe(ch.into_iter().collect()),
         Cmd::Publish { channel, message } => After::Publish { channel, message },
         Cmd::DebugDigest(at) => {
