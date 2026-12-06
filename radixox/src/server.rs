@@ -1058,6 +1058,11 @@ pub fn main() -> Result<()> {
     // `save` de Valkey : mêmes règles par défaut, `RADIXOX_SAVE=""` désactive.
     cfg.save_rules = autosave::rules_from_env().map_err(|e| Error::msg(format!("RADIXOX_SAVE : {e}")))?;
     cfg.stop_writes_on_bgsave_error = autosave::stop_writes_from_env();
+    // `maxclients` de Redis : slots réservés en virtuel (rien de résident avant l'accept),
+    // mais une case de la table des fichiers du noyau par slot.
+    if let Some(n) = env("RADIXOX_MAXCLIENTS").and_then(|v| v.parse::<u32>().ok()) {
+        cfg.max_conn = n.max(cfg.reserved + 1);
+    }
     cfg.max_conn = raise_nofile(cfg.max_conn);
     ring.register_files_sparse(cfg.max_conn)?;
     let no_iowait = ring.feature_no_iowait();

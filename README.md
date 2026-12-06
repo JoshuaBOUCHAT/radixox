@@ -411,6 +411,7 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_FILE_CPUS` | unset | dump and AOF writes on io-wq workers pinned there |
 | `RADIXOX_SQPOLL_CPU` | unset | kernel SQPOLL thread on that CPU (burns it; helps pipelined loads) |
 | `RADIXOX_TIMEOUT` | `0` | close idle clients after N seconds |
+| `RADIXOX_MAXCLIENTS` | `10000` | connection slots (reserved virtually, resident only once used; capped by `RLIMIT_NOFILE`) |
 | `RADIXOX_CLIENT_OUTPUT_LIMIT_MB` | `1024` | disconnect a client with more pending output |
 | `RADIXOX_INPUT_BUDGET_MB` / `RADIXOX_OUTPUT_BUDGET_MB` | `1024` (10 % of `maxmemory` each when set) | global buffer budgets, enforced with backpressure |
 | `RADIXOX_GC` | `1` | compaction of the memory pool and node slab |
