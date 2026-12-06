@@ -62,14 +62,32 @@ struct Waiter {
     epoch: u32,
     kind: Kind,
     deadline: Option<Instant>,
+    /// Clés attendues : une inscription qui part est retirée de toutes leurs files.
+    keys: SmallVec<2, SharedByte>,
 }
 
-/// Registre des attentes : par clé, les inscriptions dans l'ordre d'arrivée. Une
-/// inscription servie, échue ou abandonnée quitte `waiters` ; ses entrées dans les files
-/// des autres clés partent quand on les croise.
+/// File d'une clé : les inscriptions dans l'ordre d'arrivée, dont des mortes (parties de
+/// `waiters`) laissées en place, et le nombre de vivantes.
+///
+/// Retrait en O(1) amorti, sans chercher l'inscription dans la file : elle y reste morte ;
+/// la tête est nettoyée au passage, et la file est compactée quand les mortes y sont plus
+/// nombreuses que les vivantes (le parcours est payé par au moins autant de retraits).
+/// La clé part quand sa dernière vivante part. Chercher et retirer au milieu coûtait
+/// O(longueur) : N expirations dans le désordre sur une même clé, O(N²).
+#[derive(Default)]
+struct Queue {
+    ids: VecDeque<u64>,
+    live: usize,
+}
+
+/// Registre des attentes. Une inscription servie, échue ou abandonnée quitte `waiters`,
+/// et les files de ses clés la comptent morte (une file sans vivante part) : `by_key` ne
+/// garde que des clés réellement attendues, sinon une attente sur une clé jamais produite
+/// (`BLPOP reply:<uuid> 5` sans réponse) y restait pour toujours, et ses producteurs
+/// sortaient de l'AMAC.
 #[derive(Default)]
 pub(in super::super) struct Blocked {
-    by_key: HashMap<SharedByte, VecDeque<u64>>,
+    by_key: HashMap<SharedByte, Queue>,
     waiters: HashMap<u64, Waiter>,
     next: u64,
 }
@@ -90,16 +108,24 @@ impl Blocked {
         let id = self.next;
         self.next += 1;
         // externes : vivent hors de l'arbre, le GC ne les voit pas (MEMORY_ARCH.md §16.9)
-        let keys: SmallVec<2, SharedByte> = b.keys.into_iter().map(SharedByte::into_external).collect();
-        for k in &keys {
-            self.by_key.entry(k.clone()).or_default().push_back(id);
+        let mut keys: SmallVec<2, SharedByte> = SmallVec::new();
+        for k in b.keys {
+            // BLPOP k k : une seule entrée (le compte des vivantes en dépend)
+            if keys.iter().any(|x| *x == k) {
+                continue;
+            }
+            let k = k.into_external();
+            let q = self.by_key.entry(k.clone()).or_default();
+            q.ids.push_back(id);
+            q.live += 1;
+            keys.push(k);
         }
         let deadline = (b.timeout > 0.0).then(|| now + core::time::Duration::from_secs_f64(b.timeout));
         let kind = match b.kind {
             Kind::Move { dst, from_right, to_right } => Kind::Move { dst: dst.into_external(), from_right, to_right },
             k => k,
         };
-        self.waiters.insert(id, Waiter { slot, epoch, kind, deadline });
+        self.waiters.insert(id, Waiter { slot, epoch, kind, deadline, keys });
         id
     }
 
@@ -109,7 +135,28 @@ impl Blocked {
 
     /// Abandon (connexion fermée).
     pub fn remove(&mut self, id: u64) {
-        self.waiters.remove(&id);
+        self.take(id);
+    }
+
+    /// Retire l'inscription `id` du registre, O(1) amorti par clé (voir [`Queue`]).
+    fn take(&mut self, id: u64) -> Option<Waiter> {
+        let w = self.waiters.remove(&id)?;
+        let Blocked { by_key, waiters, .. } = self;
+        for k in &w.keys {
+            let Some(q) = by_key.get_mut(k.as_slice()) else { continue };
+            q.live -= 1;
+            if q.live == 0 {
+                by_key.remove(k.as_slice());
+                continue;
+            }
+            while q.ids.front().is_some_and(|x| !waiters.contains_key(x)) {
+                q.ids.pop_front();
+            }
+            if q.ids.len() > 2 * q.live {
+                q.ids.retain(|x| waiters.contains_key(x));
+            }
+        }
+        Some(w)
     }
 
     /// Inscription `id` toujours en attente.
@@ -118,43 +165,44 @@ impl Blocked {
     }
 
     /// Prochain inscrit vivant de `key` qui attend ce type (liste ou ZSet), retiré du
-    /// registre. Les inscriptions mortes (connexion fermée ou réutilisée) partent au
-    /// passage.
-    fn next_live(&mut self, key: &[u8], list: bool, outs: &[ConnOut]) -> Option<Waiter> {
-        let q = self.by_key.get_mut(key)?;
+    /// registre. Les inscriptions d'une connexion fermée, réutilisée ou en fin
+    /// (`Closing` : elle ne prend plus rien) partent au passage ; aucune n'est censée en
+    /// rester (`block_forget`, `block_park`), filet de sécurité. Les entrées mortes de la
+    /// file sont sautées (la tête en est toujours nettoyée par `take`).
+    fn next_live(&mut self, key: &[u8], list: bool, outs: &[ConnOut]) -> Option<(u64, Waiter)> {
         let mut i = 0;
-        let mut found = None;
-        while i < q.len() {
-            let id = q[i];
+        loop {
+            let id = *self.by_key.get(key)?.ids.get(i)?;
             let Some(w) = self.waiters.get(&id) else {
-                q.remove(i);
+                i += 1;
                 continue;
             };
             let o = &outs[w.slot as usize];
-            if o.epoch != w.epoch || o.block_wait != Some(id) || !matches!(o.mode, Mode::Normal | Mode::Closing) {
-                self.waiters.remove(&id);
-                q.remove(i);
+            if o.epoch != w.epoch || o.block_wait != Some(id) || o.mode != Mode::Normal {
+                self.take(id);
                 continue;
             }
             if w.kind.wants_list() != list {
                 i += 1;
                 continue;
             }
-            q.remove(i);
-            found = Some(id);
-            break;
+            return self.take(id).map(|w| (id, w));
         }
-        if q.is_empty() {
-            self.by_key.remove(key);
-        }
-        self.waiters.remove(&found?)
     }
 
-    /// Inscriptions échues à `now` (retirées).
-    fn take_expired(&mut self, now: Instant) -> Vec<Waiter> {
-        let ids: Vec<u64> =
-            self.waiters.iter().filter(|(_, w)| w.deadline.is_some_and(|d| d <= now)).map(|(&id, _)| id).collect();
-        ids.into_iter().filter_map(|id| self.waiters.remove(&id)).collect()
+    /// Inscription `id` si elle est échue à `now` (retirée).
+    fn take_expired(&mut self, id: u64, now: Instant) -> Option<Waiter> {
+        if self.waiters.get(&id)?.deadline.is_some_and(|d| d <= now) { self.take(id) } else { None }
+    }
+
+    #[cfg(test)]
+    pub fn sizes(&self) -> (usize, usize) {
+        for q in self.by_key.values() {
+            let live = q.ids.iter().filter(|x| self.waiters.contains_key(*x)).count();
+            assert_eq!(live, q.live, "compte des vivantes");
+            assert!(q.live > 0 && q.ids.len() <= 2 * q.live, "file : {} entrées pour {} vivantes", q.ids.len(), q.live);
+        }
+        (self.waiters.len(), self.by_key.len())
     }
 }
 
@@ -240,7 +288,7 @@ impl Serve<'_> {
         }
         let mut next_keys: Vec<SharedByte> = Vec::new();
         while !d.is_empty() {
-            let Some(w) = blocked.next_live(key, true, self.outs) else { break };
+            let Some((_, w)) = blocked.next_live(key, true, self.outs) else { break };
             match &w.kind {
                 Kind::Pop { right } => {
                     let v = if *right { d.pop_back() } else { d.pop_front() }.expect("élément");
@@ -291,7 +339,7 @@ impl Serve<'_> {
                     RedisType::ZSet => false,
                     _ => break,
                 };
-                let Some(w) = blocked.next_live(&k, list, self.outs) else { break };
+                let Some((_, w)) = blocked.next_live(&k, list, self.outs) else { break };
                 match &w.kind {
                     Kind::Pop { right } => {
                         let v = self.art.cmd_lpop_one(&k, end(*right)).ok().flatten().expect("élément");
@@ -333,22 +381,32 @@ impl Serve<'_> {
 impl Core {
     /// Fin de la frame bloquante : si l'inscription attend encore (aucun producteur ne l'a
     /// servie dans la fenêtre), la connexion se parque et le délai est posé.
+    ///
+    /// Une connexion en fin (`Closing` : EOF du client reçu avant ou pendant la fenêtre)
+    /// n'attend pas : comme Redis, qui libère un client à l'EOF, l'attente est abandonnée
+    /// et la connexion fermée sans exécuter la suite. Sinon un client parti pouvait encore
+    /// prendre un élément (perdu) s'il avait envoyé d'autres commandes après le BLPOP.
     pub(super) fn block_park(&mut self, slot: Slot) {
         let Some(id) = self.outs[slot as usize].block_wait else { return };
+        if self.outs[slot as usize].mode != Mode::Normal {
+            self.drain(slot);
+            return;
+        }
         self.spans_to_rx(slot);
         if let Some(d) = self.blocked.deadline(id) {
-            self.timers.push(core::cmp::Reverse((d, super::Timer::Block)));
+            self.timers.push(core::cmp::Reverse((d, super::Timer::Block(id))));
         }
     }
 
-    /// Timer : réponse nulle aux inscriptions échues.
-    pub(super) fn block_timeouts(&mut self) {
-        let now = self.now;
-        for w in self.blocked.take_expired(now) {
+    /// Timer de l'inscription `id` : réponse nulle si elle attend encore (servie ou
+    /// abandonnée entre-temps : rien). Une entrée de tas par inscription, pas de
+    /// parcours du registre.
+    pub(super) fn block_timeout(&mut self, id: u64) {
+        if let Some(w) = self.blocked.take_expired(id, self.now) {
             let s = w.slot as usize;
             let o = &mut self.outs[s];
-            if o.epoch != w.epoch || o.block_wait.is_none() || !matches!(o.mode, Mode::Normal | Mode::Closing) {
-                continue;
+            if o.epoch != w.epoch || o.block_wait != Some(id) || o.mode != Mode::Normal {
+                return;
             }
             o.block_wait = None;
             // BLMOVE / BRPOPLPUSH : nul ; BLPOP / BRPOP / BZPOP* : tableau nul (comme Redis)
@@ -362,6 +420,11 @@ impl Core {
                 self.ready.push(w.slot);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocked_sizes(&self) -> (usize, usize) {
+        self.blocked.sizes()
     }
 
     /// Fermeture d'une connexion : son inscription part.

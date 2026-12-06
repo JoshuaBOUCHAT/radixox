@@ -964,6 +964,13 @@ tard.
   sa dernière tranche, LPUSH pour BLPOP, le timer pour un timeout.
 - Si la connexion meurt pendant le parquage : `Draining`. Un job qui la vise garde sa
   référence (`refs`) jusqu'à sa fin et n'écrit rien.
+- **Commande bloquante et fin de connexion (2026-12-06)** : un EOF reçu par une
+  connexion bloquée, ou une commande bloquante exécutée par une connexion déjà
+  `Closing`, abandonne l'attente et passe en `Draining` (`begin_closing`, `block_park`) :
+  la suite reçue n'est pas exécutée, comme Redis qui libère le client à l'EOF. Seules les
+  connexions `Normal` sont servies (`next_live`). Avant, un client parti qui avait envoyé
+  d'autres commandes après son BLPOP restait inscrit et prenait l'élément suivant (perdu).
+  Un job (KEYS…) ou un `WAIT`, eux, gardent la sémantique `Closing` (réponse envoyée).
 
 Remplace le « transfert complet + respawn de task » pour BLPOP de l'ancien `CONN_DESIGN.md`
 (supprimé le 2026-10-19, voir git), et les commandes async de `delayed.rs`. Même esprit (proactif, sans waker, sans oneshot),
@@ -996,10 +1003,16 @@ en vol), les machines à états la moitié userland.
    règle (2026-10-19). Timers et inscriptions portent `(slot, epoch)` ; l'epoch du slot est
    monotone à travers les réutilisations (§4.3), donc une entrée qui ne correspond plus
    est ignorée, que le slot ait été redonné ou que la connexion ait été reparquée. Les
-   inscriptions ne prennent pas de `refs`. Règle aussi BLPOP multi-clés : inscrit dans
-   plusieurs files, le premier réveil gagne, les autres inscriptions deviennent obsolètes
-   et sont retirées paresseusement. Le tas de timers est compacté quand plus de la moitié
-   de ses entrées sont obsolètes.
+   inscriptions ne prennent pas de `refs`. BLPOP multi-clés : inscrit dans plusieurs
+   files, le premier réveil gagne. Depuis le 2026-12-06, chaque file compte ses
+   inscriptions vivantes : une inscription qui part (servie, échue, abandonnée) y reste
+   morte, sans recherche ; la tête est nettoyée au passage, la file compactée quand les
+   mortes y dépassent les vivantes, et la clé part avec sa dernière vivante
+   (`block::Queue`, retrait en O(1) amorti, même pour des expirations dans le désordre).
+   Avant, une clé jamais produite (`BLPOP reply:<uuid> 5`) gardait ses entrées pour
+   toujours, et `watched()` laissait ses producteurs hors de l'AMAC. Chaque inscription a son entrée
+   de tas `Timer::Block(id)` : une échéance ne parcourt plus tout le registre (O(N) par
+   timer, O(N²) pour N attentes) ; celle d'une inscription déjà partie ne fait rien.
 
 ---
 

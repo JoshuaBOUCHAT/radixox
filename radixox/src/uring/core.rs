@@ -497,8 +497,8 @@ enum Timer {
     Wait,
     MemRelease,
     Gc,
-    /// Échéance d'une commande bloquante.
-    Block,
+    /// Échéance de l'inscription bloquante `id`.
+    Block(u64),
     /// Tranche de l'éviction de fond `maxmemory` (MEMORY_ARCH.md §10.3).
     MaxMem,
 }
@@ -638,7 +638,7 @@ fn stops_window(cmd: &Cmd<'_>) -> bool {
 fn produced_key<'a>(cmd: &Cmd<'a>) -> Option<&'a [u8]> {
     match *cmd {
         Cmd::LPush { key, exists: false, .. } | Cmd::ZAdd { key, .. } | Cmd::ZIncrBy { key, .. } => Some(key),
-        Cmd::LMove { dst, .. } | Cmd::BLMove { dst, .. } => Some(dst),
+        Cmd::LMove { dst, .. } | Cmd::BLMove { dst, .. } | Cmd::Rename { dst, .. } => Some(dst),
         Cmd::ZSetOp { dest: Some(dest), .. } => Some(dest),
         _ => None,
     }
@@ -1165,7 +1165,7 @@ impl Core {
                     self.timers.push(Reverse((self.now + REPL_EVERY, Timer::Repl)));
                 }
                 Timer::Wait => self.wait_wake(),
-                Timer::Block => self.block_timeouts(),
+                Timer::Block(id) => self.block_timeout(id),
             }
         }
     }
@@ -3025,6 +3025,12 @@ impl Core {
     /// `drop_queue` : QUIT, erreur de protocole), les réponses partent.
     fn begin_closing(&mut self, slot: Slot, drop_queue: bool) {
         let s = slot as usize;
+        // Bloquée (BLPOP…) : l'attente est abandonnée, la suite reçue n'est pas exécutée,
+        // comme Redis qui libère le client à l'EOF (`block_park` pour le cas symétrique).
+        if self.outs[s].block_wait.is_some() {
+            self.drain(slot);
+            return;
+        }
         if self.outs[s].mode == Mode::Normal {
             self.outs[s].mode = Mode::Closing;
             self.unsubscribe_all(slot);

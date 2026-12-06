@@ -2642,3 +2642,176 @@ fn fuzz_replay() {
         assert!(got.ends_with("+PONG\r\n"), "{got:?}");
     }
 }
+
+/// RENAME vers une clé attendue la produit : le premier inscrit est servi, pas un
+/// BLPOP arrivé après lui (invariant « une clé qui existe n'a pas d'inscrit vivant »).
+#[test]
+fn rename_into_watched_key_wakes_waiter() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let a = f.connect();
+    let b = f.connect();
+    let c = f.connect();
+    f.send(a, b"BLPOP dst 0\r\n");
+    f.settle();
+    f.send(b, b"RPUSH src x y\r\nRENAME src dst\r\n");
+    f.settle();
+    assert_eq!(f.take(b), ":2\r\n+OK\r\n");
+    assert_eq!(f.take(a), "*2\r\n$3\r\ndst\r\n$1\r\nx\r\n", "servi par le RENAME");
+    f.send(c, b"BLPOP dst 0\r\n");
+    f.settle();
+    assert_eq!(f.take(c), "*2\r\n$3\r\ndst\r\n$1\r\ny\r\n");
+    assert_eq!(f.core.blocked_sizes(), (0, 0));
+}
+
+/// Client qui ferme pendant son BLPOP, avec d'autres commandes envoyées après : comme
+/// Redis, l'attente est abandonnée et la suite n'est pas exécutée ; l'élément poussé
+/// ensuite reste dans la liste (il était donné au client parti, donc perdu).
+#[test]
+fn closed_waiter_with_pipeline_does_not_take_element() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let a = f.connect();
+    let b = f.connect();
+    f.send(a, b"BLPOP q 0\r\nPING\r\n");
+    f.settle();
+    f.peers.get_mut(&a).unwrap().eof = true;
+    f.settle();
+    assert_eq!(f.closed_with(a).as_deref(), Some(""), "ni réponse ni PING");
+    f.send(b, b"LPUSH q x\r\nLLEN q\r\n");
+    f.settle();
+    assert_eq!(f.take(b), ":1\r\n:1\r\n");
+    assert_eq!(f.core.blocked_sizes(), (0, 0));
+}
+
+/// Même cas, mais l'EOF arrive avec le BLPOP, avant son exécution : la connexion est
+/// déjà `Closing` quand elle s'inscrit.
+#[test]
+fn waiter_closing_before_exec_does_not_take_element() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let a = f.connect();
+    let b = f.connect();
+    f.send(a, b"BLPOP q 0\r\nPING\r\n");
+    f.peers.get_mut(&a).unwrap().eof = true;
+    f.settle();
+    f.send(b, b"LPUSH q x\r\nLLEN q\r\n");
+    f.settle();
+    assert_eq!(f.take(b), ":1\r\n:1\r\n");
+    assert!(f.closed_with(a).is_some());
+    assert_eq!(f.core.blocked_sizes(), (0, 0));
+}
+
+/// Le registre ne garde rien des attentes finies : échue, abandonnée (fermeture), ou
+/// servie par une autre de ses clés (BLPOP multi-clés).
+#[test]
+fn blocked_registry_forgets_finished_waits() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let t0 = f.clock;
+    let a = f.connect();
+    let b = f.connect();
+    let c = f.connect();
+    let p = f.connect();
+    f.send(a, b"BLPOP reply:1 1\r\n");
+    f.send(b, b"BLPOP k1 k2 k3 0\r\n");
+    f.send(c, b"BZPOPMIN z 0\r\n");
+    f.settle();
+    assert_eq!(f.core.blocked_sizes(), (3, 5));
+    // échéance
+    f.clock = t0 + Duration::from_secs(2);
+    f.step();
+    f.core.fire_timers();
+    f.settle();
+    assert_eq!(f.take(a), "*-1\r\n");
+    assert_eq!(f.core.blocked_sizes(), (2, 4));
+    // servie par k2 : k1 et k3 oubliées
+    f.send(p, b"RPUSH k2 v\r\n");
+    f.settle();
+    assert_eq!(f.take(b), "*2\r\n$2\r\nk2\r\n$1\r\nv\r\n");
+    assert_eq!(f.core.blocked_sizes(), (1, 1));
+    // fermeture
+    f.peers.get_mut(&c).unwrap().eof = true;
+    f.settle();
+    assert_eq!(f.core.blocked_sizes(), (0, 0));
+    // la connexion qui a expiré reprend
+    f.send(a, b"PING\r\n");
+    f.settle();
+    assert_eq!(f.take(a), "+PONG\r\n");
+}
+
+/// Échéance d'une attente servie entre-temps : son timer ne répond rien.
+#[test]
+fn served_waiter_timer_is_noop() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let t0 = f.clock;
+    let a = f.connect();
+    let p = f.connect();
+    f.send(a, b"BLPOP q 1\r\n");
+    f.settle();
+    f.send(p, b"LPUSH q x\r\n");
+    f.settle();
+    assert_eq!(f.take(a), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n");
+    f.send(a, b"BLPOP q 5\r\n");
+    f.settle();
+    f.clock = t0 + Duration::from_secs(2);
+    f.step();
+    f.core.fire_timers();
+    f.settle();
+    assert_eq!(f.take(a), "", "le timer de la première attente ne touche pas la seconde");
+    assert_eq!(f.core.blocked_sizes().0, 1);
+}
+
+/// Même chose pour BZPOPMIN : le RENAME d'un ZSet sert l'inscrit.
+#[test]
+fn rename_zset_into_watched_key_wakes_bzpopmin() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let a = f.connect();
+    let b = f.connect();
+    f.send(a, b"BZPOPMIN zdst 0\r\n");
+    f.settle();
+    f.send(b, b"ZADD zsrc 1 m 2 n\r\nRENAME zsrc zdst\r\nZCARD zdst\r\n");
+    f.settle();
+    assert_eq!(f.take(b), ":2\r\n+OK\r\n:1\r\n");
+    assert_eq!(f.take(a), "*3\r\n$4\r\nzdst\r\n$1\r\nm\r\n$1\r\n1\r\n");
+    assert_eq!(f.core.blocked_sizes(), (0, 0));
+}
+
+/// Expirations dans le désordre sur une même clé : retrait sans recherche dans la file
+/// (mortes laissées en place, compaction amortie). `blocked_sizes` vérifie le compte des
+/// vivantes et la borne « au plus deux entrées par vivante » ; les survivantes restent
+/// servies dans leur ordre d'arrivée.
+#[test]
+fn out_of_order_expiries_on_one_key() {
+    const N: u64 = 400;
+    let mut f = Fake::new(Config { max_conn: N as u32 + 8, ..Config::default() });
+    let t0 = f.clock;
+    let conns: Vec<Slot> = (0..N).map(|_| f.connect()).collect();
+    // la i-ème arrivée expire avant la (i-1)-ème : les dernières partent d'abord
+    for (i, &c) in conns.iter().enumerate() {
+        f.send(c, format!("BLPOP q {}\r\n", 1000 - i as u64).as_bytes());
+        f.settle();
+    }
+    assert_eq!(f.core.blocked_sizes(), (N as usize, 1));
+    f.clock = t0 + Duration::from_millis(800_500);
+    f.step();
+    f.core.fire_timers();
+    f.settle();
+    // timeout ≤ 800 s : i ≥ 200
+    assert_eq!(f.core.blocked_sizes(), (200, 1));
+    for &c in &conns[200..] {
+        assert_eq!(f.take(c), "*-1\r\n");
+    }
+    let p = f.connect();
+    f.send(p, b"RPUSH q a b c\r\n");
+    f.settle();
+    assert_eq!(f.take(conns[0]), "*2\r\n$1\r\nq\r\n$1\r\na\r\n");
+    assert_eq!(f.take(conns[1]), "*2\r\n$1\r\nq\r\n$1\r\nb\r\n");
+    assert_eq!(f.take(conns[2]), "*2\r\n$1\r\nq\r\n$1\r\nc\r\n");
+    assert_eq!(f.core.blocked_sizes(), (197, 1));
+    // fermetures au milieu de la file
+    for &c in &conns[50..150] {
+        f.peers.get_mut(&c).unwrap().eof = true;
+    }
+    f.settle();
+    assert_eq!(f.core.blocked_sizes(), (97, 1));
+    f.send(p, b"RPUSH q d\r\n");
+    f.settle();
+    assert_eq!(f.take(conns[3]), "*2\r\n$1\r\nq\r\n$1\r\nd\r\n");
+}
