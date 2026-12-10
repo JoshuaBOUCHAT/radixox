@@ -721,6 +721,52 @@ impl Loc {
     }
 }
 
+/// Cellule d'une entrée, calculée sur les maps ([`Node::cell`]) : `addr` = idx
+/// d'enfant (`u32`) ou valeur de la feuille (8 o, précédée de l'échéance puis du
+/// suffixe s'ils existent).
+#[derive(Clone, Copy)]
+struct Cell<'a> {
+    addr: *const u8,
+    tag: *const Tag,
+    child: bool,
+    ttl: bool,
+    sfx: bool,
+    _node: core::marker::PhantomData<&'a Node>,
+}
+
+impl<'a> Cell<'a> {
+    /// Entrée de rang `i` d'un segment : enfants (4 o) depuis `cells`, records de
+    /// feuilles collés à `cells + cap` en descendant (comme `Seg`).
+    #[inline(always)]
+    unsafe fn at<M: Bits>(c: &M, t: &M, s: &M, i: usize, cells: *const u8, cap: usize, tag: *const Tag) -> Self {
+        let child = c.bit(i);
+        let kids = c.pop_below(i);
+        let addr = unsafe {
+            if child {
+                cells.add(4 * kids)
+            } else {
+                cells.add(cap - 8 * (i - kids + t.pop_below(i) + s.pop_below(i)) - 8)
+            }
+        };
+        Cell { addr, tag, child, ttl: !child && t.bit(i), sfx: !child && s.bit(i), _node: core::marker::PhantomData }
+    }
+
+    #[inline(always)]
+    unsafe fn entry(self) -> EntryRef<'a> {
+        unsafe {
+            if self.child {
+                return EntryRef::Child((self.addr as *const u32).read());
+            }
+            EntryRef::Leaf {
+                tag: *self.tag,
+                val: &*(self.addr as *const ValUnion),
+                ttl: self.ttl.then(|| (self.addr.sub(8) as *const u64).read()),
+                sfx: self.sfx.then(|| &*(self.addr.sub(8 * (1 + self.ttl as usize)) as *const CompactPath)),
+            }
+        }
+    }
+}
+
 /// Placement en petite forme pour une liste de tailles : (entrées dans le
 /// nœud, octets de la page). `None` au-delà de 16 entrées.
 fn plan(sizes: &[u8]) -> Option<(usize, usize)> {
@@ -762,6 +808,13 @@ impl Node {
     #[inline]
     pub(crate) fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Entrées gardées dans les cellules du nœud (petites formes) ; les suivantes sont
+    /// dans la page.
+    #[inline]
+    pub(crate) fn n_in(&self) -> usize {
+        self.n_in as usize
     }
 
     #[inline]
@@ -973,31 +1026,52 @@ impl Node {
         self.small_radixs()[e]
     }
 
-    #[inline]
+    /// Entrée de rang `e`, toutes formes : adresse de sa cellule calculée sur les maps
+    /// ([`cell`](Self::cell)), puis lecture par tests de bits.
+    #[inline(always)]
     pub(crate) fn entry_ref(&self, e: usize) -> EntryRef<'_> {
+        unsafe { self.cell(e).entry() }
+    }
+
+    /// Cellule de l'entrée `e` (idx d'enfant, ou valeur de la feuille) et ses bits,
+    /// calculés directement sur les maps du nœud : pas de segment construit ni de maps
+    /// recopiées (chemin des descentes). Les mutations passent par `loc_raw`.
+    #[inline(always)]
+    fn cell(&self, e: usize) -> Cell<'_> {
         unsafe {
             match self.kind {
                 Kind::Inline | Kind::Overflow => {
                     let n_in = self.n_in as usize;
+                    let tag = self.body.small.tags.as_ptr().add(e);
                     if e < n_in {
-                        self.node_seg().entry_ref(e)
+                        let cells = self.body.small.cells.as_ptr() as *const u8;
+                        Cell::at(&self.child_map, &self.ttl_map, &self.sfx_map, e, cells, NODE_CELLS, tag)
                     } else {
-                        self.page_seg().entry_ref(e - n_in)
+                        let (i, cells) = (e - n_in, self.ptr.as_ptr() as *const u8);
+                        let (c, t, sx) = (self.child_map >> n_in, self.ttl_map >> n_in, self.sfx_map >> n_in);
+                        Cell::at(&c, &t, &sx, i, cells, self.block(), tag)
                     }
                 }
-                Kind::Large => Self::large_seg_raw(self as *const Node as *mut Node).entry_ref(e),
-                Kind::VeryLarge => self.very_large_seg(round8(self.len())).entry_ref(e),
+                Kind::Large => {
+                    let m = &self.keys.maps;
+                    let tag = self.body.wide.tags.as_ptr().add(e);
+                    Cell::at(&m[0], &m[1], &m[2], e, self.ptr.as_ptr(), self.block(), tag)
+                }
+                Kind::VeryLarge => {
+                    let p = self.ptr.as_ptr() as *const u8;
+                    let maps = p as *const U256;
+                    let head = WIDE_MAPS + round8(self.len());
+                    let tag = p.add(WIDE_MAPS + e) as *const Tag;
+                    Cell::at(&*maps, &*maps.add(1), &*maps.add(2), e, p.add(head), self.block() - head, tag)
+                }
             }
         }
     }
 
     #[inline]
     pub(crate) fn get(&self, radix: u8) -> Option<EntryRef<'_>> {
-        match self.probe(radix) {
-            Probe::Miss => None,
-            Probe::Here(entry) => Some(entry),
-            Probe::Page(e, _) => Some(self.entry_ref(e)),
-        }
+        let e = self.find(radix)?;
+        Some(if self.kind.is_small() && e < self.n_in as usize { self.inline_entry(e) } else { self.entry_ref(e) })
     }
 
     /// Recherche de `radix` pour une descente : l'entrée si elle est déjà dans
@@ -1221,14 +1295,7 @@ impl Node {
         if self.kind.is_small() && e < self.n_in as usize {
             return None;
         }
-        let loc = unsafe { Self::loc_raw(self as *const Node as *mut Node, e) };
-        Some(unsafe {
-            if loc.child {
-                loc.cells.add(loc.child_off)
-            } else {
-                loc.cells.add(loc.leaf_end - 8)
-            }
-        })
+        Some(self.cell(e).addr)
     }
 
     /// Taille du bloc de page (0 sans page).

@@ -23,6 +23,7 @@
 //! #           BENCH_UUID_ENC=hex|b64|raw (36, 22 ou 16 o) BENCH_UUID_KEYS=0 (0 : jusqu'à LOAD_MB)
 //! ```
 //!
+//! `BENCH_CENSUS=0` : sans le recensement des formes de nœud après le chargement.
 //! Profil d'une phase : `BENCH_PERF_CTL=<fifo>` avec `perf record --control fifo:<fifo> -D -1`.
 //!
 //! Lancer sous `systemd-run --user --scope -p MemoryMax=…` et `taskset -c <cœur>`.
@@ -593,6 +594,29 @@ fn pct(sorted: &[u32], p: f64) -> f64 {
     f64::from(sorted[i]) / 1000.0
 }
 
+/// Formes de nœud par étage, et ce que lit un GET uniforme (`OxidArt::form_census`).
+fn print_census(art: &OxidArt) {
+    use oxidart::census::{ACCESS, FORMS};
+    let c = art.form_census();
+    println!("\nformes de nœud ({} clés, profondeur moyenne {:.2} nœuds)", c.keys, c.depth_sum as f64 / c.keys as f64);
+    println!("  étage  {:>10} {:>10} {:>10} {:>10}   entrées : {} / {} / {} / {}", FORMS[0], FORMS[1], FORMS[2], FORMS[3], ACCESS[0], ACCESS[1], ACCESS[2], ACCESS[3]);
+    for (d, (n, e)) in c.nodes.iter().zip(&c.entries).enumerate() {
+        println!("  {d:>5}  {:>10} {:>10} {:>10} {:>10}   {} / {} / {} / {}", n[0], n[1], n[2], n[3], e[0], e[1], e[2], e[3]);
+    }
+    let k = c.keys as f64;
+    println!(
+        "  par GET : {:.2} {} + {:.2} {} + {:.2} {} + {:.2} {}",
+        c.per_key[0] as f64 / k,
+        ACCESS[0],
+        c.per_key[1] as f64 / k,
+        ACCESS[1],
+        c.per_key[2] as f64 / k,
+        ACCESS[2],
+        c.per_key[3] as f64 / k,
+        ACCESS[3]
+    );
+}
+
 /// `BENCH_PERF_CTL=<fifo>` : commande à `perf record/stat --control fifo:<fifo> -D -1`,
 /// pour ne profiler qu'une phase (ici les GET aléatoires de `uuid_core`).
 fn perf_ctl(cmd: &str) {
@@ -688,6 +712,9 @@ fn uuid_core() {
     }
     b.drain(&mut load, pipeline);
     let Workload::UuidLoad { next: keys, .. } = load else { unreachable!() };
+    if env("BENCH_CENSUS", 1u8) != 0 {
+        print_census(&b.core.art);
+    }
     b.report(&format!("chargement UUIDv4 ({enc:?}) : {keys} clés, {data} o, {clients} clients, pipeline {pipeline}"), t.elapsed());
 
     let mut gets = Workload::UuidRandom { n: keys, set_w: 0, get_w: 1, rng: Rng(0xA11CE), enc };

@@ -69,6 +69,7 @@ pub mod compact;
 pub mod compact_path;
 #[cfg(feature = "zstd")]
 pub mod compress;
+pub mod census;
 pub mod digest;
 pub mod gc;
 pub mod error;
