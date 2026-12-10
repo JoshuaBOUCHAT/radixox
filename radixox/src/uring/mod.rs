@@ -13,6 +13,8 @@ mod core;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod bench;
 
 pub use bufs::Bid;
 pub use conn::Mode;
