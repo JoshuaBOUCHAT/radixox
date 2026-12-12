@@ -73,12 +73,32 @@ cargo test -p radixox --features eviction  # + LRU/LFU (tests sous cfg(feature =
   `.cargo/config.toml`) : les slabs sont des statics globaux. `cargo nextest` (installé par
   `cargo install cargo-nextest --locked`, config `.config/nextest.toml`) lance un processus
   par test, donc en parallèle sans rien partager ; doctests à part (`cargo test --doc`).
-- Tests d'intégration : chaque serveur prend un port libre (`common::free_port`, 20000–31999)
-  et meurt avec son processus de test (`spawn_tied`, `PR_SET_PDEATHSIG`) ; jamais de port fixe.
+- **Lancer les tests : `cargo nextest run --workspace --features oxidart/regex`** (pas
+  `cargo test`, plusieurs minutes en série).
 - Benchs et tests lourds : courts (ordre de grandeur), sous
   `systemd-run --scope -p MemoryMax=…`, profil CPU `performance`. memtier toujours avec
   `--distinct-client-seed --randomize`. Méthode : RUNTIME_ARCH §12.1.
 - Configuration (`RADIXOX_*`) : tableau dans le README, section *Configuration*.
+
+### Écrire un test
+
+- Chaque test doit passer **seul, dans son propre processus** (nextest), et aussi avec
+  les autres tests du fichier dans un même processus (`cargo test`) : pas de dépendance à
+  l'ordre, pas d'état laissé pour le test suivant.
+- **Test d'intégration** (`radixox/tests/*.rs`) : **jamais de port fixe**.
+  - Serveur partagé par fichier :
+    ```rust
+    static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| common::start_server(*PORT));
+    let mut c = common::conn(*PORT);
+    ```
+  - Serveur propre au test : `let port = common::free_port();` ; un second serveur =
+    un second `free_port()` (jamais `port + 1`).
+  - Lancer un serveur à la main (`Command::new(common::server_bin())`, env, AOF…) :
+    toujours `.spawn_tied()` (`use common::SpawnTied`), jamais `.spawn()` : le serveur
+    meurt avec le test et une relance sur le même port attend qu'il soit libre.
+  - Dossiers temporaires : nom du test + `std::process::id()`.
 
 ## Profils cargo
 
