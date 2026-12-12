@@ -360,8 +360,10 @@ worker cède le bloc plein et en reçoit un autre dans le même message.
 - Instructions : `pause` ; mieux, attendre sur la ligne de la sonnette (`MONITORX` /
   `MWAITX` sur AMD — à vérifier en espace utilisateur sous Linux —, `UMONITOR` / `UMWAIT`
   / `TPAUSE` sur Intel), repli `pause`.
-- Pendant l'attente : sonnette **et** queue de complétion de son anneau (mémoire partagée
-  avec le noyau, lecture gratuite).
+- Pendant l'attente : sonnette **et** drapeau `IORING_SQ_TASKRUN` de son anneau (mémoire
+  partagée avec le noyau, lecture gratuite). Avec `DEFER_TASKRUN` la queue de complétion
+  ne bouge qu'à notre `enter` : drapeau levé → `enter(GETEVENTS)` sans attente
+  (comme server.rs aujourd'hui).
 - Durée : longue si du travail est attendu (worker avec des requêtes en vol ; métier qui
   vient de recevoir), courte sinon ; ajustée sur le délai observé entre « plus rien » et
   le travail suivant (comme un mutex adaptatif) ; plafond configurable.
@@ -523,7 +525,9 @@ clés indépendantes, un système entièrement découpé passe devant.
   Le code des workers n'utilise ni `thread_local!` ni l'état global de `mono.rs` ni les
   slabs statiques.
 - **Entrées/sorties.** Ni SQPOLL ni io-wq (aucun `IOSQE_ASYNC`) : chaque thread exécute
-  ses I/O lui-même, ce qui permet beaucoup de workers.
+  ses I/O lui-même, ce qui permet beaucoup de workers. Anneaux en `SINGLE_ISSUER +
+  DEFER_TASKRUN + TASKRUN_FLAG` comme aujourd'hui (ring.rs) : le noyau n'interrompt
+  jamais le thread, le travail des complétions se fait à son `enter`.
 - **`Req`.** Une structure simple qui porte tous les champs de la commande (tranches des
   tampons du worker) ; arguments variadiques en `SmallArray` (en ligne s'ils sont peu
   nombreux). `CompactBytes<N>` ne sert qu'aux réponses simples (§4.4).
@@ -540,12 +544,9 @@ clés indépendantes, un système entièrement découpé passe devant.
 
 ## 16. Questions ouvertes
 
-1. `IORING_SETUP_DEFER_TASKRUN` (+ `SINGLE_ISSUER`) : les complétions ne sont traitées
-   qu'à l'`enter` du thread lui-même, ce qui va dans le sens de « chaque thread fait tout
-   lui-même » ; sans lui le noyau interrompt le thread pour les traiter. À garder ?
-2. Réplication : reste au métier (§9), donc garder du code socket dans le nouveau
+1. Réplication : reste au métier (§9), donc garder du code socket dans le nouveau
    binaire ; ou nouveau binaire sans réplication en v1.
-3. Nombre de workers par défaut et placement des cœurs (métier seul sur son cœur
+2. Nombre de workers par défaut et placement des cœurs (métier seul sur son cœur
    physique, pas de worker sur son frère SMT).
-4. Taille des blocs prêtés (pages de 2 Mio jamais compactées ?) et prêt de taille exacte
+3. Taille des blocs prêtés (pages de 2 Mio jamais compactées ?) et prêt de taille exacte
    pour une valeur plus grosse qu'un bloc.
