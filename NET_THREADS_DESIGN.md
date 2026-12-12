@@ -27,7 +27,9 @@ MEMORY_ARCH (allocateur, GC).
 | migration | connexions entières (jamais de vol de messages) ; demande du worker, ordonnée par la réponse du métier ; **v2** |
 | journal | contenu produit par le métier seul (effets, jamais les conditions : DURABILITY §3.1) |
 | limites par connexion | **gérées par le worker**, propriétaire de ses tampons (sortie, entrée, contre-pression) ; budget global au métier (mémoire prêtée + pointeurs en vol) |
-| cohabitation | `RADIXOX_IO_THREADS=N`, `0` = boucle actuelle (défaut tant que la v1 n'est pas complète) |
+| cohabitation | **deux binaires** : `radixox-nostd` actuel inchangé, nouveau modèle dans un binaire à part (la v1 est un essai ; std permis au début) |
+| entrées/sorties | ni SQPOLL ni io-wq : chaque thread fait ses I/O lui-même, d'où la possibilité de beaucoup de workers |
+| `Req` | une structure simple avec tous les champs de la commande ; variadiques en `SmallArray` (en ligne si petit) ; `CompactBytes` réservé aux réponses simples |
 
 ---
 
@@ -64,8 +66,29 @@ leur chaîne d'inlining (`llvm-addr2line -i`) :
 | boucle de fenêtre et AMAC (dont ~5 % à sortir les commandes du lot) | 20,6 |
 
 Plafond ×1,6 pour le métier si les SPSC ne coûtaient rien ; réaliste ×1,3–1,5 en
-pipeline (cas le plus favorable à la boucle actuelle). Sans pipeline et sans SQPOLL la
-part qui sort est plus grosse (réception ~1,3 µs/op) : à mesurer (§13, étape 0).
+pipeline (cas le plus favorable à la boucle actuelle).
+
+**Sans pipeline, sans SQPOLL (mesuré le 2026-12-12, étape 0)** : memtier 200 clients,
+SET:GET 1:4, 100 o, 272 k ops/s comptés serveur ; thread métier occupé à 100 % :
+
+| part | % |
+|---|---|
+| noyau | **94,0** (dont `io_send` 84 : sur loopback l'envoi déroule aussi la réception chez le client en softirq, 39 ; `io_recv` 7 ; nftables 13 et `tpacket_rcv` 9 = pare-feu et socket `AF_PACKET` de la machine, bruit d'environnement) |
+| métier | 2,1 |
+| réseau côté utilisateur | 1,6 |
+| fenêtre | 0,8 |
+| parse | 0,6 |
+| sérialisation, copies, autre | 0,9 |
+
+Soit ~3,7 µs de thread métier par op, dont ~0,2 µs en espace utilisateur : sans
+pipeline, le métier est presque entièrement occupé par les appels système d'envoi. Les
+sortir est le gain attendu ; le critère ×2 de §13.2 est prudent, la limite passe aux
+workers et aux clients. Sur vraie carte l'envoi coûte moins (pas de réception du pair
+dans le même contexte) : proportion à remesurer à deux machines.
+
+**Latence d'une seule connexion** (memtier 1 client, sans pipeline, SET:GET 1:4, 100 o) :
+13,2 µs en moyenne, p50 15, p99 23, p99.9 39 µs, 66 k ops/s ; avec SQPOLL 13,0 µs,
+p99 23 µs. Référence du critère « ≤ 1,5 × » (§13.2) : **≤ ~20 µs en moyenne**.
 
 À 3 cœurs (`SEND_ASYNC`, 2 workers io-wq), le thread métier est le goulot : 97 % occupé
 sur fanout-1000, workers à 52 % ; il y coûte 40 ns user par livraison contre 18 à 1 cœur
@@ -419,8 +442,8 @@ bloqué en conteneur (seccomp de Docker récent, hébergeurs). Après la v1.
 
 Tout passe par les workers sauf §9 : Pub/Sub, bloquées, grosses réponses, `MULTI`,
 `AUTH`, `CLIENT LIST`/`KILL`, délais d'inactivité, limites, `SHUTDOWN`. io_uring
-seulement, placement à l'accept, pas de migration. `RADIXOX_IO_THREADS=0` (défaut) garde
-la boucle actuelle : A/B direct.
+seulement, placement à l'accept, pas de migration. Binaire à part ; `radixox-nostd` reste
+tel quel : A/B direct entre les deux binaires.
 
 ### 13.2 Critères de réussite (fixés avant de coder)
 
@@ -433,21 +456,21 @@ la boucle actuelle : A/B direct.
 
 ### 13.3 Étapes
 
-0. Ce document ; mesures de référence : répartition sans pipeline ni SQPOLL (méthode
-   §1.2) et latence d'une seule connexion.
+0. Ce document ; mesures de référence : répartition sans pipeline ni SQPOLL et latence
+   d'une seule connexion (**faites le 2026-12-12**, §1.2).
 1. **Parse sans allocation** : `Cmd` ne porte que des tranches ; le métier alloue les
    valeurs à l'écriture. A/B, aucun thread.
 2. Briques seules : SPSC, sonnette, attente adaptative, sommeil sur futex dans l'anneau,
    allocateur des workers dans des blocs prêtés ; tests déterministes d'entrelacement.
 3. Un worker, GET/SET : accept, `Open`/`Adopt`, recv, parse, encodage, envoi, `Ack`.
    Premières mesures.
-4. Fonction par fonction, la suite d'intégration tournant dans les deux modes : Pub/Sub,
+4. Fonction par fonction, la suite d'intégration tournant contre les deux binaires : Pub/Sub,
    bloquées, grosses réponses, `MULTI`, limites, `CLIENT`, inactivité, arrêt.
 5. N workers, attente adaptative réglée, mesures contre §13.2.
 
 ### 13.4 Tests
 
-- Suite d'intégration dans les deux modes (`RADIXOX_IO_THREADS=0` et `N`).
+- Suite d'intégration contre les deux binaires (`RADIXOX_TEST_BIN`).
 - Protocole (sonnette, sommeil, fermeture, débordement, crédit, epoch) : entrelacements
   déterministes pas à pas, comme le faux noyau teste `Core`.
 - Métriques `INFO` : profondeur des anneaux, réveils/s, part de l'attente active,
@@ -474,3 +497,40 @@ Le métier sur son propre cœur physique (aucun worker sur son frère SMT).
 coordination, save cohérente) jusqu'à plusieurs millions d'ops/s ; Dragonfly coordonne
 ses shards pour le multi-clés, Redis Cluster découpe la base. Sur très grosse machine et
 clés indépendantes, un système entièrement découpé passe devant.
+
+---
+
+## 15. Choix d'implémentation de la v1 (2026-12-12)
+
+- **Deux binaires.** `radixox-nostd` n'est pas touché. Le nouveau modèle vit dans un
+  binaire à part ; la v1 est un essai : std permis au début (`std::thread`, futex par
+  appel système direct), passage sans libc ensuite (`clone3`, pile en mmap, pas de TLS).
+  Le code des workers n'utilise ni `thread_local!` ni l'état global de `mono.rs` ni les
+  slabs statiques.
+- **Entrées/sorties.** Ni SQPOLL ni io-wq (aucun `IOSQE_ASYNC`) : chaque thread exécute
+  ses I/O lui-même, ce qui permet beaucoup de workers.
+- **`Req`.** Une structure simple qui porte tous les champs de la commande (tranches des
+  tampons du worker) ; arguments variadiques en `SmallArray` (en ligne s'ils sont peu
+  nombreux). `CompactBytes<N>` ne sert qu'aux réponses simples (§4.4).
+- **Mémoire des workers.** Blocs demandés à `RxAlloc` par le métier et prêtés (§5) : la
+  RAM reste comptée exactement par le code actuel ; le worker alloue dans ses blocs.
+- **Réponses composées** (`HGETALL`, `HMGET`, `SMEMBERS`, `LRANGE`, `ZRANGE`, `SCAN`,
+  `INFO`…). Leurs éléments ne sont pas des `SharedByte` autonomes : champs de Hash, Set
+  et ZSet rangés dans les nœuds valart, que le GC déplace. Pas de pointeur possible vers
+  eux : en v1 le métier encode la réponse RESP dans un tampon à lui, envoyé par pointeur
+  avec acquittement. La sérialisation de ces commandes reste au métier en v1.
+  Piste après la v1 (utilisateur) : chaque connexion prête au métier son tampon
+  d'écriture et le métier y écrit directement ces réponses.
+- **Questions ouvertes** : §16.
+
+## 16. Questions ouvertes
+
+1. `IORING_SETUP_DEFER_TASKRUN` (+ `SINGLE_ISSUER`) : les complétions ne sont traitées
+   qu'à l'`enter` du thread lui-même, ce qui va dans le sens de « chaque thread fait tout
+   lui-même » ; sans lui le noyau interrompt le thread pour les traiter. À garder ?
+2. Réplication : reste au métier (§9), donc garder du code socket dans le nouveau
+   binaire ; ou nouveau binaire sans réplication en v1.
+3. Nombre de workers par défaut et placement des cœurs (métier seul sur son cœur
+   physique, pas de worker sur son frère SMT).
+4. Taille des blocs prêtés (pages de 2 Mio jamais compactées ?) et prêt de taille exacte
+   pour une valeur plus grosse qu'un bloc.
