@@ -506,10 +506,17 @@ clés indépendantes, un système entièrement découpé passe devant.
   binaire à part ; la v1 est un essai. Tout ce qui est critique est écrit sans std dès le
   départ : mémoire prêtée et allocation des workers, anneaux io_uring, SPSC, sonnettes,
   futex (appels système directs, rustix). Threads : un petit helper `clone3` propre dès
-  le départ, sans `std::thread` : pile en mmap avec page de garde, `CLONE_VM | FS | FILES
+  le départ, sans `std::thread` : pile prise au tas de `RxAlloc` (suite de granules de
+  4 Kio, alignée, sans huge pages, étiquettes hors bande ; comptée dans la mémoire ;
+  allouée et rendue par le métier, propriétaire) avec page de garde (`mprotect` du
+  premier granule, remis en lecture-écriture avant de rendre la pile), `CLONE_VM | FS | FILES
   | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID`, trampoline enfant en
   assembleur dans le même bloc que l'appel, `join` par futex sur le tid effacé par le
-  noyau, puis `munmap` de la pile. Pas de `CLONE_SETTLS` : le binaire n'a pas de TLS
+  noyau, puis la pile rendue au tas.
+- **Garde d'allocation sans std.** Aujourd'hui `on_owner()` vaut toujours vrai sans std
+  (raw_alloc.rs) : une allocation globale depuis un worker corromprait le tas sans bruit.
+  Les piles des workers étant dans le tas, `on_owner()` devient « `rsp` hors du tas »
+  (`!large::owns(rsp)`, une comparaison) : allocation depuis un worker → `abort`. Pas de `CLONE_SETTLS` : le binaire n'a pas de TLS
   (`%fs` = 0), tout accès TLS d'un worker fait une faute franche. Masque de signaux
   hérité : `spawn` après le blocage de SIGINT/SIGTERM (server.rs), seul le métier lit
   la signalfd.
