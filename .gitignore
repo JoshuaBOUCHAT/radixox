@@ -5,3 +5,4 @@ vgcore*
 IR:
 scripts/uuidload/target
 scripts/pubsubload/target
+__pycache__/

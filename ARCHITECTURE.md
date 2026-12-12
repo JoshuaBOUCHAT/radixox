@@ -25,6 +25,7 @@
 | [`TX_DESIGN.md`](TX_DESIGN.md) | transactions atomiques à conditions (`MULTI ATOMIC`, `DELPREFIX`, `EXEC DURABLE`) | conception, rien d'implémenté ; dépend de la boucle maison |
 | [`BITSET_DESIGN.md`](BITSET_DESIGN.md) | bitset natif (pas une string Redis) : B-tree des offsets à 1 en nœuds de 64 o, slab global à double indirection, table des arbres, GC par balayage + redescente, feuilles clairsemées/denses, insertion sans branche AVX2/AVX-512 | conception (2026-11-03) ; forme clairsemée (B+tree, slab global) faite le 2026-11-07 dans `radixox-lib/src/bitset.rs` ; valeur oxidart à deux formes (classique / compacte, bascule par tranches) et `SETBIT` `GETBIT` `BITCOUNT` `BITPOS` `BITOP` faits le 2026-11-07 (§10) ; reste GC, feuilles denses, SIMD, tranches des lectures sur plage et de `BITOP` |
 | [`ANALYSE_ART_UNIFIE.md`](ANALYSE_ART_UNIFIE.md) | journal de décisions « tout dans l'ART » : TTL par champ (abandonné), valart (§11–12), architecture ZSet retenue (§13, refaite le 2026-10-26 : petite forme en colonnes, grande = index valart + B+tree compté + objets à poignée) | §13 = référence du futur ZSet ; objets à poignée : MEMORY_ARCH §19 |
+| [`ROOTS_DESIGN.md`](ROOTS_DESIGN.md) | règle « tout octet à vie indéterminée est déplaçable » ; racines réservées aux slots `0..K` de la slab des nœuds (canaux, motifs, index par connexion, bloqués, WATCH), trait `Space` ; Pub/Sub sur l'arbre (PSUBSCRIBE, PUBSUB), fin du lot 1 (ROLE, RENAME) | étapes 1, 3–7 faites (2026-12-06 : racines, `Space`, Pub/Sub dans l'arbre, PSUBSCRIBE, PUBSUB) ; restent ROLE, PUBLISH par tranches, bloqués sur l'arbre (§9) |
 | [`CUSTOM_CMDS_DESIGN.md`](CUSTOM_CMDS_DESIGN.md) | commandes custom en Rust liées statiquement : `APP <sous-commande>`, table `&'static [Def]`, `fn(&mut Ctx, &Args) -> Result<impl Reply, Abort>`, journal d'annulation, effets écrits dans le flux et retirés sur erreur, AMAC plus tard (§3bis, contrats §3ter), niveaux 2 (parcours filtré) et 3 (`trait Job`) | conception arrêtée (2026-12-05), rien d'implémenté ; ordre §9 |
 | [`protocol-spec.md`](protocol-spec.md) | spécification RESP de Redis (copie de référence) | référence externe |
 
@@ -75,6 +76,8 @@ erreur, RUNTIME_ARCH §16).
 - KEYS, UNLINK `prefix*`, FLUSHDB, BGSAVE : jobs à curseur synchrones avancés d'une
   tranche par tour ; une commande longue parque seulement sa connexion ;
 - Pub/Sub : registre canal → abonnés dans le cœur, limites de sortie des abonnés.
+  **Prochain chantier (2026-11-15)** : ROOTS_DESIGN.md (racines réservées, Pub/Sub et
+  bloqués dans l'arbre, PSUBSCRIBE / PUBSUB / ROLE / réveil par RENAME), ordre en §9.
 
 ### 1.1 Règle d'or
 
@@ -202,6 +205,10 @@ commandes inline acceptées ; dispatch sur le nom complet, erreurs d'arguments t
 Le tueur de p99.9, c'est un O(n) synchrone caché : rehash, resize, gros memcpy, parcours
 complet.
 - Pas de structure std qui se redimensionne d'un coup sur le chemin chaud (d'où valart).
+- **Tout octet à durée de vie indéterminée est déplaçable** (décidé le 2026-11-15,
+  ROOTS_DESIGN.md §1) : pas de `HashMap` / `VecDeque` / `Vec` à vie longue ; une
+  structure classique **temporaire** (bornée par une opération) est permise. Registres du
+  serveur : racines réservées d'oxidart (ROOTS_DESIGN.md §3).
 - Slabs : réservation virtuelle d'un coup (`mmap`), pas de realloc qui copie ; THP pour le
   TLB, pre-fault minimal.
 - Travaux longs : par tranches (§1.2), avec une part de CPU plafonnée sous charge.
@@ -226,6 +233,8 @@ Avant de valider du code :
       indice : `exec::hint_keys` + `execute_hinted`, et le différentiel
       `radixox/tests/amac.rs` doit la tirer.
 - [ ] Aucune opération O(n) synchrone sur une grande structure (§5) : sinon tranches.
+- [ ] Aucune structure classique à vie indéterminée (§5, ROOTS_DESIGN.md §1) : arbre
+      (racine réservée), pool ou poignées ; temporaire = permis.
 - [ ] Pour une valeur partagée : décrément de refcount, jamais de libération aveugle.
 - [ ] Fichiers : temporaire → fsync → `rename` → fsync du dossier.
 - [ ] Entrées réseau : toute longueur lue est bornée et vérifiée sans débordement

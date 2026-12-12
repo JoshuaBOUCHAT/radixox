@@ -19,11 +19,22 @@ std = ["rustix/std", "dep:libc"]
 
 [dependencies]
 # Appels système directs (sans libc) : mémoire, horloge, fichiers, getrandom, stderr.
-rustix = { version = "1.1", default-features = false, features = ["mm", "rand", "stdio", "fs", "time", "process"] }
+rustix = { version = "1.1", default-features = false, features = [
+    "mm",
+    "rand",
+    "stdio",
+    "fs",
+    "time",
+    "process",
+] }
 # Appels directs absents de rustix (mincore, exit_group).
 sc = "0.2"
 # Seulement là où notre `malloc` exporté tient le rôle de la libc (`errno`), sous `std`.
 libc = { version = "0.2", optional = true }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(radixox_sysalloc)', 'cfg(radixox_nopool)', 'cfg(radixox_gc_debug)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(radixox_sysalloc)',
+    'cfg(radixox_nopool)',
+    'cfg(radixox_gc_debug)',
+] }

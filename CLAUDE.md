@@ -18,6 +18,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 >   [`COMMANDS_PLAN.md`](COMMANDS_PLAN.md) ;
 > - commandes custom en Rust (table statique, `Ctx`, effets dans le flux) →
 >   [`CUSTOM_CMDS_DESIGN.md`](CUSTOM_CMDS_DESIGN.md) ;
+> - racines réservées d'oxidart, règle « tout octet à vie indéterminée est déplaçable »,
+>   Pub/Sub (PSUBSCRIBE, PUBSUB), clients bloqués, ROLE →
+>   [`ROOTS_DESIGN.md`](ROOTS_DESIGN.md) ;
 > - bitset natif (B-tree de nœuds de 64 o sur slab global, GC, insertion SIMD) →
 >   [`BITSET_DESIGN.md`](BITSET_DESIGN.md).
 

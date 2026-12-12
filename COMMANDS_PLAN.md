@@ -61,9 +61,11 @@ commande déjà présente ou un oubli ne doit pas surprendre.
 > (ordre par hash du membre, reprise après la dernière entrée : SCAN_DESIGN.md).
 > **Perf de SSCAN/HSCAN jugée discutable : à reprendre en début de prochaine session,
 > pistes et méthode dans SCAN_DESIGN.md « Performances : chantier ouvert ».**
-> **Restent** : `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBSUB`, `ROLE` ; et
-> RENAME ne réveille pas encore un client bloqué sur sa destination (`produced_key` de
-> `uring/core.rs` : ajouter `Cmd::Rename { dst, .. }`).
+> **Faits le 2026-12-06** : `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBSUB` (CHANNELS, NUMSUB, NUMPAT),
+> comparés à Valkey 9.2 (dd035b1). **Reste** : `ROLE` (RENAME réveille les
+> bloqués de sa destination depuis le 2026-12-06 : `produced_key`). **Conception et ordre de travail :
+> [`ROOTS_DESIGN.md`](ROOTS_DESIGN.md)** (Pub/Sub refait sur des racines réservées
+> d'oxidart, §5 ; ROLE et RENAME, §8 ; ordre, §9).
 >
 > Vérification : chaque scénario envoyé à Valkey 9.1 et à RadixOx, réponses brutes
 > comparées (un script hors dépôt), puis `radixox/tests/commands_lot1.rs` (dont le
