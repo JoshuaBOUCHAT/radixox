@@ -134,7 +134,7 @@ pointeur dans les tampons du worker.
 | W → M | `Exec{slot, seq, [cmd…]}` | bloc `MULTI … EXEC` complet (§4.5) |
 | M → W | `Resp{slot, seq, réponse}` | réponse ou push, vocabulaire fermé (§4.4) |
 | M → W | `Fanout{trame, n}` + n slots | Pub/Sub : une trame pour plusieurs connexions du worker (§6) |
-| W → M | `Ack{slot, seq, octets_envoyés}` | cumulé : tout jusqu'à `seq` est envoyé (ou jeté) |
+| W → M | `Ack{slot, seq, octets_envoyés}` | cumulé : tout jusqu'à `seq` est envoyé (ou jeté) ; voie contrôle (§4.9) |
 | W → M | `Closed{slot, epoch, raison}` | le client a coupé, erreur de protocole, ou limite par connexion dépassée (§4.8) |
 | M → W | `Close{slot, epoch}` | le serveur coupe (`CLIENT KILL`, limite, `QUIT`, arrêt) |
 | W → M | `Idle{slot}` | délai d'inactivité atteint (la décision suit la configuration) |
@@ -230,7 +230,25 @@ de syntaxe marque la transaction (`EXECABORT` au `EXEC`). `EXEC` → un seul mes
   lui (§5), donc bornée et comptée ; les pointeurs en vol sont dans son anneau (§4.3).
   Mêmes valeurs de configuration qu'aujourd'hui, transmises aux workers.
 
-### 4.9 État de connexion
+### 4.9 Anneaux pleins (le métier ne bloque jamais)
+
+- **Deux voies W → M** : **requêtes** (`Req`, `Exec`), que le métier peut freiner, et
+  **contrôle** (`Ack`, `Closed`, `Open`, `Idle`, `Mem`), qu'il vide **toujours**. Une seule
+  voie interbloquerait : métier qui freine → voie pleine de requêtes → le worker ne peut
+  plus acquitter → le métier ne libère rien, son débordement ne se vide pas.
+- Contrôle plein : le worker retient l'acquittement dans l'état de la connexion (cumulé :
+  seul le dernier `seq` compte, O(1), sans file) et l'envoie plus tard.
+- Requêtes pleines : le worker cesse de parser puis de lire ses sockets (TCP freine).
+- **M → W plein** : file de débordement par worker côté métier (FIFO ; dès qu'elle n'est
+  pas vide, tout message pour ce worker y passe, pour l'ordre), vidée quand le worker sonne
+  « place libérée ». Réponses : le métier cesse de lire les requêtes de ce worker (frein à
+  la source, débordement borné au lot en cours). Pushs (Pub/Sub, bloquées réveillées,
+  venus d'autres workers) : comptés dans le budget du métier ; au-delà d'un plafond,
+  **frein global** (lecture des requêtes de tous les workers ralentie jusqu'à résorption :
+  système saturé, publieurs ralentis, mémoire bornée).
+- Taille : 4 096 à 16 384 entrées par anneau (256 Kio – 1 Mio) ; plein = rare.
+
+### 4.10 État de connexion
 
 | métier | worker |
 |---|---|
