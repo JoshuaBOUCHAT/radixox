@@ -27,7 +27,7 @@ MEMORY_ARCH (allocateur, GC).
 | migration | connexions entières (jamais de vol de messages) ; demande du worker, ordonnée par la réponse du métier ; **v2** |
 | journal | contenu produit par le métier seul (effets, jamais les conditions : DURABILITY §3.1) |
 | limites par connexion | **gérées par le worker**, propriétaire de ses tampons (sortie, entrée, contre-pression) ; budget global au métier (mémoire prêtée + pointeurs en vol) |
-| cohabitation | **deux binaires** : `radixox-nostd` actuel inchangé, nouveau modèle dans un binaire à part (la v1 est un essai ; std permis au début) |
+| cohabitation | **deux binaires** : `radixox-nostd` actuel inchangé, nouveau modèle dans un binaire à part (la v1 est un essai) ; **mémoire, anneaux, SPSC, futex écrits sans std dès le départ** (partie critique) ; std toléré seulement là où il fait vraiment gagner du temps |
 | entrées/sorties | ni SQPOLL ni io-wq : chaque thread fait ses I/O lui-même, d'où la possibilité de beaucoup de workers |
 | `Req` | une structure simple avec tous les champs de la commande ; variadiques en `SmallArray` (en ligne si petit) ; `CompactBytes` réservé aux réponses simples |
 
@@ -503,8 +503,12 @@ clés indépendantes, un système entièrement découpé passe devant.
 ## 15. Choix d'implémentation de la v1 (2026-12-12)
 
 - **Deux binaires.** `radixox-nostd` n'est pas touché. Le nouveau modèle vit dans un
-  binaire à part ; la v1 est un essai : std permis au début (`std::thread`, futex par
-  appel système direct), passage sans libc ensuite (`clone3`, pile en mmap, pas de TLS).
+  binaire à part ; la v1 est un essai. Tout ce qui est critique est écrit sans std dès le
+  départ : mémoire prêtée et allocation des workers, anneaux io_uring, SPSC, sonnettes,
+  futex (appels système directs, rustix). std n'est toléré que s'il fait vraiment gagner
+  du temps ; le seul candidat est la création des threads (`std::thread` au lieu de
+  `clone3` + pile en mmap + point d'entrée en assembleur, ~100 lignes), remplacée avant
+  la fin de la v1.
   Le code des workers n'utilise ni `thread_local!` ni l'état global de `mono.rs` ni les
   slabs statiques.
 - **Entrées/sorties.** Ni SQPOLL ni io-wq (aucun `IOSQE_ASYNC`) : chaque thread exécute
