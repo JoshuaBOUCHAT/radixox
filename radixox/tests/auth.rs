@@ -2,17 +2,17 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
-const PORT: u16 = 16387;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 const PASS: &str = "s3cr3t pass";
 
 static INIT: OnceLock<()> = OnceLock::new();
 
 /// Connexion brute (sans AUTH automatique du client redis).
 fn raw() -> (TcpStream, BufReader<TcpStream>) {
-    INIT.get_or_init(|| common::start_server_env(PORT, &[("RADIXOX_PASSWORD", PASS)]));
-    let s = TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    INIT.get_or_init(|| common::start_server_env(*PORT, &[("RADIXOX_PASSWORD", PASS)]));
+    let s = TcpStream::connect(("127.0.0.1", *PORT)).unwrap();
     let r = BufReader::new(s.try_clone().unwrap());
     (s, r)
 }
@@ -170,7 +170,8 @@ fn info_does_not_leak_the_password() {
 /// Sans RADIXOX_PASSWORD : pas d'AUTH exigé, et AUTH répond comme Redis.
 #[test]
 fn server_without_password() {
-    const OPEN_PORT: u16 = 16388;
+    #[allow(non_snake_case)]
+    let OPEN_PORT = common::free_port();
     static OPEN: OnceLock<()> = OnceLock::new();
     OPEN.get_or_init(|| common::start_server(OPEN_PORT));
     let mut s = TcpStream::connect(("127.0.0.1", OPEN_PORT)).unwrap();
@@ -205,7 +206,7 @@ fn auth_with_default_user() {
 #[test]
 fn redis_client_with_password_in_url() {
     raw();
-    let mut c = redis::Client::open(format!("redis://:{}@127.0.0.1:{PORT}", "s3cr3t%20pass"))
+    let mut c = redis::Client::open(format!("redis://:{}@127.0.0.1:{}", "s3cr3t%20pass", *PORT))
         .unwrap()
         .get_connection()
         .unwrap();

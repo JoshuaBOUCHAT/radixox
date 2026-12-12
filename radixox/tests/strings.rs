@@ -1,15 +1,15 @@
 mod common;
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use redis::Commands;
 
-const PORT: u16 = 16379;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
-    INIT.get_or_init(|| common::start_server(PORT));
-    common::conn(PORT)
+    INIT.get_or_init(|| common::start_server(*PORT));
+    common::conn(*PORT)
 }
 
 // ── GET / SET ─────────────────────────────────────────────────────────────────

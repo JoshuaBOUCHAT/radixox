@@ -4,6 +4,7 @@
 //! l'AOF et des réplicas.
 
 mod common;
+use common::SpawnTied;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,6 @@ impl Server {
 
 /// Serveur dans son propre dossier (pas de dump du dossier courant chargé par hasard).
 fn spawn(port: u16, dir: &Path, env: &[(&str, &str)]) -> Server {
-    let _ = Command::new("fuser").args(["-k", &format!("{port}/tcp")]).stderr(Stdio::null()).status();
     std::thread::sleep(Duration::from_millis(150));
     let child = Command::new(common::server_bin())
         .env("RADIXOX_PORT", port.to_string())
@@ -49,7 +49,7 @@ fn spawn(port: u16, dir: &Path, env: &[(&str, &str)]) -> Server {
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .expect("spawn radixox");
     for _ in 0..1200 {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -118,7 +118,8 @@ fn fill(c: &mut redis::Connection, batches: usize, mut write: impl FnMut(&mut re
 
 #[test]
 fn growth_is_refused_at_the_limit_reads_and_deletes_are_not() {
-    const PORT: u16 = 16431;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     let dir = test_dir("growth");
     let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb")]);
     let mut c = common::conn(PORT);
@@ -187,7 +188,8 @@ fn growth_is_refused_at_the_limit_reads_and_deletes_are_not() {
 
 #[test]
 fn startup_is_refused_when_the_data_does_not_fit() {
-    const PORT: u16 = 16432;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     let dir = test_dir("startup");
     let d = dir.to_str().unwrap();
     common::start_server_env(PORT, &[("RADIXOX_DIR", d)]);
@@ -204,13 +206,13 @@ fn startup_is_refused_when_the_data_does_not_fit() {
     std::thread::sleep(Duration::from_millis(300));
     // ~40 Mo de données, limite de 24 Mo : le serveur refuse de démarrer.
     let mut child = Command::new(common::server_bin())
-        .env("RADIXOX_PORT", (PORT + 1).to_string())
+        .env("RADIXOX_PORT", common::free_port().to_string())
         .env("RADIXOX_SAVE", "")
         .env("RADIXOX_DIR", d)
         .env("RADIXOX_MAXMEMORY", "24mb")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_tied()
         .unwrap();
     let start = Instant::now();
     let status = loop {
@@ -232,7 +234,8 @@ fn startup_is_refused_when_the_data_does_not_fit() {
 /// base. `volatile-ttl` sans aucune clé avec TTL : rien d'évinçable, `-OOM`.
 #[test]
 fn eviction_keeps_writes_going_under_the_limit() {
-    const PORT: u16 = 16433;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     let dir = test_dir("evict");
     let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb"), ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random")]);
     let mut c = common::conn(PORT);
@@ -270,8 +273,8 @@ fn eviction_keeps_writes_going_under_the_limit() {
 /// l'éviction : une collection entière part, les écritures continuent.
 #[test]
 fn collections_are_bounded_and_evicted() {
-    for (n, ty) in ["hash", "set", "zset", "list"].into_iter().enumerate() {
-        let port = 16435 + n as u16;
+    for ty in ["hash", "set", "zset", "list"] {
+        let port = common::free_port();
         let dir = test_dir(ty);
         let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "48mb")]);
         let mut c = common::conn(port);
@@ -357,7 +360,8 @@ fn set_big(port: u16, mb: usize) -> Result<Vec<u8>, String> {
 /// réponse).
 #[test]
 fn frames_larger_than_the_input_budget() {
-    const PORT: u16 = 16444;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     let dir = test_dir("bigframe");
     let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb")]);
     // 10 Mo > 4,8 Mo de budget : admise
@@ -411,8 +415,10 @@ fn wait_caught_up(primary: u16, replica: u16) {
 /// lui-même ; le primaire relancé depuis son AOF aussi.
 #[test]
 fn evictions_reach_the_aof_and_the_replica() {
-    const PRIMARY: u16 = 16440;
-    const REPLICA: u16 = 16441;
+    #[allow(non_snake_case)]
+    let PRIMARY = common::free_port();
+    #[allow(non_snake_case)]
+    let REPLICA = common::free_port();
     let (pdir, rdir) = (test_dir("evict-p"), test_dir("evict-r"));
     let replica = spawn(REPLICA, &rdir, &[]);
     let target = format!("127.0.0.1:{REPLICA}");
@@ -458,7 +464,8 @@ fn evictions_reach_the_aof_and_the_replica() {
 /// d'évinçable : le serveur reste réactif (pas de tranche en boucle).
 #[test]
 fn lowering_maxmemory_at_runtime() {
-    const PORT: u16 = 16442;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     let dir = test_dir("lower");
     let _server = spawn(PORT, &dir, &[]);
     let mut c = common::conn(PORT);
@@ -505,7 +512,8 @@ fn lowering_maxmemory_at_runtime() {
 /// échéances proches.
 #[test]
 fn volatile_policies_take_only_keys_with_a_ttl() {
-    const PORT: u16 = 16443;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     let val = vec![b'v'; 1000];
     let dir = test_dir("volatile-random");
     let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb"), ("RADIXOX_MAXMEMORY_POLICY", "volatile-random")]);
@@ -558,7 +566,8 @@ fn volatile_policies_take_only_keys_with_a_ttl() {
 #[cfg(feature = "eviction")]
 #[test]
 fn lru_keeps_hot_keys() {
-    const PORT: u16 = 16434;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     for policy in ["allkeys-lru", "volatile-lru"] {
         let dir = test_dir(policy);
         let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb"), ("RADIXOX_MAXMEMORY_POLICY", policy)]);

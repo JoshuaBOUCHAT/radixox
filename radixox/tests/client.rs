@@ -2,9 +2,9 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
-const PORT: u16 = 16389;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 
@@ -36,8 +36,8 @@ fn read(r: &mut BufReader<TcpStream>) -> String {
 
 impl Raw {
     fn new() -> Self {
-        INIT.get_or_init(|| common::start_server(PORT));
-        let s = TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+        INIT.get_or_init(|| common::start_server(*PORT));
+        let s = TcpStream::connect(("127.0.0.1", *PORT)).unwrap();
         let r = BufReader::new(s.try_clone().unwrap());
         Raw { s, r }
     }

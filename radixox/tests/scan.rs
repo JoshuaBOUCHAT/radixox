@@ -1,21 +1,21 @@
 mod common;
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
-const PORT: u16 = 16390;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
     INIT.get_or_init(|| {
-        common::start_server_env(PORT, &[("RADIXOX_SCAN_MAX_CURSORS_PER_CLIENT", "2")]);
-        let mut c = common::conn(PORT);
+        common::start_server_env(*PORT, &[("RADIXOX_SCAN_MAX_CURSORS_PER_CLIENT", "2")]);
+        let mut c = common::conn(*PORT);
         let mut p = redis::pipe();
         for i in 0..1500 {
             p.cmd("SET").arg(format!("scan:{i:05}")).arg("v").ignore();
         }
         p.query::<()>(&mut c).unwrap();
     });
-    common::conn(PORT)
+    common::conn(*PORT)
 }
 
 fn scan(c: &mut redis::Connection, cursor: u64, extra: &[&str]) -> redis::RedisResult<(u64, Vec<String>)> {

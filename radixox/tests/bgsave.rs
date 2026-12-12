@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use oxidart::{Value, check_footer, parse_dump};
 
 mod common;
+use common::SpawnTied;
+use std::sync::LazyLock;
 
-const PORT: u16 = 6412;
-const PORT_ERR: u16 = 6413;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_ERR: LazyLock<u16> = LazyLock::new(common::free_port);
 
 struct Server(std::process::Child);
 
@@ -24,7 +26,7 @@ impl Drop for Server {
 
 /// Dump brut (le test relit le format avec `check_footer` + `parse_dump`).
 fn start(dir: &PathBuf) -> Server {
-    start_with(PORT, dir, &[("RADIXOX_SAVE_ZSTD", "0")])
+    start_with(*PORT, dir, &[("RADIXOX_SAVE_ZSTD", "0")])
 }
 
 fn start_on(port: u16, dir: &PathBuf) -> Server {
@@ -32,10 +34,6 @@ fn start_on(port: u16, dir: &PathBuf) -> Server {
 }
 
 fn start_with(port: u16, dir: &PathBuf, env: &[(&str, &str)]) -> Server {
-    let _ = Command::new("fuser")
-        .args(["-k", &format!("{port}/tcp")])
-        .stderr(Stdio::null())
-        .status();
     std::thread::sleep(Duration::from_millis(150));
     let child = Command::new(common::server_bin())
         .env("RADIXOX_PORT", port.to_string())
@@ -44,7 +42,7 @@ fn start_with(port: u16, dir: &PathBuf, env: &[(&str, &str)]) -> Server {
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .expect("spawn radixox");
     for _ in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -61,7 +59,7 @@ fn bgsave_writes_a_readable_dump() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _server = start(&dir);
-    let mut c = redis::Client::open(format!("redis://127.0.0.1:{PORT}"))
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT))
         .unwrap()
         .get_connection()
         .unwrap();
@@ -117,8 +115,8 @@ fn bgsave_failure_releases_the_save_slot() {
     // Dossier inexistant : la création du fichier échoue.
     let dir = std::env::temp_dir().join(format!("radixox-bgsave-absent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let _server = start_on(PORT_ERR, &dir);
-    let mut c = redis::Client::open(format!("redis://127.0.0.1:{PORT_ERR}"))
+    let _server = start_on(*PORT_ERR, &dir);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_ERR))
         .unwrap()
         .get_connection()
         .unwrap();
@@ -145,7 +143,7 @@ fn bgsave_failure_releases_the_save_slot() {
     assert!(!dir.exists());
 }
 
-const PORT_RELOAD: u16 = 6414;
+static PORT_RELOAD: LazyLock<u16> = LazyLock::new(common::free_port);
 
 /// Étape 8 : BGSAVE, arrêt, redémarrage sur le même `RADIXOX_DIR` ; tout est
 /// relu (String, Int, Hash, Set, TTL).
@@ -154,10 +152,10 @@ fn restart_reloads_the_dump() {
     let dir = std::env::temp_dir().join(format!("radixox-reload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let url = format!("redis://127.0.0.1:{PORT_RELOAD}");
+    let url = format!("redis://127.0.0.1:{}", *PORT_RELOAD);
     const N: usize = 20_000;
     {
-        let _server = start_on(PORT_RELOAD, &dir);
+        let _server = start_on(*PORT_RELOAD, &dir);
         let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
         let mut pipe = redis::pipe();
         for i in 0..N {
@@ -181,7 +179,7 @@ fn restart_reloads_the_dump() {
         }
     }
 
-    let _server = start_on(PORT_RELOAD, &dir);
+    let _server = start_on(*PORT_RELOAD, &dir);
     let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
     let size: usize = redis::cmd("DBSIZE").query(&mut c).unwrap();
     assert_eq!(size, N + 6);
@@ -221,11 +219,11 @@ fn corrupted_dump_prevents_startup() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("dump.rxd"), b"RXDB pas un dump").unwrap();
     let mut child = Command::new(common::server_bin())
-        .env("RADIXOX_PORT", "6415")
+        .env("RADIXOX_PORT", common::free_port().to_string())
         .env("RADIXOX_DIR", &dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .expect("spawn radixox");
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
@@ -243,7 +241,7 @@ fn corrupted_dump_prevents_startup() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PORT_ZSTD: u16 = 6416;
+static PORT_ZSTD: LazyLock<u16> = LazyLock::new(common::free_port);
 
 /// BGSAVE compressé (zstd 3, petit tampon : le DFS attend le compresseur),
 /// puis redémarrage en mode brut : le format est reconnu au magic.
@@ -252,11 +250,11 @@ fn compressed_bgsave_reloads() {
     let dir = std::env::temp_dir().join(format!("radixox-zstd-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let url = format!("redis://127.0.0.1:{PORT_ZSTD}");
+    let url = format!("redis://127.0.0.1:{}", *PORT_ZSTD);
     const N: usize = 50_000;
     {
         let env = [("RADIXOX_SAVE_ZSTD", "3"), ("RADIXOX_SAVE_BACKLOG_MB", "1")];
-        let _server = start_with(PORT_ZSTD, &dir, &env);
+        let _server = start_with(*PORT_ZSTD, &dir, &env);
         let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
         let mut pipe = redis::pipe();
         for i in 0..N {
@@ -274,7 +272,7 @@ fn compressed_bgsave_reloads() {
     let file = std::fs::read(dir.join("dump.rxd")).unwrap();
     assert_eq!(&file[..4], &[0x28, 0xB5, 0x2F, 0xFD], "pas une frame zstd");
 
-    let _server = start_with(PORT_ZSTD, &dir, &[("RADIXOX_SAVE_ZSTD", "0")]);
+    let _server = start_with(*PORT_ZSTD, &dir, &[("RADIXOX_SAVE_ZSTD", "0")]);
     let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
     let size: usize = redis::cmd("DBSIZE").query(&mut c).unwrap();
     assert_eq!(size, N + 1);
@@ -285,7 +283,7 @@ fn compressed_bgsave_reloads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PORT_SAVE: u16 = 6417;
+static PORT_SAVE: LazyLock<u16> = LazyLock::new(common::free_port);
 
 /// SAVE bloquante : le fichier est en place quand la réponse arrive.
 #[test]
@@ -293,9 +291,9 @@ fn save_is_synchronous_and_reloads() {
     let dir = std::env::temp_dir().join(format!("radixox-save-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let url = format!("redis://127.0.0.1:{PORT_SAVE}");
+    let url = format!("redis://127.0.0.1:{}", *PORT_SAVE);
     {
-        let _server = start_on(PORT_SAVE, &dir);
+        let _server = start_on(*PORT_SAVE, &dir);
         let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
         let mut pipe = redis::pipe();
         for i in 0..20_000 {
@@ -307,7 +305,7 @@ fn save_is_synchronous_and_reloads() {
         assert!(dir.join("dump.rxd").exists(), "dump absent après SAVE");
         assert!(!dir.join("dump.rxd.tmp").exists());
     }
-    let _server = start_on(PORT_SAVE, &dir);
+    let _server = start_on(*PORT_SAVE, &dir);
     let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
     let size: usize = redis::cmd("DBSIZE").query(&mut c).unwrap();
     assert_eq!(size, 20_000);
@@ -316,7 +314,7 @@ fn save_is_synchronous_and_reloads() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PORT_SIG: u16 = 6418;
+static PORT_SIG: LazyLock<u16> = LazyLock::new(common::free_port);
 
 /// SIGTERM avec `RADIXOX_SAVE_ON_EXIT=1` : save, sortie propre, reload.
 #[test]
@@ -324,8 +322,8 @@ fn sigterm_saves_before_exit() {
     let dir = std::env::temp_dir().join(format!("radixox-sigterm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let url = format!("redis://127.0.0.1:{PORT_SIG}");
-    let mut server = start_with(PORT_SIG, &dir, &[("RADIXOX_SAVE_ON_EXIT", "1")]);
+    let url = format!("redis://127.0.0.1:{}", *PORT_SIG);
+    let mut server = start_with(*PORT_SIG, &dir, &[("RADIXOX_SAVE_ON_EXIT", "1")]);
     {
         let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
         redis::cmd("SET").arg("a").arg("1").query::<()>(&mut c).unwrap();
@@ -344,7 +342,7 @@ fn sigterm_saves_before_exit() {
     assert!(status.success(), "{status:?}");
     assert!(dir.join("dump.rxd").exists());
 
-    let _server = start_on(PORT_SIG, &dir);
+    let _server = start_on(*PORT_SIG, &dir);
     let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
     let v: String = redis::cmd("GET").arg("a").query(&mut c).unwrap();
     assert_eq!(v, "1");
@@ -353,8 +351,8 @@ fn sigterm_saves_before_exit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const PORT_AUTO: u16 = 6419;
-const PORT_MISCONF: u16 = 6420;
+static PORT_AUTO: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_MISCONF: LazyLock<u16> = LazyLock::new(common::free_port);
 
 fn info_field(c: &mut redis::Connection, name: &str) -> String {
     let info: String = redis::cmd("INFO").query(c).unwrap();
@@ -372,8 +370,8 @@ fn autosave_rule_triggers_bgsave() {
     let dir = std::env::temp_dir().join(format!("radixox-autosave-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let _server = start_with(PORT_AUTO, &dir, &[("RADIXOX_SAVE", "1 2")]);
-    let mut c = redis::Client::open(format!("redis://127.0.0.1:{PORT_AUTO}")).unwrap().get_connection().unwrap();
+    let _server = start_with(*PORT_AUTO, &dir, &[("RADIXOX_SAVE", "1 2")]);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_AUTO)).unwrap().get_connection().unwrap();
     let boot: i64 = redis::cmd("LASTSAVE").query(&mut c).unwrap();
     redis::cmd("SET").arg("a").arg("1").query::<()>(&mut c).unwrap();
     assert_eq!(info_field(&mut c, "rdb_changes_since_last_save"), "1");
@@ -402,8 +400,8 @@ fn failed_bgsave_refuses_writes() {
     let dir = std::env::temp_dir().join(format!("radixox-misconf-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let _server = start_with(PORT_MISCONF, &dir, &[("RADIXOX_SAVE", "3600 1")]);
-    let mut c = redis::Client::open(format!("redis://127.0.0.1:{PORT_MISCONF}")).unwrap().get_connection().unwrap();
+    let _server = start_with(*PORT_MISCONF, &dir, &[("RADIXOX_SAVE", "3600 1")]);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_MISCONF)).unwrap().get_connection().unwrap();
     redis::cmd("SET").arg("a").arg("1").query::<()>(&mut c).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     // Le fichier est créé hors de la boucle : comme chez Valkey (enfant

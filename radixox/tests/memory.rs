@@ -3,8 +3,9 @@
 //! fixe quand les données grandissent ; un HiSlab vidé rend sa mémoire.
 
 mod common;
+use std::sync::LazyLock;
 
-const PORT: u16 = 16410;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 fn info(c: &mut redis::Connection) -> std::collections::HashMap<String, i64> {
     let s: String = redis::cmd("INFO").query(c).unwrap();
@@ -15,8 +16,8 @@ const MB: i64 = 1 << 20;
 
 #[test]
 fn rss_is_accounted_and_emptied_slabs_shrink() {
-    common::start_server(PORT);
-    let mut c = common::conn(PORT);
+    common::start_server(*PORT);
+    let mut c = common::conn(*PORT);
     let empty = info(&mut c)["mem_untracked_bytes"];
 
     // Toutes les formes : strings, petits et gros Hash, Set, ZSet (index, B+tree, poignées),

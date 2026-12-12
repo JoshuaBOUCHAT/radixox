@@ -4,18 +4,18 @@
 
 mod common;
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use redis::Commands;
 
-const PORT: u16 = 16397;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
-    INIT.get_or_init(|| common::start_server(PORT));
-    common::conn(PORT)
+    INIT.get_or_init(|| common::start_server(*PORT));
+    common::conn(*PORT)
 }
 
 fn del(c: &mut redis::Connection, keys: &[&str]) {
@@ -136,7 +136,7 @@ fn dead_waiter_is_skipped() {
         let mut gone = server();
         let _: () = redis::cmd("CLIENT").arg("SETNAME").arg("gone").query(&mut gone).unwrap();
         // bloque puis la connexion se ferme sans réponse
-        let mut raw = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+        let mut raw = std::net::TcpStream::connect(("127.0.0.1", *PORT)).unwrap();
         use std::io::Write;
         raw.write_all(b"BLPOP l:dead 0\r\n").unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -155,7 +155,7 @@ fn commands_after_blpop_wait_for_it() {
     let mut c = server();
     del(&mut c, &["l:pipe"]);
     let h = thread::spawn(|| {
-        let mut raw = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+        let mut raw = std::net::TcpStream::connect(("127.0.0.1", *PORT)).unwrap();
         use std::io::{Read, Write};
         raw.write_all(b"BLPOP l:pipe 5\r\nPING\r\n").unwrap();
         raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

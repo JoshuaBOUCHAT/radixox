@@ -1,16 +1,16 @@
 mod common;
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use redis::Commands;
 
-const PORT: u16 = 16380;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
-    INIT.get_or_init(|| common::start_server(PORT));
-    common::conn(PORT)
+    INIT.get_or_init(|| common::start_server(*PORT));
+    common::conn(*PORT)
 }
 
 // ── PING / ECHO ───────────────────────────────────────────────────────────────
@@ -149,7 +149,7 @@ fn dbsize_positive_after_set() {
 fn flushdb_clears_all_keys() {
     // This test is sensitive — it flushes the whole DB.
     // Run last by using a separate, dedicated connection; isolate with a fresh server on a different port.
-    let flush_port = 16384;
+    let flush_port = common::free_port();
     static FLUSH_INIT: OnceLock<()> = OnceLock::new();
     FLUSH_INIT.get_or_init(|| common::start_server(flush_port));
     let mut c = common::conn(flush_port);

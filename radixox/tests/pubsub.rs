@@ -5,16 +5,16 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
-const PORT: u16 = 16396;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 
 fn conn() -> TcpStream {
-    INIT.get_or_init(|| common::start_server(PORT));
-    let s = TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    INIT.get_or_init(|| common::start_server(*PORT));
+    let s = TcpStream::connect(("127.0.0.1", *PORT)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     s
 }

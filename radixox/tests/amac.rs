@@ -15,9 +15,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 mod common;
+use common::SpawnTied;
+use std::sync::LazyLock;
 
-const PORT_AMAC: u16 = 6450;
-const PORT_PLAIN: u16 = 6451;
+static PORT_AMAC: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_PLAIN: LazyLock<u16> = LazyLock::new(common::free_port);
 const CONNS: usize = 4;
 
 struct Server(Child);
@@ -30,7 +32,6 @@ impl Drop for Server {
 }
 
 fn start(port: u16, dir: &Path, env: &[(&str, &str)]) -> Server {
-    let _ = Command::new("fuser").args(["-k", &format!("{port}/tcp")]).stderr(Stdio::null()).status();
     std::thread::sleep(Duration::from_millis(150));
     let server = Command::new(common::server_bin())
         .envs(env.iter().copied())
@@ -40,7 +41,7 @@ fn start(port: u16, dir: &Path, env: &[(&str, &str)]) -> Server {
         .env("RADIXOX_PREFETCH", "64")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .map(Server)
         .expect("spawn radixox");
     for _ in 0..1200 {
@@ -319,19 +320,19 @@ fn amac_answers_like_plain_path() {
     let dir_a = test_dir("amac-a");
     let dir_b = test_dir("amac-b");
     let amac_env = [("RADIXOX_AMAC", "8"), ("RADIXOX_AMAC_PF", "2"), ("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_APPENDFSYNC", "always")];
-    let a = start(PORT_AMAC, &dir_a, &amac_env);
-    let _b = start(PORT_PLAIN, &dir_b, &[("RADIXOX_AMAC", "0")]);
+    let a = start(*PORT_AMAC, &dir_a, &amac_env);
+    let _b = start(*PORT_PLAIN, &dir_b, &[("RADIXOX_AMAC", "0")]);
     let seed: u64 = std::env::var("AMAC_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0xD6E8_FEB8_6659_FD93));
     let open = |port| -> Vec<(TcpStream, Vec<u8>)> {
         (0..CONNS).map(|_| (TcpStream::connect(("127.0.0.1", port)).unwrap(), Vec::new())).collect()
     };
-    let (mut ca, mut cb) = (open(PORT_AMAC), open(PORT_PLAIN));
+    let (mut ca, mut cb) = (open(*PORT_AMAC), open(*PORT_PLAIN));
     for round in 0..rounds {
         // save progressive en cours pendant des fenêtres (barrière de save)
         if round % 400 == 200 {
-            simple(PORT_AMAC, &[b"BGSAVE"]);
-            simple(PORT_PLAIN, &[b"BGSAVE"]);
+            simple(*PORT_AMAC, &[b"BGSAVE"]);
+            simple(*PORT_PLAIN, &[b"BGSAVE"]);
         }
         // toutes les connexions envoient, puis on lit : les fenêtres mêlent
         // les connexions
@@ -363,21 +364,21 @@ fn amac_answers_like_plain_path() {
             }
         }
     }
-    assert_eq!(simple(PORT_AMAC, &[b"DBSIZE"]), simple(PORT_PLAIN, &[b"DBSIZE"]));
+    assert_eq!(simple(*PORT_AMAC, &[b"DBSIZE"]), simple(*PORT_PLAIN, &[b"DBSIZE"]));
     // Le condensé couvre les échéances : un `EX 100` exécuté de part et d'autre
     // d'un changement de seconde diffère d'un serveur à l'autre. Entre les deux
     // serveurs, les clés sans TTL (condensé à +1000 s : les autres sont
     // expirées) ; leurs réponses ont déjà comparé le reste.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let digest = |port, at: u64| simple(port, &[b"DEBUG", b"DIGEST", at.to_string().as_bytes()]);
-    assert_eq!(digest(PORT_AMAC, now + 1000), digest(PORT_PLAIN, now + 1000), "contenu");
-    let served = info_field(PORT_AMAC, "amac_cmds");
+    assert_eq!(digest(*PORT_AMAC, now + 1000), digest(*PORT_PLAIN, now + 1000), "contenu");
+    let served = info_field(*PORT_AMAC, "amac_cmds");
     assert!(served > (rounds * CONNS) as u64, "le moteur AMAC n'a presque pas servi : {served}");
     // `always` : tout ce qui a été répondu est sur le disque ; échéances comprises
-    let before = digest(PORT_AMAC, now);
+    let before = digest(*PORT_AMAC, now);
     drop(a);
-    let _a = start(PORT_AMAC, &dir_a, &amac_env);
-    assert_eq!(digest(PORT_AMAC, now), before, "contenu après reprise sur l'AOF");
+    let _a = start(*PORT_AMAC, &dir_a, &amac_env);
+    assert_eq!(digest(*PORT_AMAC, now), before, "contenu après reprise sur l'AOF");
     drop((_a, _b));
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);

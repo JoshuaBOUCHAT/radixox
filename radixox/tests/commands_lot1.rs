@@ -4,17 +4,18 @@
 //! montre le bruit de son `long double`), TTL à la seconde.
 
 mod common;
+use common::SpawnTied;
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use redis::Value as V;
 
-const PORT: u16 = 16460;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
-    INIT.get_or_init(|| common::start_server(PORT));
-    common::conn(PORT)
+    INIT.get_or_init(|| common::start_server(*PORT));
+    common::conn(*PORT)
 }
 
 /// Réponse brute (erreurs comprises, en `Err(message)`).
@@ -327,7 +328,8 @@ fn touch_rename_randomkey() {
 /// Le seul jeu de clés d'un serveur à part : RANDOMKEY les atteint toutes, rend nil vide.
 #[test]
 fn randomkey_reaches_every_key() {
-    const P: u16 = 16461;
+    #[allow(non_snake_case)]
+    let P = common::free_port();
     common::start_server(P);
     let mut c = common::conn(P);
     assert_eq!(bulk(&mut c, &["RANDOMKEY"]), None);
@@ -473,7 +475,8 @@ fn time_and_command_table() {
 /// FLUSHALL vide la base (une seule base : = FLUSHDB). Serveur à part.
 #[test]
 fn flushall() {
-    const P: u16 = 16462;
+    #[allow(non_snake_case)]
+    let P = common::free_port();
     common::start_server(P);
     let mut c = common::conn(P);
     let _ = q(&mut c, &["MSET", "a", "1", "b", "2"]);
@@ -489,12 +492,12 @@ fn flushall() {
 #[test]
 fn aof_replays_lot1_writes() {
     use std::process::{Command, Stdio};
-    const P: u16 = 16463;
+    #[allow(non_snake_case)]
+    let P = common::free_port();
     let dir = std::env::temp_dir().join(format!("radixox-lot1-aof-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let start = || {
-        let _ = Command::new("fuser").args(["-k", &format!("{P}/tcp")]).stderr(Stdio::null()).status();
         std::thread::sleep(std::time::Duration::from_millis(150));
         let child = Command::new(common::server_bin())
             .env("RADIXOX_PORT", P.to_string())
@@ -504,7 +507,7 @@ fn aof_replays_lot1_writes() {
             .env("RADIXOX_APPENDFSYNC", "always")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_tied()
             .unwrap();
         for _ in 0..400 {
             if std::net::TcpStream::connect(("127.0.0.1", P)).is_ok() {

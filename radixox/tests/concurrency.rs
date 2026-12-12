@@ -1,17 +1,17 @@
 mod common;
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use redis::Commands;
 
-const PORT: u16 = 16386;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
-    INIT.get_or_init(|| common::start_server(PORT));
-    common::conn(PORT)
+    INIT.get_or_init(|| common::start_server(*PORT));
+    common::conn(*PORT)
 }
 
 /// Insère 99 999 clés `user:0`..`user:99998`, puis lance en parallèle :
@@ -44,7 +44,7 @@ fn unlink_yields_to_concurrent_clients() {
 
     // ── 2. Thread 1 : UNLINK user:* (opération longue) ───────────────────
     let t1 = thread::spawn(|| {
-        let mut c = common::conn(PORT);
+        let mut c = common::conn(*PORT);
         redis::cmd("UNLINK")
             .arg("user:*")
             .query::<i64>(&mut c)
@@ -56,7 +56,7 @@ fn unlink_yields_to_concurrent_clients() {
     thread::sleep(Duration::from_millis(10));
 
     let t2 = thread::spawn(|| {
-        let mut c = common::conn(PORT);
+        let mut c = common::conn(*PORT);
         let t0 = Instant::now();
         let _: () = c.set("admin:1", "alive").unwrap();
         let val: String = c.get("admin:1").unwrap();

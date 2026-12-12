@@ -1,15 +1,15 @@
 mod common;
 
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use redis::Commands;
 
-const PORT: u16 = 16383;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 static INIT: OnceLock<()> = OnceLock::new();
 fn server() -> redis::Connection {
-    INIT.get_or_init(|| common::start_server(PORT));
-    common::conn(PORT)
+    INIT.get_or_init(|| common::start_server(*PORT));
+    common::conn(*PORT)
 }
 
 // ── ZADD ─────────────────────────────────────────────────────────────────────
@@ -304,7 +304,7 @@ fn zunionstore_wakes_bzpopmin() {
     let _: () = redis::cmd("DEL").arg(&["zop:w", "zop:src"][..]).query(&mut c).unwrap();
     let _: () = redis::cmd("ZADD").arg("zop:src").arg(&["5", "m"][..]).query(&mut c).unwrap();
     let waiter = std::thread::spawn(|| {
-        let mut c = common::conn(PORT);
+        let mut c = common::conn(*PORT);
         let r: Vec<String> = redis::cmd("BZPOPMIN").arg("zop:w").arg(5).query(&mut c).unwrap();
         r
     });

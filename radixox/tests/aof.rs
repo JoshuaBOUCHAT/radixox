@@ -14,13 +14,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod common;
+use common::SpawnTied;
+use std::sync::LazyLock;
 
-const PORT_EVERYSEC: u16 = 6430;
-const PORT_NO: u16 = 6431;
-const PORT_CLEAN: u16 = 6432;
-const PORT_REWRITE: u16 = 6433;
-const PORT_ALWAYS: u16 = 6434;
-const PORT_CONTINUOUS: u16 = 6435;
+static PORT_EVERYSEC: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_NO: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_CLEAN: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_REWRITE: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_ALWAYS: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_CONTINUOUS: LazyLock<u16> = LazyLock::new(common::free_port);
 const CLIENTS: usize = 3;
 /// Commandes par pipeline : `INCR c{t}` puis `SET c{t}:{n} n`, par paires.
 const PAIRS: usize = 20;
@@ -39,7 +41,6 @@ fn start(port: u16, dir: &Path, fsync: &str) -> Server {
 }
 
 fn start_env(port: u16, dir: &Path, fsync: &str, env: &[(&str, &str)]) -> Server {
-    let _ = Command::new("fuser").args(["-k", &format!("{port}/tcp")]).stderr(Stdio::null()).status();
     let child = Command::new(common::server_bin())
         .envs(env.iter().copied())
         .env("RADIXOX_PORT", port.to_string())
@@ -49,7 +50,7 @@ fn start_env(port: u16, dir: &Path, fsync: &str, env: &[(&str, &str)]) -> Server
         .env("RADIXOX_APPENDFSYNC", fsync)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .expect("spawn radixox");
     // La reprise rejoue le journal avant d'écouter : jusqu'à 30 s.
     for _ in 0..1200 {
@@ -153,6 +154,10 @@ fn crash_loop_with(port: u16, fsync: &str, rewrites: bool) {
         let mut con = common::conn(port);
         for (t, n) in next.iter_mut().enumerate() {
             *n = prefix(&mut con, t, *n + 4 * PAIRS as u64);
+            // Le compteur peut valoir m + 1 (INCR repris sans son SET) ; les écrivains
+            // repartent de m : sans remise à m, il garderait ce +1, et un second crash entre
+            // un INCR et son SET le mettrait à m + 2 sans aucune perte.
+            let _: () = redis::cmd("SET").arg(format!("c{t}")).arg(*n).query(&mut con).unwrap();
         }
         drop(con);
         let stop = Arc::new(AtomicBool::new(false));
@@ -205,39 +210,39 @@ fn crash_loop_with(port: u16, fsync: &str, rewrites: bool) {
 
 #[test]
 fn kill9_everysec_keeps_an_exact_prefix() {
-    crash_loop(PORT_EVERYSEC, "everysec");
+    crash_loop(*PORT_EVERYSEC, "everysec");
 }
 
 #[test]
 fn kill9_always_loses_nothing_acknowledged() {
-    crash_loop_with(PORT_ALWAYS, "always", true);
+    crash_loop_with(*PORT_ALWAYS, "always", true);
 }
 
 #[test]
 fn kill9_during_rewrites_keeps_an_exact_prefix() {
-    crash_loop_with(PORT_REWRITE, "everysec", true);
+    crash_loop_with(*PORT_REWRITE, "everysec", true);
 }
 
 /// `continuous` avec réécritures : cycles écriture + fsync liés, rotations.
 #[test]
 fn kill9_continuous_keeps_an_exact_prefix() {
-    crash_loop_with(PORT_CONTINUOUS, "continuous", true);
+    crash_loop_with(*PORT_CONTINUOUS, "continuous", true);
 }
 
 #[test]
 fn kill9_no_fsync_keeps_an_exact_prefix() {
-    crash_loop(PORT_NO, "no");
+    crash_loop(*PORT_NO, "no");
 }
 
 /// Arrêt propre (SIGTERM) : tout ce qui est acquitté est relu.
 #[test]
 fn sigterm_keeps_every_acknowledged_write() {
     let dir = test_dir("aof-clean");
-    let server = start(PORT_CLEAN, &dir, "everysec");
+    let server = start(*PORT_CLEAN, &dir, "everysec");
     let stop = Arc::new(AtomicBool::new(false));
     let h = {
         let stop = stop.clone();
-        std::thread::spawn(move || writer(PORT_CLEAN, 0, 0, stop))
+        std::thread::spawn(move || writer(*PORT_CLEAN, 0, 0, stop))
     };
     std::thread::sleep(Duration::from_millis(300));
     stop.store(true, Ordering::Relaxed);
@@ -250,8 +255,8 @@ fn sigterm_keeps_every_acknowledged_write() {
     let status = server.0.wait().unwrap();
     assert!(status.success(), "arrêt : {status:?}");
     drop(server);
-    let _server = start(PORT_CLEAN, &dir, "everysec");
-    let mut con = common::conn(PORT_CLEAN);
+    let _server = start(*PORT_CLEAN, &dir, "everysec");
+    let mut con = common::conn(*PORT_CLEAN);
     assert_eq!(prefix(&mut con, 0, acked + PAIRS as u64), acked);
     let info: String = redis::cmd("INFO").query(&mut con).unwrap();
     assert!(info.contains("aof_enabled:1") && info.contains("aof_last_write_status:ok"), "{info}");

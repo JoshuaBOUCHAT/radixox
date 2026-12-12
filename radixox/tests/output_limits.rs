@@ -14,7 +14,8 @@ fn info_field(c: &mut redis::Connection, key: &str) -> i64 {
 
 #[test]
 fn client_over_output_limit_is_closed() {
-    const PORT: u16 = 16411;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     common::start_server_env(PORT, &[("RADIXOX_CLIENT_OUTPUT_LIMIT_MB", "1")]);
     let mut c = common::conn(PORT);
     let _: () = redis::cmd("SET").arg("big").arg(vec![b'x'; 3 << 20]).query(&mut c).unwrap();
@@ -39,7 +40,8 @@ fn client_over_output_limit_is_closed() {
 
 #[test]
 fn output_budget_pauses_without_closing() {
-    const PORT: u16 = 16412;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     common::start_server_env(PORT, &[("RADIXOX_OUTPUT_BUDGET_MB", "1")]);
     let mut c = common::conn(PORT);
     let val = vec![b'v'; 512 << 10];
@@ -88,7 +90,8 @@ fn output_budget_pauses_without_closing() {
 /// (rien n'est encore parti), et la connexion reste utilisable.
 #[test]
 fn keys_too_big_is_an_error_not_a_close() {
-    const PORT: u16 = 16413;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
     common::start_server_env(PORT, &[("RADIXOX_CLIENT_OUTPUT_LIMIT_MB", "1")]);
     let mut c = common::conn(PORT);
     let mut p = redis::pipe();

@@ -3,12 +3,13 @@
 //! fois qu'elle repart.
 
 mod common;
+use std::sync::LazyLock;
 
 use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
-const PORT: u16 = 16413;
+static PORT: LazyLock<u16> = LazyLock::new(common::free_port);
 
 fn info_field(c: &mut redis::Connection, key: &str) -> i64 {
     let s: String = redis::cmd("INFO").query(c).unwrap();
@@ -17,8 +18,8 @@ fn info_field(c: &mut redis::Connection, key: &str) -> i64 {
 
 #[test]
 fn parked_flood_is_throttled_then_drains() {
-    common::start_server_env(PORT, &[("RADIXOX_INPUT_BUDGET_MB", "1")]);
-    let mut c = common::conn(PORT);
+    common::start_server_env(*PORT, &[("RADIXOX_INPUT_BUDGET_MB", "1")]);
+    let mut c = common::conn(*PORT);
 
     // BLPOP parque la connexion ; tout ce qui suit attend dans `rx`
     let n = 16_000;
@@ -29,7 +30,7 @@ fn parked_flood_is_throttled_then_drains() {
         flood.extend_from_slice(format!("*3\r\n$3\r\nSET\r\n${}\r\n{k}\r\n${}\r\n{val}\r\n", k.len(), val.len()).as_bytes());
     }
     let total = flood.len();
-    let mut raw = TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    let mut raw = TcpStream::connect(("127.0.0.1", *PORT)).unwrap();
     let mut reader = raw.try_clone().unwrap();
     let writer = std::thread::spawn(move || raw.write_all(&flood).unwrap());
     // les réponses sont lues pour ne pas mêler la sortie à l'essai

@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod common;
+use common::SpawnTied;
+use std::sync::LazyLock;
 
-const PRIMARY: u16 = 6440;
-const REPLICA: u16 = 6441;
-const PRIMARY_AOF: u16 = 6442;
-const REPLICA_2: u16 = 6443;
+static PRIMARY: LazyLock<u16> = LazyLock::new(common::free_port);
+static REPLICA: LazyLock<u16> = LazyLock::new(common::free_port);
+static PRIMARY_AOF: LazyLock<u16> = LazyLock::new(common::free_port);
+static REPLICA_2: LazyLock<u16> = LazyLock::new(common::free_port);
 
 struct Server(Child);
 
@@ -26,7 +28,6 @@ impl Drop for Server {
 }
 
 fn start(port: u16, dir: &Path, env: &[(&str, &str)]) -> Server {
-    let _ = Command::new("fuser").args(["-k", &format!("{port}/tcp")]).stderr(Stdio::null()).status();
     let child = Command::new(common::server_bin())
         .env("RADIXOX_PORT", port.to_string())
         .env("RADIXOX_DIR", dir)
@@ -34,7 +35,7 @@ fn start(port: u16, dir: &Path, env: &[(&str, &str)]) -> Server {
         .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .expect("spawn radixox");
     for _ in 0..1200 {
         if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -136,16 +137,16 @@ fn load_keys(port: u16, n: u64) {
 #[test]
 fn replica_survives_kill9_and_converges() {
     let (pdir, rdir) = (test_dir("repl-p"), test_dir("repl-r"));
-    let mut replica = start(REPLICA, &rdir, &[]);
-    let target = format!("127.0.0.1:{REPLICA}");
-    let _primary = start(PRIMARY, &pdir, &[("RADIXOX_REPLICATE", &target)]);
+    let mut replica = start(*REPLICA, &rdir, &[]);
+    let target = format!("127.0.0.1:{}", *REPLICA);
+    let _primary = start(*PRIMARY, &pdir, &[("RADIXOX_REPLICATE", &target)]);
     // ~13 Mo de dump : plusieurs RXLOAD DATA.
-    load_keys(PRIMARY, 150_000);
+    load_keys(*PRIMARY, 150_000);
     let stop = Arc::new(AtomicBool::new(false));
     let writers: Vec<_> = (0..3)
         .map(|t| {
             let stop = stop.clone();
-            std::thread::spawn(move || writer(PRIMARY, t, stop))
+            std::thread::spawn(move || writer(*PRIMARY, t, stop))
         })
         .collect();
     let mut rng = 0x2545_F491_4F6C_DD1Du64;
@@ -158,27 +159,27 @@ fn replica_survives_kill9_and_converges() {
         unsafe { libc::kill(replica.0.id() as i32, libc::SIGKILL) };
         let _ = replica.0.wait();
         drop(replica);
-        replica = start(REPLICA, &rdir, &[]);
+        replica = start(*REPLICA, &rdir, &[]);
     }
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::Relaxed);
     let written: u64 = writers.into_iter().map(|h| h.join().unwrap()).sum();
     assert!(written > 0);
-    wait_caught_up(PRIMARY, REPLICA, Duration::from_secs(20));
+    wait_caught_up(*PRIMARY, *REPLICA, Duration::from_secs(20));
     let at = unix_now();
-    assert_eq!(digest(PRIMARY, at), digest(REPLICA, at));
+    assert_eq!(digest(*PRIMARY, at), digest(*REPLICA, at));
     // WAIT : la dernière écriture de la connexion est acquittée par le réplica.
-    let mut p = common::conn(PRIMARY);
+    let mut p = common::conn(*PRIMARY);
     redis::cmd("SET").arg("waited").arg(1).query::<()>(&mut p).unwrap();
     let n: u64 = redis::cmd("WAIT").arg(1).arg(2000).query(&mut p).unwrap();
     assert_eq!(n, 1);
     // Le réplica refuse les écritures, sert les lectures.
-    let mut r = common::conn(REPLICA);
+    let mut r = common::conn(*REPLICA);
     let err = redis::cmd("SET").arg("x").arg(1).query::<()>(&mut r).unwrap_err();
     assert!(err.to_string().contains("read only replica"), "{err}");
     let v: String = redis::cmd("GET").arg("big:42").query(&mut r).unwrap();
     assert_eq!(v, format!("{:0>64}", 42));
-    let pi = info(&mut common::conn(PRIMARY));
+    let pi = info(&mut common::conn(*PRIMARY));
     // Une synchronisation au départ, au moins une après les coupures (un
     // réplica tué avant que le lien ne revienne n'en demande pas).
     assert!(field(&pi, "sync_full").unwrap().parse::<u64>().unwrap() >= 2, "{pi}");
@@ -193,24 +194,24 @@ fn replica_survives_kill9_and_converges() {
 #[test]
 fn link_cut_resumes_from_backlog() {
     let (pdir, rdir) = (test_dir("repl-cut-p"), test_dir("repl-cut-r"));
-    let _replica = start(REPLICA_2, &rdir, &[]);
-    let primary = start(PRIMARY, &pdir, &[]);
-    let mut p = common::conn(PRIMARY);
+    let _replica = start(*REPLICA_2, &rdir, &[]);
+    let primary = start(*PRIMARY, &pdir, &[]);
+    let mut p = common::conn(*PRIMARY);
     redis::cmd("SET").arg("a").arg(1).query::<()>(&mut p).unwrap();
-    redis::cmd("REPLICATE").arg("127.0.0.1").arg(REPLICA_2).query::<()>(&mut p).unwrap();
-    wait_caught_up(PRIMARY, REPLICA_2, Duration::from_secs(10));
+    redis::cmd("REPLICATE").arg("127.0.0.1").arg(*REPLICA_2).query::<()>(&mut p).unwrap();
+    wait_caught_up(*PRIMARY, *REPLICA_2, Duration::from_secs(10));
     // Lien coupé (la cible retirée puis remise), écritures entre-temps.
-    redis::cmd("REPLICATE").arg("STOP").arg("127.0.0.1").arg(REPLICA_2).query::<()>(&mut p).unwrap();
+    redis::cmd("REPLICATE").arg("STOP").arg("127.0.0.1").arg(*REPLICA_2).query::<()>(&mut p).unwrap();
     for i in 0..100 {
         redis::cmd("SET").arg(format!("k{i}")).arg(i).query::<()>(&mut p).unwrap();
     }
-    redis::cmd("REPLICATE").arg("127.0.0.1").arg(REPLICA_2).query::<()>(&mut p).unwrap();
-    wait_caught_up(PRIMARY, REPLICA_2, Duration::from_secs(10));
+    redis::cmd("REPLICATE").arg("127.0.0.1").arg(*REPLICA_2).query::<()>(&mut p).unwrap();
+    wait_caught_up(*PRIMARY, *REPLICA_2, Duration::from_secs(10));
     let pi = info(&mut p);
     assert_eq!(field(&pi, "sync_full").as_deref(), Some("1"), "{pi}");
     assert_eq!(field(&pi, "sync_partial_ok").as_deref(), Some("1"), "{pi}");
     let at = unix_now();
-    assert_eq!(digest(PRIMARY, at), digest(REPLICA_2, at));
+    assert_eq!(digest(*PRIMARY, at), digest(*REPLICA_2, at));
     drop(primary);
     let _ = std::fs::remove_dir_all(&pdir);
     let _ = std::fs::remove_dir_all(&rdir);
@@ -222,25 +223,25 @@ fn link_cut_resumes_from_backlog() {
 #[test]
 fn primary_restart_then_promotion() {
     let (pdir, rdir) = (test_dir("repl-aof-p"), test_dir("repl-aof-r"));
-    let _replica = start(REPLICA, &rdir, &[]);
-    let target = format!("127.0.0.1:{REPLICA}");
+    let _replica = start(*REPLICA, &rdir, &[]);
+    let target = format!("127.0.0.1:{}", *REPLICA);
     let env = [("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_REPLICATE", target.as_str())];
-    let mut primary = start(PRIMARY_AOF, &pdir, &env);
-    load_keys(PRIMARY_AOF, 20_000);
-    wait_caught_up(PRIMARY_AOF, REPLICA, Duration::from_secs(10));
-    let before = field(&info(&mut common::conn(REPLICA)), "master_replid").unwrap();
+    let mut primary = start(*PRIMARY_AOF, &pdir, &env);
+    load_keys(*PRIMARY_AOF, 20_000);
+    wait_caught_up(*PRIMARY_AOF, *REPLICA, Duration::from_secs(10));
+    let before = field(&info(&mut common::conn(*REPLICA)), "master_replid").unwrap();
     // SAFETY: pid de notre enfant.
     unsafe { libc::kill(primary.0.id() as i32, libc::SIGKILL) };
     let _ = primary.0.wait();
     drop(primary);
-    let _primary = start(PRIMARY_AOF, &pdir, &env);
-    let mut p = common::conn(PRIMARY_AOF);
+    let _primary = start(*PRIMARY_AOF, &pdir, &env);
+    let mut p = common::conn(*PRIMARY_AOF);
     redis::cmd("SET").arg("after").arg("restart").query::<()>(&mut p).unwrap();
-    wait_caught_up(PRIMARY_AOF, REPLICA, Duration::from_secs(10));
-    let mut r = common::conn(REPLICA);
+    wait_caught_up(*PRIMARY_AOF, *REPLICA, Duration::from_secs(10));
+    let mut r = common::conn(*REPLICA);
     assert_ne!(field(&info(&mut r), "master_replid").unwrap(), before, "nouvelle histoire après redémarrage");
     let at = unix_now();
-    assert_eq!(digest(PRIMARY_AOF, at), digest(REPLICA, at));
+    assert_eq!(digest(*PRIMARY_AOF, at), digest(*REPLICA, at));
     // Promotion.
     redis::cmd("REPLICAOF").arg("NO").arg("ONE").query::<()>(&mut r).unwrap();
     redis::cmd("SET").arg("promoted").arg(1).query::<()>(&mut r).unwrap();
@@ -260,33 +261,33 @@ fn primary_restart_then_promotion() {
 fn replica_with_aof_resumes_after_kill9() {
     let (pdir, rdir) = (test_dir("repl-raof-p"), test_dir("repl-raof-r"));
     let renv = [("RADIXOX_APPENDONLY", "yes")];
-    let mut replica = start(REPLICA, &rdir, &renv);
-    let target = format!("127.0.0.1:{REPLICA}");
-    let _primary = start(PRIMARY, &pdir, &[("RADIXOX_REPLICATE", &target)]);
-    load_keys(PRIMARY, 20_000);
-    wait_caught_up(PRIMARY, REPLICA, Duration::from_secs(10));
+    let mut replica = start(*REPLICA, &rdir, &renv);
+    let target = format!("127.0.0.1:{}", *REPLICA);
+    let _primary = start(*PRIMARY, &pdir, &[("RADIXOX_REPLICATE", &target)]);
+    load_keys(*PRIMARY, 20_000);
+    wait_caught_up(*PRIMARY, *REPLICA, Duration::from_secs(10));
     let stop = Arc::new(AtomicBool::new(false));
     let w = {
         let stop = stop.clone();
-        std::thread::spawn(move || writer(PRIMARY, 7, stop))
+        std::thread::spawn(move || writer(*PRIMARY, 7, stop))
     };
     std::thread::sleep(Duration::from_millis(400));
     // SAFETY: pid de notre enfant.
     unsafe { libc::kill(replica.0.id() as i32, libc::SIGKILL) };
     let _ = replica.0.wait();
     drop(replica);
-    let replica = start(REPLICA, &rdir, &renv);
-    let mut r = common::conn(REPLICA);
+    let replica = start(*REPLICA, &rdir, &renv);
+    let mut r = common::conn(*REPLICA);
     assert_eq!(field(&info(&mut r), "role").as_deref(), Some("replica"));
     let err = redis::cmd("SET").arg("x").arg(1).query::<()>(&mut r).unwrap_err();
     assert!(err.to_string().contains("read only replica"), "{err}");
     std::thread::sleep(Duration::from_millis(400));
     stop.store(true, Ordering::Relaxed);
     w.join().unwrap();
-    wait_caught_up(PRIMARY, REPLICA, Duration::from_secs(10));
+    wait_caught_up(*PRIMARY, *REPLICA, Duration::from_secs(10));
     let at = unix_now();
-    assert_eq!(digest(PRIMARY, at), digest(REPLICA, at));
-    let pi = info(&mut common::conn(PRIMARY));
+    assert_eq!(digest(*PRIMARY, at), digest(*REPLICA, at));
+    let pi = info(&mut common::conn(*PRIMARY));
     assert_eq!(field(&pi, "sync_full").as_deref(), Some("1"), "{pi}");
     assert_eq!(field(&pi, "sync_partial_ok").as_deref(), Some("1"), "{pi}");
     drop(replica);
@@ -298,28 +299,28 @@ fn replica_with_aof_resumes_after_kill9() {
 #[test]
 fn chain_of_three_converges() {
     let (pdir, mdir, rdir) = (test_dir("repl-c-p"), test_dir("repl-c-m"), test_dir("repl-c-r"));
-    let _leaf = start(REPLICA_2, &rdir, &[]);
-    let leaf_target = format!("127.0.0.1:{REPLICA_2}");
-    let _middle = start(REPLICA, &mdir, &[("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_REPLICATE", &leaf_target)]);
-    let target = format!("127.0.0.1:{REPLICA}");
-    let _primary = start(PRIMARY, &pdir, &[("RADIXOX_REPLICATE", &target)]);
-    load_keys(PRIMARY, 20_000);
+    let _leaf = start(*REPLICA_2, &rdir, &[]);
+    let leaf_target = format!("127.0.0.1:{}", *REPLICA_2);
+    let _middle = start(*REPLICA, &mdir, &[("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_REPLICATE", &leaf_target)]);
+    let target = format!("127.0.0.1:{}", *REPLICA);
+    let _primary = start(*PRIMARY, &pdir, &[("RADIXOX_REPLICATE", &target)]);
+    load_keys(*PRIMARY, 20_000);
     let stop = Arc::new(AtomicBool::new(false));
     let w = {
         let stop = stop.clone();
-        std::thread::spawn(move || writer(PRIMARY, 9, stop))
+        std::thread::spawn(move || writer(*PRIMARY, 9, stop))
     };
     std::thread::sleep(Duration::from_millis(800));
     stop.store(true, Ordering::Relaxed);
     w.join().unwrap();
-    wait_caught_up(PRIMARY, REPLICA, Duration::from_secs(10));
-    wait_caught_up(REPLICA, REPLICA_2, Duration::from_secs(10));
+    wait_caught_up(*PRIMARY, *REPLICA, Duration::from_secs(10));
+    wait_caught_up(*REPLICA, *REPLICA_2, Duration::from_secs(10));
     let at = unix_now();
-    let d = digest(PRIMARY, at);
-    assert_eq!(digest(REPLICA, at), d);
-    assert_eq!(digest(REPLICA_2, at), d);
-    let mut leaf = common::conn(REPLICA_2);
-    let p = field(&info(&mut common::conn(PRIMARY)), "replid");
+    let d = digest(*PRIMARY, at);
+    assert_eq!(digest(*REPLICA, at), d);
+    assert_eq!(digest(*REPLICA_2, at), d);
+    let mut leaf = common::conn(*REPLICA_2);
+    let p = field(&info(&mut common::conn(*PRIMARY)), "replid");
     assert_eq!(field(&info(&mut leaf), "master_replid"), p, "le bout suit l'histoire du primaire");
     let _ = std::fs::remove_dir_all(&pdir);
     let _ = std::fs::remove_dir_all(&mdir);

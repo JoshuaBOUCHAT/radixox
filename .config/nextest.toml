@@ -1,0 +1,10 @@
+# cargo nextest : un processus par test. Les slabs sont des statics globaux
+# (RUST_TEST_THREADS=1 pour `cargo test`) ; chaque processus a les siens, les tests
+# tournent donc en parallèle. Les tests d'intégration de radixox prennent chacun leurs
+# serveurs sur des ports libres (`radixox/tests/common` : `free_port`, `spawn_tied`).
+# Les doctests ne passent pas par nextest (`cargo test --doc`).
+
+[profile.default]
+fail-fast = false
+# Un test lent est signalé à 30 s, tué à 4 × 30 s.
+slow-timeout = { period = "30s", terminate-after = 4 }

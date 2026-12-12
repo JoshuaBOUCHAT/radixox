@@ -57,6 +57,8 @@ cargo build --release -p radixox          # binaire target/release/radixox
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --target x86_64-unknown-linux-musl --target-dir target/portable   # binaire statique portable (sans RUSTFLAGS : native, AVX-512 du 7600X → SIGILL ailleurs) ; README « Portable and static builds »
 cargo run --release --bin radixox         # écoute 127.0.0.1:6379 (RADIXOX_BIND / RADIXOX_PORT)
 
+cargo nextest run --workspace --features oxidart/regex   # tout, en parallèle (~36 s ; cargo test : plusieurs minutes)
+cargo nextest run -p radixox -E 'kind(lib)'              # faux noyau seul (~6 s)
 cargo test -p oxidart --features regex    # arbre (dont tests différentiels contre oxidart-legacy)
 cargo test -p radixox-lib                 # parseur, SharedByte, barrière
 cargo build -p radixox-lib -p valart -p oxidart --no-default-features --features oxidart/regex   # #![no_std] + alloc : ne doit pas casser
@@ -67,8 +69,12 @@ cargo test -p radixox                     # intégration : lance le binaire sur 
 cargo test -p radixox --features eviction  # + LRU/LFU (tests sous cfg(feature = "eviction"))
 ```
 
-- Tests en mono-thread obligatoires (`RUST_TEST_THREADS=1` dans `.cargo/config.toml`) :
-  les slabs sont des statics globaux.
+- Tests en mono-thread obligatoires sous `cargo test` (`RUST_TEST_THREADS=1` dans
+  `.cargo/config.toml`) : les slabs sont des statics globaux. `cargo nextest` (installé par
+  `cargo install cargo-nextest --locked`, config `.config/nextest.toml`) lance un processus
+  par test, donc en parallèle sans rien partager ; doctests à part (`cargo test --doc`).
+- Tests d'intégration : chaque serveur prend un port libre (`common::free_port`, 20000–31999)
+  et meurt avec son processus de test (`spawn_tied`, `PR_SET_PDEATHSIG`) ; jamais de port fixe.
 - Benchs et tests lourds : courts (ordre de grandeur), sous
   `systemd-run --scope -p MemoryMax=…`, profil CPU `performance`. memtier toujours avec
   `--distinct-client-seed --randomize`. Méthode : RUNTIME_ARCH §12.1.

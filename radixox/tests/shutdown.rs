@@ -2,13 +2,13 @@
 //! demandée ; save impossible sans FORCE : erreur, le serveur continue.
 
 mod common;
+use common::SpawnTied;
 
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn spawn(port: u16, dir: &std::path::Path) -> Child {
-    let _ = Command::new("fuser").args(["-k", &format!("{port}/tcp")]).stderr(Stdio::null()).status();
     std::thread::sleep(Duration::from_millis(150));
     let child = Command::new(common::server_bin())
         .env("RADIXOX_PORT", port.to_string())
@@ -16,7 +16,7 @@ fn spawn(port: u16, dir: &std::path::Path) -> Child {
         .env("RADIXOX_DIR", dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_tied()
         .unwrap();
     let t = Instant::now();
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -48,8 +48,9 @@ fn tmpdir(name: &str) -> std::path::PathBuf {
 #[test]
 fn shutdown_nosave_exits_without_dump() {
     let dir = tmpdir("nosave");
-    let mut child = spawn(16398, &dir);
-    let mut c = common::conn(16398);
+    let port = common::free_port();
+    let mut child = spawn(port, &dir);
+    let mut c = common::conn(port);
     let err = redis::cmd("SHUTDOWN").arg("ABORT").query::<()>(&mut c).unwrap_err();
     assert!(err.to_string().contains("No shutdown in progress"), "{err}");
     let _: () = redis::cmd("SET").arg("k").arg("v").query(&mut c).unwrap();
@@ -62,15 +63,16 @@ fn shutdown_nosave_exits_without_dump() {
 #[test]
 fn shutdown_save_writes_the_dump() {
     let dir = tmpdir("save");
-    let mut child = spawn(16399, &dir);
-    let mut c = common::conn(16399);
+    let port = common::free_port();
+    let mut child = spawn(port, &dir);
+    let mut c = common::conn(port);
     let _: i64 = redis::cmd("RPUSH").arg("l").arg(&["a", "b", "c"][..]).query(&mut c).unwrap();
     let _ = redis::cmd("SHUTDOWN").arg("SAVE").query::<()>(&mut c);
     assert_eq!(exits(&mut child), 0);
     assert!(dir.join("dump.rxd").exists());
     // rechargé au redémarrage
-    let mut child = spawn(16399, &dir);
-    let mut c = common::conn(16399);
+    let mut child = spawn(port, &dir);
+    let mut c = common::conn(port);
     let l: Vec<String> = redis::cmd("LRANGE").arg("l").arg(0).arg(-1).query(&mut c).unwrap();
     assert_eq!(l, vec!["a", "b", "c"]);
     let _ = redis::cmd("SHUTDOWN").arg("NOSAVE").query::<()>(&mut c);
