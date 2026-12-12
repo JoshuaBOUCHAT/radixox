@@ -706,6 +706,45 @@ fn bgsave_writes_a_consistent_dump() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cas tordu : F envoie `GET` puis `SUBSCRIBE` dans le même paquet pendant qu'un autre
+/// client publie sur ce canal vers 100 abonnés. Mono-thread : les commandes du tour sont
+/// sérialisées, le PUBLISH passe avant ou après le SUBSCRIBE de F, jamais « pendant ».
+/// Sur le flux de F : réponse normale du GET, puis confirmation d'abonnement, puis le
+/// message seulement si le PUBLISH a compté F (son `:N` le dit).
+#[test]
+fn pubsub_pipelined_subscribe_races_publish() {
+    let mut f = Fake::new(Config { max_conn: 128, ..Config::default() });
+    let subs: Vec<_> = (0..100).map(|_| f.connect()).collect();
+    for &s in &subs {
+        f.send(s, b"SUBSCRIBE user:12\r\n");
+    }
+    f.settle();
+    for &s in &subs {
+        f.take(s);
+    }
+    let setter = f.connect();
+    f.send(setter, b"SET user:10 alice\r\n");
+    f.settle();
+    f.take(setter);
+    let (fc, g) = (f.connect(), f.connect());
+    f.send(fc, b"GET user:10\r\nSUBSCRIBE user:12\r\n");
+    f.send(g, b"PUBLISH user:12 hi\r\n");
+    f.settle();
+    let n: usize = f.take(g).trim_start_matches(':').trim_end().parse().unwrap();
+    let got = f.take(fc);
+    let head = "$5\r\nalice\r\n*3\r\n$9\r\nsubscribe\r\n$7\r\nuser:12\r\n:1\r\n";
+    let msg = "*3\r\n$7\r\nmessage\r\n$7\r\nuser:12\r\n$2\r\nhi\r\n";
+    match n {
+        100 => assert_eq!(got, head, "PUBLISH avant le SUBSCRIBE de F : rien pour F"),
+        101 => assert_eq!(got, format!("{head}{msg}"), "PUBLISH après : message après la confirmation"),
+        _ => panic!("PUBLISH a atteint {n} abonnés"),
+    }
+    for &s in &subs {
+        assert_eq!(f.take(s), msg);
+    }
+    std::eprintln!("PUBLISH a atteint {n} abonnés ; flux de F : {got:?}");
+}
+
 /// Pub/Sub : abonnement, publication (compte des abonnés atteints), mode
 /// abonné (seules les commandes Pub/Sub, PING et QUIT), désabonnement total
 /// puis retour au mode normal.

@@ -640,27 +640,39 @@ coordonner. `IO_LINK` écarté : un envoi partiel coupe la chaîne (`-ECANCELED`
 suite, reprise à la main), N SQE/CQE au lieu d'une, et la règle d'un send en vol, dont
 dépend io-wq (§6.4), tombe.
 
-**Structure** :
+**Structure : file de segments scellés** (utilisateur, 2026-12-12 ; remplace une première
+version à positions `(pos, ref)` dans `out`) :
 
 ```rust
+enum Seg { Static(&'static [u8]), Owned(Vec<u8>), Shared(SharedByte) }
 struct ConnOut {
-    out: Vec<u8>,                            // octets RESP, comme aujourd'hui
-    refs: SmallVec<[(u32, SharedByte); N]>,  // (position dans out, clone tenu)
-    // + sending / sending_refs, échangés au send comme out / sending
-    iov: Vec<iovec>, msg: msghdr,            // vivent jusqu'au CQE (io-wq, SQPOLL)
+    out: Vec<u8>,               // réponses en cours d'écriture
+    queue: SmallVec<[Seg; N]>,  // à envoyer, dans l'ordre ; les k premiers en vol
+    iov: Vec<iovec>, msg: msghdr,  // vivent jusqu'au CQE (io-wq, SQPOLL)
 }
 ```
 
-- Encodage : `$len\r\n` dans `out`, `(out.len(), v.clone())` dans `refs`, `\r\n` dans
-  `out`, réponse suivante. Plus d'arrêt de la connexion (`waits_on_output` de `tail`) :
-  l'ordre est porté par les positions.
-- Send : `out[0..p1]`, `v1`, `out[p1..p2]`, `v2`, …, `out[pk..]` en un `SENDMSG`
-  (`MSG_WAITALL`). Partiel (filet `sent`) : reprise à l'iovec et au décalage.
-- `IOV_MAX` = 1024 : une valeur prend 2 iovecs, envoi anticipé vers 500 `refs`.
-- CQE (normal) ou notification (ZC) : `sending_refs` vidé, les rc retombent.
-- `big` et `tail` deviennent des cas de `refs`.
-- Limites de sortie (§6.2 bis) : les octets de `refs` comptent (pas alloués en plus,
-  mais retenus, et dédoublés si le GC a recopié entre-temps).
+- **Règle : avant de pousser un `Shared` dans `queue`, si `out` n'est pas vide, on le
+  scelle** (`Owned(mem::take(&mut out))`, déplacé sans copie). L'ordre de la file est
+  l'ordre d'exécution. Sceller seulement au passage en mode abonné ne suffit pas : un
+  `PING` d'abonné écrit son `pong` dans `out`, un message publié juste après doit partir
+  derrière.
+- Encodage d'une grosse valeur : `$len\r\n` dans `out`, scellement, `Shared(v.clone())`,
+  `\r\n` dans le nouvel `out`. Plus d'arrêt de la connexion (`waits_on_output` de
+  `tail`).
+- Send : une iovec par segment de `queue`, puis `out` s'il reste, en un `SENDMSG` (un
+  segment seul : `SEND`). Partiel (filet `sent`) : reprise au segment et au décalage.
+- `IOV_MAX` = 1024 : envoi anticipé vers 1 000 segments.
+- CQE (normal) ou notification (ZC) : segments envoyés retirés, `Owned` libérés, rc des
+  `Shared` qui retombent.
+- `big` (`BigBuf`) et `tail` deviennent des segments ; `holds` (réponses retenues pour le
+  fsync) à revoir dans ce cadre.
+- Coût : un `Vec` neuf pour `out` après chaque scellement, seulement quand un `Shared`
+  tombe sur un `out` non vide (rare pour un abonné : pong, confirmations ; une allocation
+  par grosse valeur ailleurs, négligeable devant la valeur). Gagné : plus de positions à
+  décaler (envoi partiel, `drain` de `out`), une iovec par segment sans découpage.
+- Limites de sortie (§6.2 bis) : `out` + somme des segments (les `Shared` ne sont pas
+  alloués en plus, mais retenus, et dédoublés si le GC a recopié entre-temps).
 
 **Normal ou ZC : où vit la mémoire.**
 
@@ -669,7 +681,7 @@ struct ConnOut {
 | noyau | **copie** dans ses skb | **épingle** nos pages, les skb pointent dessus |
 | rendu chez nous | au CQE (tout copié dans le tampon d'envoi) | à la notification (2ᵉ CQE), après l'ACK et les retransmissions |
 | exemplaires | 2 (le nôtre brièvement, le sien jusqu'à l'ACK) | 1, le nôtre, gardé plus longtemps |
-| visible par nous | non : hors RSS, hors `maxmemory` | oui : les `refs`, comptables |
+| visible par nous | non : hors RSS, hors `maxmemory` | oui : les segments `Shared`, comptables |
 
 Avec ZC, **toute la mémoire de sortie est la nôtre, donc bornée par nos budgets**. En
 normal, le noyau peut tenir jusqu'à `tcp_wmem` max (4 Mio par défaut) par socket, invisible
@@ -705,7 +717,7 @@ devient du vrai travail) ; **grosses valeurs** (≥ ~16 Kio : ZC sur une vraie c
 
 **Pub/Sub : une trame, N références (même petite).** `publish` (`uring/core.rs`)
 construit déjà la trame RESP complète une fois, contiguë ; `deliver` la **recopie** dans
-l'`out` de chaque abonné. À la place : trame dans un `SharedByte`, une entrée `refs` par
+l'`out` de chaque abonné. À la place : trame dans un `SharedByte`, un segment `Shared` par
 abonné.
 - Les objections aux petites valeurs tombent : **un seul objet** pour N envois, les N
   clones et N drops touchent une ligne chaude (rc dans la table de débordement au-delà de
@@ -723,11 +735,24 @@ abonné.
   pré-encodé = 4–12 o par valeur et SET plus cher : écarté).
 
 **Abonné : plus de tampon d'écriture** (utilisateur, 2026-12-12). Sa sortie est presque
-uniquement des messages publiés : elle devient **une file de `SharedByte`**, sans `out`.
-- Message : 8 o dans la file. Un seul en attente : `SEND` sur la trame ; k : `SENDMSG` à
-  k iovecs (pas de positions, il n'y a pas d'`out`).
-- Ses propres réponses (confirmations de `SUBSCRIBE` / `UNSUBSCRIBE`, `PING`) : petites
-  trames en `SharedByte` dans la même file ; l'ordre est celui de la file.
+uniquement des messages publiés. **Pas de structure à part** : même `ConnOut` que tout le
+monde (`out` + file de segments) ; l'abonné pur est le cas où `out` est vide (rendu au
+repos) : sa file n'est qu'une suite de `Shared`, rien à sceller.
+- Cas hybride (`pubsub_pipelined_subscribe_races_publish`, `uring/tests.rs`) : `GET`
+  puis `SUBSCRIBE` dans le même paquet pendant un `PUBLISH` sur le canal. Mono-thread : le
+  PUBLISH passe avant le SUBSCRIBE (rien pour F, `:100`) ou après (`:101`, message après
+  la confirmation). Le flux de F : réponse du GET et confirmation dans `out` ; au
+  PUBLISH, `out` scellé puis `Shared(trame)` → `queue = [Owned, Shared]`, un `SENDMSG`
+  à 2 iovecs. Deux structures séparées (normal /
+  abonné) obligeraient à synchroniser leur ordre : écarté.
+- Message : un segment `Shared` (clone). Une trame seule : `SEND` sur la trame ; k
+  trames : `SENDMSG` à k iovecs.
+- **En mode abonné, plus d'`out` du tout** (utilisateur, 2026-12-12) : au `SUBSCRIBE`,
+  `out` non vide est scellé dans la file puis supprimé ; ses réponses deviennent des
+  segments : `pong` = `Static` (sans allocation), confirmations de `SUBSCRIBE` /
+  `UNSUBSCRIBE` = petite trame `Shared` (allocation rare), messages = `Shared`. Il
+  n'écrit jamais dans `out`, donc rien n'est à sceller ensuite. Désabonnement total :
+  `out` réapparaît à la première réponse normale.
 - **Au repos : zéro octet sur le tas** (sa case de la table des connexions seulement).
   Aujourd'hui (`uring/core.rs`, après un send) : `sending` vidé mais gardé jusqu'à
   4 × `flush_early` = 256 Kio, `out` rendu seulement au-delà ; 10 000 abonnés qui ont
@@ -743,8 +768,18 @@ uniquement des messages publiés : elle devient **une file de `SharedByte`**, sa
 encore chaud : −1,4 défaut L1 par commande mesuré), les **rendre quand elle n'a plus rien
 en attente** en fin de tour (ou après un court délai). Chemin chaud inchangé, connexion
 inactive gratuite. Variante plus lourde : morceaux de sortie pris dans un pool partagé
-(MEMORY_ARCH §7 v2). Lecture : réception déjà sur l'anneau partagé ; vérifier que `rx`
-(trame coupée, connexion parquée) est rendu au repos aussi.
+(MEMORY_ARCH §7 v2).
+
+**Entrée : `rx` n'existe que pendant une trame coupée.** La réception est déjà sur l'anneau
+partagé (`BufPool`, 64 × 32 Kio pour tout le serveur) ; une connexion n'y tient que des
+`Span`. `rx` n'apparaît que pour une trame à cheval sur deux tampons ou une connexion
+parquée. Défaut relevé le 2026-12-12 : après exécution, `rx.drain(..)` (`core/window.rs`)
+vide `rx` mais garde sa capacité jusqu'à la fermeture (un `SET` coupé de 1 Mio : 1 Mio
+gardé). Règle : `rx` vide après exécution → rendu. Pas de pool de tampons de swap à nous
+(l'allocateur réutilise déjà ses petites classes ; tampons recyclés entre fenêtres refusés
+le 2026-12-05). Variante à mesurer seulement si l'allocation coûte : `rx` inline de 64 o
+(une trame GET coupée fait ~30 o), +64 o par case. Une trame coupée qui attend longtemps
+reste bornée par le budget d'entrée (§6.2 bis).
 
 **Mesure (2026-12-12, `bench_pubsub_stress.sh big`, 200 abonnés, 16 Kio, 4 publieurs
 pipeline 4, un passage de 4 s chacun)** :
@@ -757,7 +792,7 @@ pipeline 4, un passage de 4 s chacun)** :
 
 ~48 Mo venaient de la capacité gardée (règle des 4 × `flush_early`) ; les ~40 Mo restants
 sont les copies en vol (jusqu'à 16 messages en attente × 16 Kio × 200 abonnés ≈ 51 Mo),
-que la file de `SharedByte` ramène à 16 trames. L'écart de CPU par livraison avec Valkey
+que la file de segments `Shared` ramène à 16 trames. L'écart de CPU par livraison avec Valkey
 ne s'explique pas que par les copies : à profiler après.
 
 **Enregistrer tout le mmap du pool : écarté.** Tampon enregistré = pages épinglées en
@@ -796,9 +831,45 @@ de notification en plus pour éviter N copies de 100 o) ; à 16 Kio × 10 000 ab
 512, 2 Ki, 8 Ki : donne le seuil côté thread métier. Le seuil ZC se mesure sur deux
 machines (vraie carte), pas en loopback (§6.3).
 
+**kTLS : le modèle tient, le serveur ne voit que du clair** (2026-12-12). Chaque connexion
+TLS a ses clés et son numéro de séquence : en TLS dans le processus (rustls), un tampon
+chiffré **par connexion**, chiffré sur le thread métier, et plus de trame partagée. Avec
+kTLS, le chiffrement passe sous le socket : une trame en clair pour N abonnés, N `SEND`, le
+noyau chiffre par socket dans son contexte d'envoi (hors du thread métier avec io-wq /
+SQPOLL ; ~160 Mo d'AES-GCM pour 16 Kio × 10 000 abonnés, de l'ordre de 30–50 ms de CPU,
+estimation), le chiffré vit dans les tampons de socket (borné par `SO_SNDBUF`) et notre
+trame est rendue au CQE. Un proxy TLS ajouterait un saut local (deux copies de plus).
+
+Essai sur le noyau 7.3 (`io_uring`, socket TCP loopback, `TCP_ULP` `tls`, TLS 1.3
+AES-GCM-128, `TLS_TX` ; test C liburing hors dépôt) :
+
+| | avec `MSG_WAITALL` | sans |
+|---|---|---|
+| `SEND` | **`-EOPNOTSUPP`** | ok |
+| `SEND_ZC` / `SENDMSG_ZC` | `-EOPNOTSUPP` | **`-EOPNOTSUPP`** |
+
+- **`SEND_ZC` refusé sur kTLS** : io_uring ajoute toujours `MSG_ZEROCOPY`, absent de la
+  liste fermée de drapeaux de `tls_sw_sendmsg` (et de `tls_push_data` côté matériel, même
+  liste : `MSG_MORE` `MSG_DONTWAIT` `MSG_NOSIGNAL` `MSG_SPLICE_PAGES` `MSG_EOR` ; non testé
+  faute de carte). Refus explicite, pas de copie silencieuse.
+- **`MSG_WAITALL` refusé aussi**, même pour un `SEND` normal : en kTLS, envoyer **sans**, et
+  reprendre nous-mêmes les envois partiels (le filet `sent` de `ConnOut` devient un chemin
+  normal, à tester au faux noyau avec des envois partiels fréquents).
+- Copie noyau inévitable en TLS : fusionnée au chiffrement en logiciel ; en matériel la
+  carte chiffre mais le clair est copié et gardé jusqu'à l'ACK (retransmission). Seule
+  exception : `sendfile` / `splice` depuis le cache de pages en matériel
+  (`TLS_TX_ZEROCOPY_RO`, 5.19) : dump et rattrapage des réplicas, pas les réponses.
+- Aucun alignement requis (socket, carte : fragments à décalage quelconque) ; l'alignement
+  obligatoire est celui d'`O_DIRECT` sur fichier.
+- ZC (`SEND_ZC` à tampon fixe) reste une optimisation **des connexions sans TLS** (réseau
+  privé). À vérifier encore : recv multishot avec kTLS (enregistrements de contrôle :
+  `RECVMSG` + `TLS_GET_RECORD_TYPE`, sinon `EIO`), version du noyau pour `KeyUpdate` en
+  réception, fournisseur crypto de rustls sans libc pour la poignée de main.
+
 **Modèle final des envois.** Une connexion tient `out` (petites réponses encodées, rendu
-quand elle n'a plus rien en attente) et `refs` (valeurs au-delà du seuil iovec, trames
-partagées) ; un abonné, seulement une file de `SharedByte`. Au flush, une opération :
+quand elle n'a plus rien en attente) et une file de segments scellés (`Owned` : un `out`
+scellé ; `Shared` : valeur au-delà du seuil iovec ou trame partagée) ; un abonné pur est
+le cas `out` vide (même structure). Au flush, une opération :
 
 | En attente | Opération |
 |---|---|
@@ -810,15 +881,15 @@ partagées) ; un abonné, seulement une file de `SharedByte`. Au flush, une opé
 
 Invariants : un send en vol par connexion (ordre), `MSG_WAITALL`, reprise à l'iovec ;
 clones rendus au CQE ou à la notification ; GC qui recopie les objets tenus
-(MEMORY_ARCH §8.4) ; budgets sur `out` + `refs` ; `SO_SNDBUF` borné.
+(MEMORY_ARCH §8.4) ; budgets sur `out` + segments ; `SO_SNDBUF` borné.
 
-**Ordre proposé** (revu après la mesure) : tampons rendus au repos (toutes connexions) →
-abonnés en file de `SharedByte` sans `out` → `refs` + `SENDMSG` en remplacement de `tail`
+**Ordre proposé** (revu après la mesure) : tampons rendus au repos (`out`, `sending`, `rx`) →
+file de segments + `SENDMSG` (remplace `tail` et `big`, sert aussi `deliver`) → abonnés sans `out` au repos
 → seuil iovec mesuré → `SO_SNDBUF` borné → zone de fan-out enregistrée + `SEND_ZC` sur
 vraie carte.
 
 **Questions ouvertes** : seuil iovec ; seuil ZC (valeurs, trames Pub/Sub) ; `SO_SNDBUF`
-par défaut ; plafond de `refs` par envoi ; part des `refs` dans le budget global ; taille
+par défaut ; plafond de segments par envoi ; part des `Shared` dans le budget global ; taille
 de la zone de fan-out et `LimitMEMLOCK`.
 
 ### 6.2 bis Sortie bornée : limite par client, budget global (2026-10-27)
@@ -2304,6 +2375,8 @@ pas pire.
   sur celui d'io-wq) et refaire la ventilation du §12 en cloud avant de chiffrer ASYNC.
 - **kTLS** : poignée de main en userland (rustls), puis bascule du socket en TLS noyau ;
   garde le flux io_uring et ouvre l'offload matériel des cartes.
+  Mesuré le 2026-12-12 (§6.2 quinquies) : `MSG_WAITALL` et `SEND_ZC` refusés
+  (`-EOPNOTSUPP`) sur un socket kTLS ; envoyer sans `MSG_WAITALL` et reprendre les partiels.
 
 **Plus tard, à garder en tête**
 - **Configuration** : les `RADIXOX_*` se multiplient → fichier de config et `CONFIG GET`
