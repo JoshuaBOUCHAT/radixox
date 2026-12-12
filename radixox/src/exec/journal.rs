@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 
 use oxidart::OxidArt;
-use radixox_lib::cmd::{Cmd, Parse, SetCondition};
+use radixox_lib::cmd::{Cmd, ExpireCond, Parse, SetCondition};
 use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
 
 use super::client::Client;
@@ -38,6 +38,11 @@ pub enum Journal<'a> {
     /// `HDEL`, `SADD`, `SREM`, `ZREM`, `GETDEL`, `GETEX`, `MSETNX`, `RENAMENX`, `SMOVE`… Décidé commande par commande : un `INCR`
     /// qui répond `:0` a écrit.
     IfChanged,
+    /// Écriture conditionnelle (condition par drapeau ou par existence) : comme
+    /// `IfChanged`, mais journalisée **sans sa condition**, sous la forme de l'effet
+    /// inconditionnel. Un réplica (ou un AOF) qui aurait divergé reprend la valeur du
+    /// maître au lieu d'échouer en silence sur la condition.
+    Uncond(Uncond),
     /// `SPOP` : `SREM <clé> <membres tirés>`, lus dans la réponse (D4).
     SRem { key: &'a [u8] },
     /// Commande bloquante servie à son exécution : l'opération faite (`LPOP` /
@@ -56,10 +61,18 @@ pub fn plan<'a>(cmd: &Cmd<'a>) -> Journal<'a> {
         }
         Cmd::Set { opts, .. } => match opts.condition {
             SetCondition::Always => Journal::Verbatim,
-            SetCondition::IfNotExists | SetCondition::IfExists => Journal::IfChanged,
+            SetCondition::IfNotExists | SetCondition::IfExists => Journal::Uncond(Uncond::SetCond),
         },
-        Cmd::SetNx { .. }
-        | Cmd::Del(_)
+        Cmd::SetNx { .. } => Journal::Uncond(Uncond::Rename(b"SET")),
+        Cmd::MSetNx(_) => Journal::Uncond(Uncond::Rename(b"MSET")),
+        Cmd::HSetNx { .. } => Journal::Uncond(Uncond::Rename(b"HSET")),
+        Cmd::Rename { nx: true, .. } => Journal::Uncond(Uncond::Rename(b"RENAME")),
+        Cmd::LPush { exists: true, right, .. } => {
+            Journal::Uncond(Uncond::Rename(if *right { b"RPUSH" } else { b"LPUSH" }))
+        }
+        Cmd::ExpireOpt { cond, .. } if *cond != ExpireCond::Always => Journal::Uncond(Uncond::ExpireCond),
+        Cmd::SMove { .. } => Journal::Uncond(Uncond::SMove),
+        Cmd::Del(_)
         | Cmd::Unlink(_)
         | Cmd::Expire { .. }
         | Cmd::Persist(_)
@@ -74,11 +87,7 @@ pub fn plan<'a>(cmd: &Cmd<'a>) -> Journal<'a> {
         | Cmd::LMove { .. }
         | Cmd::GetDel(_)
         | Cmd::GetEx { .. }
-        | Cmd::MSetNx(_)
-        | Cmd::ExpireOpt { .. }
-        | Cmd::Rename { nx: true, .. }
-        | Cmd::HSetNx { .. }
-        | Cmd::SMove { .. } => Journal::IfChanged,
+        | Cmd::ExpireOpt { .. } => Journal::IfChanged,
         // INCRBYFLOAT / HINCRBYFLOAT : telles quelles. Redis les propage en `SET … KEEPTTL`
         // / `HSET` parce que son `long double` dépend de la plateforme ; ici le calcul
         // (exec/float.rs) est déterministe, le même binaire rejoue le même résultat.
@@ -89,9 +98,69 @@ pub fn plan<'a>(cmd: &Cmd<'a>) -> Journal<'a> {
     }
 }
 
+/// Forme inconditionnelle d'une écriture conditionnelle réussie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncond {
+    /// Même arguments sous un autre nom : `SETNX`→`SET`, `MSETNX`→`MSET`,
+    /// `HSETNX`→`HSET`, `RENAMENX`→`RENAME`, `LPUSHX`→`LPUSH`, `RPUSHX`→`RPUSH`.
+    Rename(&'static [u8]),
+    /// `SET k v [EX|PX …] NX|XX` → sans `NX` / `XX`.
+    SetCond,
+    /// `EXPIRE|PEXPIRE|EXPIREAT|PEXPIREAT k t NX|XX|GT|LT` → sans l'option.
+    ExpireCond,
+    /// `SMOVE src dst m` → `SREM src m` puis `SADD dst m`, dans le même bloc.
+    SMove,
+}
+
+/// Effet inconditionnel de `raw` (frame exécutée avec succès), encodé dans `cmd`.
+/// `false` : frame illisible (ne devrait pas arriver : elle vient d'être exécutée).
+fn uncond(u: Uncond, raw: &[u8], cmd: &mut Vec<u8>) -> bool {
+    let Some(args) = radixox_lib::cmd::frame_args(raw) else { return false };
+    let mut put = |parts: &[&[u8]]| {
+        encode_array_len(cmd, parts.len());
+        for p in parts {
+            encode_bulk(cmd, p);
+        }
+    };
+    match u {
+        Uncond::Rename(name) => {
+            let mut v = args;
+            v[0] = name;
+            put(&v);
+        }
+        Uncond::SetCond => {
+            // options après `SET k v` : les valeurs d'EX/PX sont numériques, jamais NX/XX
+            let v: Vec<&[u8]> = args
+                .iter()
+                .enumerate()
+                .filter(|&(i, a)| i < 3 || !(a.eq_ignore_ascii_case(b"nx") || a.eq_ignore_ascii_case(b"xx")))
+                .map(|(_, a)| *a)
+                .collect();
+            put(&v);
+        }
+        Uncond::ExpireCond => {
+            if args.len() < 3 {
+                return false;
+            }
+            put(&args[..3]);
+        }
+        Uncond::SMove => {
+            let [_, src, dst, m] = args[..] else { return false };
+            put(&[b"SREM", src, m]);
+            put(&[b"SADD", dst, m]);
+        }
+    }
+    true
+}
+
 /// Après exécution : `reply` = octets de la réponse (vide si la connexion est
 /// parquée : `UNLINK` long, dont l'effet est décidé au départ, §5) ; `raw` =
 /// la frame reçue.
+/// Réponse qui dit « rien n'a changé » (condition non remplie, rien à supprimer…).
+fn unchanged(reply: &[u8]) -> bool {
+    reply == b":0\r\n" || reply == b"$-1\r\n"
+}
+
 pub fn finish(j: Journal<'_>, reply: &[u8], raw: &[u8], now: u64, out: &mut Stream) {
     if reply.first() == Some(&b'-') {
         return;
@@ -100,7 +169,20 @@ pub fn finish(j: Journal<'_>, reply: &[u8], raw: &[u8], now: u64, out: &mut Stre
         Journal::Skip => {}
         Journal::Verbatim => out.push(now, raw),
         Journal::IfChanged => {
-            if reply != b":0\r\n" && reply != b"$-1\r\n" {
+            if !unchanged(reply) {
+                out.push(now, raw);
+            }
+        }
+        Journal::Uncond(u) => {
+            if unchanged(reply) {
+                return;
+            }
+            // un seul `push` : SREM + SADD de SMOVE restent dans le même bloc
+            let mut cmd = Vec::with_capacity(raw.len() + 32);
+            if uncond(u, raw, &mut cmd) {
+                out.push(now, &cmd);
+            } else {
+                debug_assert!(false, "frame illisible : {:?}", raw.escape_ascii().to_string());
                 out.push(now, raw);
             }
         }
@@ -678,6 +760,70 @@ mod tests {
         let d = concat(&s);
         let mut cur = Cursor::default();
         assert_eq!(read_block(&d, &mut cur), Err(BadBlock::Flags(1 << 5)));
+    }
+
+    /// Journal d'une frame exécutée avec la réponse `reply`.
+    fn journaled(raw: &[u8], reply: &[u8]) -> Vec<u8> {
+        let Parse::Done(cmd, _) = Cmd::parse(raw) else { panic!("frame") };
+        let mut s = Stream::default();
+        finish(plan(&cmd), reply, raw, 1, &mut s);
+        s.end_turn();
+        let d = concat(&s);
+        if d.is_empty() {
+            return d;
+        }
+        let mut cur = Cursor::default();
+        let (_, p) = read_block(&d, &mut cur).unwrap();
+        p.to_vec()
+    }
+
+    fn resp(parts: &[&[u8]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        encode_array_len(&mut v, parts.len());
+        for p in parts {
+            encode_bulk(&mut v, p);
+        }
+        v
+    }
+
+    /// Une écriture conditionnelle réussie est journalisée sans sa condition ; un échec,
+    /// pas du tout.
+    #[test]
+    fn conditions_are_never_journaled() {
+        let cases: &[(&[u8], &[u8], &[&[u8]])] = &[
+            (b"SET k v NX\r\n", b"+OK\r\n", &[b"SET", b"k", b"v"]),
+            (b"set k v ex 10 xx\r\n", b"+OK\r\n", &[b"set", b"k", b"v", b"ex", b"10"]),
+            (b"SETNX k v\r\n", b":1\r\n", &[b"SET", b"k", b"v"]),
+            (b"MSETNX a 1 b 2\r\n", b":1\r\n", &[b"MSET", b"a", b"1", b"b", b"2"]),
+            (b"HSETNX h f v\r\n", b":1\r\n", &[b"HSET", b"h", b"f", b"v"]),
+            (b"RENAMENX a b\r\n", b":1\r\n", &[b"RENAME", b"a", b"b"]),
+            (b"LPUSHX l x y\r\n", b":3\r\n", &[b"LPUSH", b"l", b"x", b"y"]),
+            (b"RPUSHX l x\r\n", b":2\r\n", &[b"RPUSH", b"l", b"x"]),
+            (b"PEXPIRE k 500 GT\r\n", b":1\r\n", &[b"PEXPIRE", b"k", b"500"]),
+            (b"EXPIREAT k 99999999999 NX\r\n", b":1\r\n", &[b"EXPIREAT", b"k", b"99999999999"]),
+        ];
+        for &(raw, reply, want) in cases {
+            assert_eq!(journaled(raw, reply), resp(want), "{}", raw.escape_ascii());
+        }
+        let mut smove = resp(&[b"SREM", b"s", b"m"]);
+        smove.extend(resp(&[b"SADD", b"d", b"m"]));
+        assert_eq!(journaled(b"SMOVE s d m\r\n", b":1\r\n"), smove);
+        // condition non remplie : rien
+        for (raw, reply) in [
+            (&b"SET k v NX\r\n"[..], &b"$-1\r\n"[..]),
+            (b"SETNX k v\r\n", b":0\r\n"),
+            (b"MSETNX a 1\r\n", b":0\r\n"),
+            (b"RENAMENX a b\r\n", b":0\r\n"),
+            (b"LPUSHX l x\r\n", b":0\r\n"),
+            (b"EXPIRE k 5 XX\r\n", b":0\r\n"),
+            (b"SMOVE s d m\r\n", b":0\r\n"),
+            (b"SET k v XX\r\n", b"-ERR x\r\n"),
+        ] {
+            assert!(journaled(raw, reply).is_empty(), "{}", raw.escape_ascii());
+        }
+        // sans condition : telle quelle
+        assert_eq!(journaled(b"EXPIRE k -1\r\n", b":1\r\n"), b"EXPIRE k -1\r\n");
+        assert_eq!(journaled(b"LPUSH l x\r\n", b":1\r\n"), b"LPUSH l x\r\n");
     }
 
     #[test]

@@ -846,6 +846,15 @@ pub fn frame_len(d: &[u8]) -> FrameLen {
     }
 }
 
+/// Arguments de la frame complète au début de `d` (RESP ou inline), nom compris ;
+/// `None` : incomplète ou invalide. Sert au journal, qui réécrit des frames déjà
+/// exécutées (hors chemin chaud).
+pub fn frame_args(d: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut v = Vec::new();
+    walk(d, |a| v.push(a)).ok()?;
+    Some(v)
+}
+
 /// Frame RESP incomplète au début de `d` : borne basse de sa taille totale, d'après les
 /// en-têtes déjà reçus (les données des bulks ne sont pas lues). `None` : pas une frame
 /// `*N` incomplète. Sert au budget d'entrée (une frame plus grosse que lui ne peut pas

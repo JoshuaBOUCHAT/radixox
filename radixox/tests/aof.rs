@@ -262,3 +262,69 @@ fn sigterm_keeps_every_acknowledged_write() {
     assert!(info.contains("aof_enabled:1") && info.contains("aof_last_write_status:ok"), "{info}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Écritures conditionnelles (journalisées sans leur condition) : rejouées à
+/// l'identique au redémarrage, réussies comme échouées.
+#[test]
+fn conditional_writes_replay_exactly() {
+    let port = common::free_port();
+    let dir = test_dir("aof-cond");
+    let q = |con: &mut redis::Connection, args: &[&str]| -> redis::Value {
+        let mut c = redis::cmd(args[0]);
+        for a in &args[1..] {
+            c.arg(*a);
+        }
+        c.query(con).unwrap()
+    };
+    let script: &[&[&str]] = &[
+        &["SET", "a", "1", "NX"],
+        &["SET", "a", "2", "NX"], // échoue
+        &["SET", "a", "3", "XX", "PX", "600000"],
+        &["SET", "z", "1", "XX"], // échoue
+        &["SETNX", "b", "1"],
+        &["SETNX", "b", "2"], // échoue
+        &["MSETNX", "c", "1", "d", "1"],
+        &["MSETNX", "c", "2", "e", "2"], // échoue
+        &["HSETNX", "h", "f", "1"],
+        &["HSETNX", "h", "f", "2"], // échoue
+        &["RPUSHX", "l", "x"], // échoue
+        &["RPUSH", "l", "a"],
+        &["RPUSHX", "l", "b"],
+        &["LPUSHX", "l", "c"],
+        &["SET", "r", "1"],
+        &["RENAMENX", "r", "b"], // échoue
+        &["RENAMENX", "r", "r2"],
+        &["SET", "t", "1"],
+        &["EXPIRE", "t", "500", "NX"],
+        &["EXPIRE", "t", "100", "GT"], // échoue
+        &["PEXPIRE", "t", "900000", "GT"],
+        &["SADD", "s", "m", "n"],
+        &["SMOVE", "s", "d2", "m"],
+        &["SMOVE", "s", "d2", "zz"], // échoue
+    ];
+    let dump = |con: &mut redis::Connection| -> Vec<String> {
+        let mut v = Vec::new();
+        for k in ["a", "b", "c", "d", "e", "z", "r", "r2"] {
+            v.push(format!("{k}={:?}", q(con, &["GET", k])));
+        }
+        v.push(format!("a.ttl>0={:?}", matches!(q(con, &["PTTL", "a"]), redis::Value::Int(t) if t > 500_000)));
+        v.push(format!("h={:?}", q(con, &["HGET", "h", "f"])));
+        v.push(format!("l={:?}", q(con, &["LRANGE", "l", "0", "-1"])));
+        v.push(format!("t={:?}", matches!(q(con, &["PTTL", "t"]), redis::Value::Int(t) if t > 800_000)));
+        v.push(format!("s={:?} d2={:?}", q(con, &["SMEMBERS", "s"]), q(con, &["SMEMBERS", "d2"])));
+        v
+    };
+    let before = {
+        let _server = start(port, &dir, "always");
+        let mut con = common::conn(port);
+        for args in script {
+            q(&mut con, args);
+        }
+        dump(&mut con)
+    };
+    let _server = start(port, &dir, "always");
+    let mut con = common::conn(port);
+    assert_eq!(dump(&mut con), before);
+    assert!(before.iter().any(|l| l == "a.ttl>0=true") && before.iter().any(|l| l == "t=true"), "{before:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
