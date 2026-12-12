@@ -148,13 +148,19 @@ impl Fake {
                 }
                 Op::Reject { .. } => self.rejected += 1,
                 Op::RecvMulti { slot } => self.peers.get_mut(&slot).expect("peer").armed = true,
-                Op::Send { slot } => {
+                Op::Send { slot } | Op::SendMsg { slot } => {
                     let peer = self.peers.get_mut(&slot).expect("peer");
                     if peer.stalled {
                         peer.send_pending = true;
                         continue;
                     }
-                    let bytes = self.core.pending_send(slot);
+                    let gathered;
+                    let bytes = if matches!(op, Op::SendMsg { .. }) {
+                        gathered = gather_iov(&self.core, slot);
+                        &gathered[..]
+                    } else {
+                        self.core.pending_send(slot)
+                    };
                     assert!(!bytes.is_empty(), "send vide");
                     let n = match self.sends {
                         Sends::Full => bytes.len(),
@@ -613,7 +619,7 @@ fn big_keys_waits_for_send_in_flight() {
     let p = f.peers.get_mut(&a).unwrap();
     p.stalled = false;
     if std::mem::take(&mut p.send_pending) {
-        let bytes = f.core.pending_send(a).to_vec();
+        let bytes = pending_bytes(&f.core, a);
         f.peers.get_mut(&a).unwrap().received.extend_from_slice(&bytes);
         f.completions.push(Completion::Send { slot: a, res: bytes.len() as i32 });
     }
@@ -784,6 +790,99 @@ fn pubsub_pipelined_subscribe_races_publish() {
         assert_eq!(f.take(s), msg);
     }
     std::eprintln!("PUBLISH a atteint {n} abonnés ; flux de F : {got:?}");
+}
+
+/// Débloque un pair : son send en attente part en entier, puis tout se règle.
+fn unstall(f: &mut Fake, slot: Slot) {
+    let p = f.peers.get_mut(&slot).unwrap();
+    p.stalled = false;
+    if std::mem::take(&mut p.send_pending) {
+        let bytes = pending_bytes(&f.core, slot);
+        f.peers.get_mut(&slot).unwrap().received.extend_from_slice(&bytes);
+        f.completions.push(Completion::Send { slot, res: bytes.len() as i32 });
+    }
+    f.settle();
+}
+
+fn message_frame(channel: &str, payload: &str) -> String {
+    format!("*3\r\n$7\r\nmessage\r\n${}\r\n{channel}\r\n${}\r\n{payload}\r\n", channel.len(), payload.len())
+}
+
+/// Grosses trames Pub/Sub (≥ `SHARE_MIN`) : une seule copie tenue par tous les abonnés
+/// (segments partagés), comptée en entier par abonné (limite par client) mais une fois
+/// en tout au budget global ; 1500 trames en attente partent en plusieurs `SENDMSG` d'au
+/// plus `IOV_MAX` iovecs (vérifié par le faux noyau), dans l'ordre.
+#[test]
+fn pubsub_big_frames_are_shared_not_copied() {
+    let mut f = Fake::new(Config { max_conn: 16, ..Config::default() });
+    let subs: Vec<_> = (0..3).map(|_| f.connect()).collect();
+    for &s in &subs {
+        f.send(s, b"SUBSCRIBE big\r\n");
+    }
+    f.settle();
+    for &s in &subs {
+        f.take(s);
+        f.peers.get_mut(&s).unwrap().stalled = true;
+    }
+    let publ = f.connect();
+    let payload = |i: usize| format!("{i:06}{}", "p".repeat(4096));
+    const N: usize = 1500;
+    for i in 0..N {
+        f.send(publ, format!("PUBLISH big {}\r\n", payload(i)).as_bytes());
+        if i % 100 == 99 {
+            f.settle();
+        }
+    }
+    f.settle();
+    assert_eq!(f.take(publ), ":3\r\n".repeat(N));
+    let frame = message_frame("big", &payload(0)).len();
+    let mut real = 0;
+    for &s in &subs {
+        let pending = f.core.pending_out_of(s);
+        assert!(pending >= (N - 1) * frame, "abonné {s} : {pending} en attente, compté en entier");
+        assert!(f.core.copied_out_of(s) < 64 << 10, "abonné {s} : trames recopiées ({})", f.core.copied_out_of(s));
+        real += f.core.real_out_of(s);
+    }
+    // trois abonnés, une copie : à l'arrondi près de `len / rc`
+    assert!(real <= N * frame + N * 3, "budget global : {real} pour {} réels", N * frame);
+    for &s in &subs {
+        unstall(&mut f, s);
+        let want: String = (0..N).map(|i| message_frame("big", &payload(i))).collect();
+        assert!(f.take(s) == want, "abonné {s} : trames dans le désordre ou incomplètes");
+        assert_eq!(f.core.pending_out_of(s), 0);
+    }
+}
+
+/// Connexion abonnée qui reçoit petites trames (copiées dans `out`), grosses trames
+/// (segments) et réponses à ses propres commandes (PING) : tout arrive dans l'ordre du
+/// flux, bloquée ou pas.
+#[test]
+fn pubsub_small_big_and_replies_keep_order() {
+    for stalled in [false, true] {
+        let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+        let (sub, publ) = (f.connect(), f.connect());
+        f.send(sub, b"SUBSCRIBE ch\r\n");
+        f.settle();
+        f.take(sub);
+        f.peers.get_mut(&sub).unwrap().stalled = stalled;
+        let big = |c: char| c.to_string().repeat(9000);
+        let mut want = String::new();
+        for (k, p) in ["a".to_string(), big('B'), "c".to_string(), big('D'), big('E'), "f".to_string()].iter().enumerate() {
+            f.send(publ, format!("PUBLISH ch {p}\r\n").as_bytes());
+            f.settle();
+            want += &message_frame("ch", p);
+            if k % 2 == 1 {
+                f.send(sub, b"PING\r\n");
+                f.settle();
+                want += "*2\r\n$4\r\npong\r\n$0\r\n\r\n";
+            }
+        }
+        if stalled {
+            unstall(&mut f, sub);
+        }
+        assert!(f.take(sub) == want, "ordre du flux (bloqué : {stalled})");
+        assert_eq!(f.core.pending_out_of(sub), 0);
+    }
 }
 
 /// Pub/Sub : abonnement, publication (compte des abonnés atteints), mode
@@ -2594,7 +2693,7 @@ fn output_is_capped_for_a_client_that_does_not_read() {
     let p = f.peers.get_mut(&c).unwrap();
     p.stalled = false;
     if std::mem::take(&mut p.send_pending) {
-        let bytes = f.core.pending_send(c).to_vec();
+        let bytes = pending_bytes(&f.core, c);
         f.peers.get_mut(&c).unwrap().received.extend_from_slice(&bytes);
         f.completions.push(Completion::Send { slot: c, res: bytes.len() as i32 });
     }
@@ -2607,8 +2706,10 @@ fn output_is_capped_for_a_client_that_does_not_read() {
 }
 
 /// Grande valeur (≥ `exec::BIG_REPLY`) : envoyée depuis l'arbre après tout ce qui précède,
-/// sans passer par `out` ; dans l'ordre au milieu d'un pipeline, même si la clé est
-/// supprimée pendant l'envoi ; la sortie en attente ne compte pas la valeur.
+/// sans passer par `out` (segment de la file) ; dans l'ordre au milieu d'un pipeline, même
+/// si la clé est supprimée pendant l'envoi. La sortie en attente la compte en entier
+/// (limite par client), sans l'avoir recopiée ; au-delà du plafond de sortie, la suite du
+/// pipeline attend.
 #[test]
 fn big_value_is_sent_from_the_tree() {
     let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
@@ -2626,11 +2727,14 @@ fn big_value_is_sent_from_the_tree() {
     f.send(d, b"DEL big\r\n");
     f.settle();
     assert_eq!(f.take(d), ":1\r\n");
-    assert!(f.core.pending_out_of(c) < 1 << 20, "la valeur n'est pas recopiée : {}", f.core.pending_out_of(c));
+    assert!(f.core.copied_out_of(c) < 1 << 20, "la valeur n'est pas recopiée : {}", f.core.copied_out_of(c));
+    // une seule valeur en file : le second GET attend sous le plafond de sortie (2 Mio)
+    let pending = f.core.pending_out_of(c);
+    assert!((val.len()..val.len() + 1024).contains(&pending), "sortie en attente : {pending}");
     let p = f.peers.get_mut(&c).unwrap();
     p.stalled = false;
     if std::mem::take(&mut p.send_pending) {
-        let bytes = f.core.pending_send(c).to_vec();
+        let bytes = pending_bytes(&f.core, c);
         let n = bytes.len().div_ceil(2);
         f.peers.get_mut(&c).unwrap().received.extend_from_slice(&bytes[..n]);
         f.completions.push(Completion::Send { slot: c, res: n as i32 });
@@ -3050,3 +3154,25 @@ fn out_of_order_expiries_on_one_key() {
     f.settle();
     assert_eq!(f.take(conns[3]), "*2\r\n$1\r\nq\r\n$1\r\nd\r\n");
 }
+
+/// Octets d'un `SENDMSG` : l'en-tête doit pointer sur les iovecs, au plus `IOV_MAX`.
+fn gather_iov(core: &Core, slot: Slot) -> Vec<u8> {
+    let iov = core.pending_iov(slot);
+    assert!(iov.len() > 1 && iov.len() <= super::conn::IOV_MAX, "sendmsg à {} iovecs", iov.len());
+    // SAFETY: en-tête tenu par le cœur jusqu'au CQE.
+    let msg = unsafe { &*(core.pending_msg(slot) as *const super::conn::MsgHdr) };
+    assert_eq!((msg.iov, msg.iovlen), (iov.as_ptr() as usize, iov.len()), "msghdr périmé");
+    let mut v = Vec::new();
+    for e in iov {
+        assert!(e.len > 0, "iovec vide");
+        // SAFETY: segments tenus par le cœur jusqu'au CQE.
+        v.extend_from_slice(unsafe { core::slice::from_raw_parts(e.base as *const u8, e.len) });
+    }
+    v
+}
+
+/// Octets du send en vol de `slot`, `SEND` ou `SENDMSG`.
+fn pending_bytes(core: &Core, slot: Slot) -> Vec<u8> {
+    if core.send_is_msg(slot) { gather_iov(core, slot) } else { core.pending_send(slot).to_vec() }
+}
+

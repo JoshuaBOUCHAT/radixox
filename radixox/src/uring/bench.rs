@@ -361,8 +361,21 @@ impl Bench {
                 }
                 Op::RecvMulti { slot } => self.peer(slot).armed = true,
                 Op::ProvideBuf { bid } => self.ring.push_back(bid),
-                Op::Send { slot } => {
-                    let bytes = self.core.pending_send(slot);
+                Op::Send { slot } | Op::SendMsg { slot } => {
+                    let gathered;
+                    let bytes = if matches!(op, Op::SendMsg { .. }) {
+                        gathered = self
+                            .core
+                            .pending_iov(slot)
+                            .iter()
+                            // SAFETY: segments tenus par le cœur jusqu'au CQE.
+                            .flat_map(|e| unsafe { core::slice::from_raw_parts(e.base as *const u8, e.len) })
+                            .copied()
+                            .collect::<Vec<u8>>();
+                        &gathered[..]
+                    } else {
+                        self.core.pending_send(slot)
+                    };
                     let n = bytes.len();
                     let got = count_replies(bytes, &mut self.counts);
                     let p = &mut self.peers[slot as usize];

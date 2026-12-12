@@ -607,12 +607,15 @@ connexion gardait la capacité de sa plus grosse réponse).
 
 Une réponse faite d'une seule valeur d'au moins `exec::BIG_REPLY` (1 Mio) ne passe plus par
 `out` : `encode_reply` n'y écrit que `$len\r\n` et dépose la valeur (le `SharedByte`
-lui-même, sans copie) ; le cœur la met dans `ConnOut::tail`.
+lui-même, sans copie) ; le cœur la met dans `ConnOut::tail`. **Depuis le 2026-12-12** :
+segment `Shared` de la file (§6.2 quinquies, `ConnOut::push_tail`), plus de `tail`.
 
 - **Ordre** : `tail` part après tout `out` (son en-tête est le dernier octet de `out`),
   puis son `\r\n` final est remis dans `out`. D'ici là la connexion n'exécute plus rien
   (`waits_on_output`, arrêt en pleine fenêtre comme le plafond) : rien ne peut s'écrire
-  entre l'en-tête et la valeur.
+  entre l'en-tête et la valeur. Depuis la file : `out` est scellé, la valeur suit, son
+  `\r\n` ouvre le `out` suivant ; la connexion continue jusqu'au plafond de sortie (`out`
+  + segments ≥ 2 Mio), plusieurs grandes valeurs d'un pipeline sont en file ensemble.
 - **Sûr** : le clone tient la valeur vivante si la clé est supprimée ou écrasée pendant
   l'envoi ; un objet tenu deux fois est épinglé (le GC ne le déplace pas) ; plus de 127
   envois simultanés de la même valeur passent par la table de débordement de `rc`
@@ -620,14 +623,16 @@ lui-même, sans copie) ; le cœur la met dans `ConnOut::tail`.
 - **Activé seulement autour des deux appels du cœur** (`exec::with_big_tail`) : le rejeu du
   journal et l'oracle des tests appellent aussi `execute_into` et veulent la réponse
   entière.
-- **Limite de sortie par client** : ne compte pas `tail` (pas de mémoire) — une valeur de
-  3 Mo passe sous une limite de 1 Mo, un `MGET` qui construit 1,8 Mo dans `out` ferme.
+- **Limite de sortie par client** : ~~ne compte pas `tail`~~ ; depuis le 2026-12-12
+  (utilisateur) la valeur compte **en entier**, comme tout segment partagé (le clone la
+  tient vivante si la clé disparaît ; comme Redis) : un `GET` de 3 Mo sous une limite de
+  1 Mo ferme la connexion. Le budget global, lui, ne compte que la part `len / rc`.
 - Mesuré (50 valeurs de 2 Mo, `GET` pipeliné 4, 16 connexions, passages alternés) :
   1 258–1 289 → 1 941–1 974 `GET`/s (2,5 → 3,9 Gio/s), pic de RSS 394–402 → 120 Mo.
 - Tests : `big_value_is_sent_from_the_tree` (faux noyau : envois partiels, clé supprimée
   pendant l'envoi, ordre dans le pipeline), `output_limits.rs`.
 
-### 6.2 quinquies Sortie segmentée et zéro copie (conception, 2026-12-12, rien d'implémenté)
+### 6.2 quinquies Sortie segmentée et zéro copie (conception 2026-12-12 ; file de segments + `SENDMSG` faite le même jour)
 
 Généralise `big` et `tail` (§6.2 quater) : plusieurs valeurs envoyées sans copie, sans
 arrêter la connexion. Rendu possible par le GC du même jour (MEMORY_ARCH §8.4) : un clone
@@ -900,13 +905,58 @@ clones rendus au CQE ou à la notification ; GC qui recopie les objets tenus
 
 **Ordre proposé** (revu après la mesure) : ~~tampons rendus au repos (`out`, `sending`,
 `rx`)~~ (fait le 2026-12-12) →
-file de segments + `SENDMSG` (remplace `tail` et `big`, sert aussi `deliver`) → abonnés sans `out` au repos
+~~file de segments + `SENDMSG` (remplace `tail` et `big`, sert aussi `deliver`)~~ (fait le
+2026-12-12, ci-dessous) → abonnés sans `out` au repos
 → seuil iovec mesuré → `SO_SNDBUF` borné → zone de fan-out enregistrée + `SEND_ZC` sur
 vraie carte.
 
+**File de segments, faite le 2026-12-12** (`uring/conn.rs` : `SegQ`, `Seg`) :
+
+- `ConnOut::q: Option<Box<SegQ>>` : segments (`Owned` = un `out` scellé, `Shared` = valeur
+  de l'arbre ou trame Pub/Sub, `Big` = grosse réponse d'un job), octets envoyés du segment
+  de tête, iovecs et `msghdr` du send en vol. **Allouée à la demande, rendue dès qu'elle est
+  vide.** En ligne dans `ConnOut` (248 → 344 o, 4 → 6 lignes de cache), elle coûtait 3 %
+  partout (`memtier_core` p1 −2,7 %, p16 −2,9 %, p256 −3,0 %, deux passages concordants) ;
+  en boîte, `ConnOut` fait 216 o et l'écart est du bruit (p1 −0,1/−1,8 %, p16 +0,0/+0,2 %,
+  p256 −0,8/+0,1 %).
+- Flux d'une connexion : `sending` (chemin d'un seul tampon, inchangé, aucun coût pour une
+  connexion sans segments) → segments → `out`. `push_seg` scelle `out` d'abord ;
+  `send` scelle `out` derrière une file non vide et envoie tout en un `SEND` (un iovec) ou
+  un `SENDMSG` (≤ 1024) ; envoi partiel → reprise à l'iovec ; segments rendus au CQE.
+- Réponses retenues (`holds`) : positions dans le **flux** (`out_at`), plus dans `out` ;
+  `fill_iov` s'arrête à la première. Les grosses réponses de job passent par la file même
+  derrière une réponse retenue (avant : seulement si rien ne précédait).
+- Grande valeur (`push_tail`) : plus d'arrêt de la connexion jusqu'à son envoi, seulement
+  le plafond de sortie (`out` + segments ≥ 2 Mio) ; mise en file **après** le journal, qui
+  lit la réponse dans `out` (`run_cmd` la rend à l'appelant).
+- Pub/Sub : trame ≥ `SHARE_MIN` (4 Kio, provisoire) construite une fois, un clone par
+  abonné ; plus petite, copiée dans `out` comme avant. Limites des abonnés sur
+  `pending_out` (segments en entier).
+- Faux noyau et bench : `Op::SendMsg` (iovecs vérifiés : `msghdr` à jour, ≤ `IOV_MAX`).
+  Audit d'unicité du GC (`radixox_gc_debug`) : tolère les clones tenus par les files.
+- Tests : `pubsub_big_frames_are_shared_not_copied` (3 abonnés bloqués, 1 500 trames de
+  4 Kio : une copie au budget global, comptées en entier par abonné, plusieurs `SENDMSG`,
+  ordre), `pubsub_small_big_and_replies_keep_order`, `big_value_is_sent_from_the_tree`
+  (adapté), `output_limits.rs` (GET de 3 Mo sous 1 Mo : fermé).
+- **Mesure** (`bench_pubsub_stress.sh big`, 200 abonnés, 16 Kio, 4 publieurs pipeline 4,
+  4 s, passages alternés contre aef023e) :
+
+  | | livraisons/s | par s de CPU | p99 | RSS pic |
+  |---|---|---|---|---|
+  | aef023e (tampons rendus au repos) | 210 k | 250 k | 18,2 ms | 69 Mo |
+  | file de segments | **455 k** | **620 k** | **7,5 ms** | **13 Mo** |
+  | Valkey 9 (même passage) | 287 k | 452 k | 13,7 ms | 28 Mo |
+
+**Tranché le 2026-12-12 (utilisateur)** : `SEND` pour un seul morceau, `SENDMSG` dès qu'il
+y en a plus d'un ; au plus 1024 iovecs par envoi (`UIO_MAXIOV`, imposé par le noyau : au-delà
+`EINVAL`), la suite au CQE comme une reprise. **Comptes d'un `Shared`** : taille entière pour
+la **limite par client** (un abonné qui ne lit pas tient la trame vivante, coupé à 32 Mio
+partage ou pas, comme Redis) ; **une seule fois** pour le **budget global** (mémoire réelle :
+un `PUBLISH` de 16 Kio vers 10 000 abonnés tient 16 Kio, pas 160 Mo, et ne doit mettre
+personne en pause).
+
 **Questions ouvertes** : seuil iovec ; seuil ZC (valeurs, trames Pub/Sub) ; `SO_SNDBUF`
-par défaut ; plafond de segments par envoi ; part des `Shared` dans le budget global ; taille
-de la zone de fan-out et `LimitMEMLOCK`.
+par défaut ; taille de la zone de fan-out et `LimitMEMLOCK`.
 
 ### 6.2 bis Sortie bornée : limite par client, budget global (2026-10-27)
 
@@ -916,12 +966,14 @@ RESP2 exige `*N` avant le premier élément, la réponse est tenue en entier), e
 bornait la **somme** des connexions (10 000 clients lents × une grosse réponse).
 
 - **Limite par client normal** (`RADIXOX_CLIENT_OUTPUT_LIMIT_MB`, 1024 par défaut, 0 =
-  sans) : sortie en attente (`out` + send en vol + `BigBuf`) au-delà → connexion fermée,
+  sans) : sortie en attente (`out` + send en vol + segments en entier, §6.2 quinquies)
+  au-delà → connexion fermée,
   journal `[client]`, `client_output_limit_closed`. Vérifiée dans `send`, seul passage vers
   le noyau (fin de tour, envoi anticipé, suite d'un CQE). Abonnés : leurs limites (32 Mo /
   8 Mo 60 s) ; lien de réplication : ses plafonds. Redis n'en met pas par défaut aux clients
   normaux ; 1 Gio, symétrique de `client-query-buffer-limit`.
-- **Budget global** (`RADIXOX_OUTPUT_BUDGET_MB`, 1024 par défaut, 0 = sans) : relevé au
+- **Budget global** (`RADIXOX_OUTPUT_BUDGET_MB`, 1024 par défaut, 0 = sans ; un segment
+  partagé y compte pour `len / rc`, une trame Pub/Sub une fois en tout) : relevé au
   minuteur du GC (100 ms, ~10 µs pour 10 000 slots ; pas de compteur tenu à chaque écriture
   dans `out`, il y en a partout). Dépassé → une connexion qui a encore de la sortie en
   attente n'est plus tirée (`drawable`) : **personne n'est fermé**, chacun reprend dès sa

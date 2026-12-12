@@ -20,10 +20,12 @@ fn client_over_output_limit_is_closed() {
     let mut c = common::conn(PORT);
     let _: () = redis::cmd("SET").arg("big").arg(vec![b'x'; 3 << 20]).query(&mut c).unwrap();
     let _: () = redis::cmd("SET").arg("small").arg("ok").query(&mut c).unwrap();
-    // Une grande valeur seule part depuis l'arbre sans tampon (RUNTIME_ARCH.md §6.2
-    // quater) : elle ne coûte pas de mémoire de sortie, la limite ne s'applique pas.
-    let v: Vec<u8> = redis::cmd("GET").arg("big").query(&mut c).unwrap();
-    assert_eq!(v.len(), 3 << 20);
+    // Une grande valeur part de l'arbre sans copie (segment partagé, RUNTIME_ARCH.md §6.2
+    // quinquies), mais compte en entier dans la limite par client (son clone la tient
+    // vivante) : fermée sans réponse, comme Redis.
+    let r: redis::RedisResult<Vec<u8>> = redis::cmd("GET").arg("big").query(&mut c);
+    assert!(r.is_err(), "connexion fermée attendue (GET de 3 Mo sous 1 Mo)");
+    let mut c = common::conn(PORT);
     for k in ["a", "b", "c"] {
         let _: () = redis::cmd("SET").arg(k).arg(vec![b'y'; 600 << 10]).query(&mut c).unwrap();
     }
@@ -34,7 +36,7 @@ fn client_over_output_limit_is_closed() {
     let mut c = common::conn(PORT);
     let v: String = redis::cmd("GET").arg("small").query(&mut c).unwrap();
     assert_eq!(v, "ok");
-    assert_eq!(info_field(&mut c, "client_output_limit_closed"), 1);
+    assert_eq!(info_field(&mut c, "client_output_limit_closed"), 2);
     let _ = redis::cmd("SHUTDOWN").arg("NOSAVE").query::<()>(&mut c);
 }
 

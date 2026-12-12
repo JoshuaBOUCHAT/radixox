@@ -120,6 +120,12 @@ impl Sqe {
         Self { addr: buf as u64, len, op_flags: msg_flags, ..Self::new(IoringOp::Send, fd) }
     }
 
+    /// `sendmsg` : `msg` pointe sur un `struct msghdr` (et ses iovecs) qui restent
+    /// intacts jusqu'au CQE.
+    pub fn sendmsg(fd: Target, msg: *const u8, msg_flags: u32) -> Self {
+        Self { addr: msg as u64, len: 1, op_flags: msg_flags, ..Self::new(IoringOp::Sendmsg, fd) }
+    }
+
     /// recv simple, tampon choisi dans le groupe `bgid`.
     pub fn recv_select(fd: Target, bgid: u16) -> Self {
         let mut s = Self { buf_group: bgid, ..Self::new(IoringOp::Recv, fd) };

@@ -304,6 +304,14 @@ impl Server {
                     // pas pendant notre `enter`.
                     if self.send_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }
+                Op::SendMsg { slot } => {
+                    // En-tête et iovecs intacts jusqu'au CQE (invariant du cœur) ; même
+                    // user_data qu'un send : une seule op d'envoi en vol par connexion.
+                    let msg = self.core.pending_msg(slot);
+                    let sqe = Sqe::sendmsg(Target::Fixed(slot), msg, RecvFlags::WAITALL.bits() | SendFlags::NOSIGNAL.bits())
+                        .user_data(ud(K_SEND, slot));
+                    if self.send_async { sqe.flags(sqf::ASYNC) } else { sqe }
+                }
                 Op::CancelRecv { slot } => Sqe::cancel(ud(K_RECV, slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CANCEL, slot)),
                 Op::CancelSend { slot } => Sqe::cancel(ud(K_SEND, slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CANCEL, slot)),
                 Op::Close { slot } => Sqe::close(Target::Fixed(slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CLOSE, slot)),

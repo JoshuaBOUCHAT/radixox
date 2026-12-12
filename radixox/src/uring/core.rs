@@ -40,7 +40,7 @@ use crate::exec::{Executed, execute_into, resp_ok};
 use crate::tsc;
 
 use super::bufs::{Bid, BufPool};
-use super::conn::{ConnIn, ConnOut, Mode, Slots, Span};
+use super::conn::{ConnIn, ConnOut, IoVec, Mode, MsgHdr, Seg, Slots, Span};
 
 mod block;
 mod repl;
@@ -232,6 +232,8 @@ pub enum Op {
     RecvMulti { slot: Slot },
     /// Envoyer [`Core::pending_send`] (`MSG_WAITALL`).
     Send { slot: Slot },
+    /// `sendmsg` de [`Core::pending_msg`] (iovecs [`Core::pending_iov`], `MSG_WAITALL`).
+    SendMsg { slot: Slot },
     CancelRecv { slot: Slot },
     CancelSend { slot: Slot },
     Close { slot: Slot },
@@ -562,6 +564,9 @@ enum After {
 const PUBSUB_HARD: usize = 32 << 20;
 const PUBSUB_SOFT: usize = 8 << 20;
 const PUBSUB_SOFT_FOR: Duration = Duration::from_secs(60);
+/// Trame Pub/Sub partagée entre abonnés (pas copiée) à partir de cette taille. Provisoire :
+/// le seuil iovec est à mesurer (RUNTIME_ARCH.md §6.2 quinquies, questions ouvertes).
+const SHARE_MIN: usize = 4 << 10;
 
 fn bulk(out: &mut Vec<u8>, b: &[u8]) {
     radixox_lib::shared_frame::encode_bulk(out, b);
@@ -572,6 +577,10 @@ fn bulk(out: &mut Vec<u8>, b: &[u8]) {
 /// abonnés au-delà de leurs limites de sortie sont notés dans `over` (fermés après le
 /// parcours : aucun retrait pendant qu'on lit la liste).
 fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list: &[u64], msg: &[u8], over: &mut Window<Slot>) -> usize {
+    // Trame assez grosse : construite une fois, chaque abonné en tient un clone dans sa
+    // file de segments (envoyée par iovec, sans copie ; RUNTIME_ARCH.md §6.2 quinquies).
+    // Petite : copiée dans `out`, moins chère qu'un iovec de plus.
+    let shared = (msg.len() >= SHARE_MIN).then(|| SharedByte::from_slice(msg));
     let mut sent = 0;
     for &e in list {
         let (slot, epoch) = ((e >> 32) as Slot, e as u32);
@@ -579,11 +588,16 @@ fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list:
         if o.epoch != epoch || !matches!(o.mode, Mode::Normal | Mode::Closing) {
             continue;
         }
-        o.out.extend_from_slice(msg);
+        match &shared {
+            Some(v) => o.push_seg(Seg::Shared(v.clone())),
+            None => o.out.extend_from_slice(msg),
+        }
         sent += 1;
-        if o.out.len() > PUBSUB_HARD {
+        // limites de l'abonné : tout ce qu'il tient, partagé ou pas
+        let pending = o.pending_out();
+        if pending > PUBSUB_HARD {
             over.push(slot);
-        } else if o.out.len() > PUBSUB_SOFT {
+        } else if pending > PUBSUB_SOFT {
             let since = *o.over_soft.get_or_insert(now);
             if now.saturating_duration_since(since) > PUBSUB_SOFT_FOR {
                 over.push(slot);
@@ -1308,11 +1322,31 @@ impl Core {
     /// Octets à envoyer pour `Op::Send { slot }` (le reste, après un envoi partiel).
     pub fn pending_send(&self, slot: Slot) -> &[u8] {
         let o = &self.outs[slot as usize];
-        match (&o.big, &o.tail) {
-            (Some((b, start)), _) if o.big_sending => &b.as_slice()[start + o.sent..],
-            (_, Some(v)) if o.tail_sending => &v.as_slice()[o.sent..],
-            _ => &o.sending[o.sent..],
+        if let Some(q) = o.q.as_deref().filter(|q| q.flight > 0) {
+            // un seul iovec : la tête de la file
+            debug_assert_eq!(q.iov.len(), 1);
+            let b = q.segs.front().expect("segment en vol").bytes();
+            return &b[q.head_off..q.head_off + q.flight];
         }
+        &o.sending[o.sent..]
+    }
+
+    /// `struct msghdr` de `Op::SendMsg { slot }` : intact jusqu'au CQE.
+    pub fn pending_msg(&self, slot: Slot) -> *const u8 {
+        let q = self.outs[slot as usize].q.as_deref().expect("sendmsg sans file");
+        debug_assert!(q.flight > 0 && q.msg.iov == q.iov.as_ptr() as usize);
+        &q.msg as *const MsgHdr as *const u8
+    }
+
+    /// Le send en vol de `slot` est un `SENDMSG` (tests).
+    #[cfg(test)]
+    pub fn send_is_msg(&self, slot: Slot) -> bool {
+        self.outs[slot as usize].q.as_deref().is_some_and(|q| q.flight > 0 && q.iov.len() > 1)
+    }
+
+    /// iovecs de `Op::SendMsg { slot }` (faux noyau, bench).
+    pub fn pending_iov(&self, slot: Slot) -> &[IoVec] {
+        self.outs[slot as usize].q.as_deref().map_or(&[], |q| &q.iov)
     }
 
     /// Plus rien à faire sans nouvel événement : la boucle peut attendre.
@@ -1658,12 +1692,10 @@ impl Core {
         o.recv_cancelled = false;
         o.send_cancelled = false;
         o.out.clear();
+        o.out_at = 0;
         o.holds.clear();
         o.sending.clear();
-        o.big = None;
-        o.big_sending = false;
-        o.tail = None;
-        o.tail_sending = false;
+        o.clear_segs();
         o.sent = 0;
         o.client = Client::new();
         o.last_active = self.now;
@@ -1855,10 +1887,7 @@ impl Core {
         o.refs -= 1;
         if res < 0 {
             o.sending.clear();
-            o.big = None;
-            o.big_sending = false;
-            o.tail = None;
-            o.tail_sending = false;
+            o.clear_segs();
             o.sent = 0;
             if o.mode != Mode::Draining {
                 self.drain(slot);
@@ -1866,44 +1895,24 @@ impl Core {
             self.maybe_close(slot);
             return;
         }
+        if o.seg_flight() > 0 {
+            // Segments : les finis sont rendus (clones relâchés, tampons de job démappés).
+            let left = o.segs_sent(res as usize);
+            if left > 0 && o.mode != Mode::Draining {
+                // Envoi partiel (ne devrait pas arriver avec MSG_WAITALL) : la suite,
+                // reprise à l'iovec.
+                let limit = o.send_limit(None);
+                self.send_segs(slot, limit);
+                return;
+            }
+            if !o.nothing_to_send() && !o.dirty {
+                o.dirty = true;
+                self.dirty.push(slot);
+            }
+            self.maybe_close(slot);
+            return;
+        }
         o.sent += res as usize;
-        if o.tail_sending {
-            let left = o.tail.as_ref().map_or(0, |v| v.len() - o.sent);
-            if left > 0 && o.mode != Mode::Draining {
-                o.refs += 1;
-                self.ops.push(Op::Send { slot });
-                return;
-            }
-            // la valeur est partie : sa fin de frame, et la connexion reprend
-            o.tail = None;
-            o.tail_sending = false;
-            o.sent = 0;
-            o.out.extend_from_slice(b"\r\n");
-            if !o.dirty {
-                o.dirty = true;
-                self.dirty.push(slot);
-            }
-            self.maybe_close(slot);
-            return;
-        }
-        if o.big_sending {
-            let left = o.big.as_ref().map_or(0, |(b, start)| b.len() - start - o.sent);
-            if left > 0 && o.mode != Mode::Draining {
-                o.refs += 1;
-                self.ops.push(Op::Send { slot });
-                return;
-            }
-            // envoyée : le mapping est rendu au système tout de suite
-            o.big = None;
-            o.big_sending = false;
-            o.sent = 0;
-            if !o.out.is_empty() && !o.dirty {
-                o.dirty = true;
-                self.dirty.push(slot);
-            }
-            self.maybe_close(slot);
-            return;
-        }
         if o.sent < o.sending.len() && o.mode != Mode::Draining {
             // Envoi partiel (ne devrait pas arriver avec MSG_WAITALL) : le reste.
             o.refs += 1;
@@ -2013,10 +2022,26 @@ impl Core {
         more && !self.ready.is_empty()
     }
 
-    /// Sortie en attente de la connexion (`out` + en vol + grosse réponse), pour les tests.
+    /// Sortie en attente de la connexion (`out`, en vol, segments), pour les tests.
     #[cfg(test)]
     pub fn pending_out_of(&self, slot: Slot) -> usize {
         self.outs[slot as usize].pending_out()
+    }
+
+    /// Part de la connexion dans le budget global de sortie (partagés divisés), pour les
+    /// tests.
+    #[cfg(test)]
+    pub fn real_out_of(&self, slot: Slot) -> usize {
+        self.outs[slot as usize].pending_out_real()
+    }
+
+    /// Octets recopiés en attente (`out` et send d'un seul tampon), hors segments, pour
+    /// les tests.
+    #[cfg(test)]
+    pub fn copied_out_of(&self, slot: Slot) -> usize {
+        let o = &self.outs[slot as usize];
+        let owned = o.q.as_deref().map_or(0, |q| q.segs.iter().map(|g| if let Seg::Owned(v) = g { v.len() } else { 0 }).sum());
+        o.out.len() + o.sending.len() + owned
     }
 
     // ── maxmemory (MEMORY_ARCH.md §10.5) ─────────────────────────────────
@@ -2244,8 +2269,7 @@ impl Core {
     /// boucle : ce n'est pas du travail en attente.
     fn waits_on_output(&self, slot: Slot) -> bool {
         let o = &self.outs[slot as usize];
-        o.tail.is_some()
-            || o.out.len() >= self.cfg.out_backpressure && (o.send_in_flight() || !o.holds.is_empty() || o.big.is_some())
+        o.out.len() + o.segs_len() >= self.cfg.out_backpressure && (o.send_in_flight() || !o.holds.is_empty())
     }
 
     #[cfg(test)]
@@ -2254,8 +2278,8 @@ impl Core {
             if o.mode != Mode::Free {
                 let i = &self.ins[s];
                 radixox_lib::rx_eprintln!(
-                    "DBG slot {s} mode {:?} out {} sending {} sent {} refs {} holds {} big {} work {} rx {}/{} spans {} parked {} dirty {} ready {} drawable {}",
-                    o.mode, o.out.len(), o.sending.len(), o.sent, o.refs, o.holds.len(), o.big.is_some(), i.has_work(), i.rx_ready, i.rx.len(), i.spans.len(), o.parked(), o.dirty, o.ready, self.drawable(s as Slot)
+                    "DBG slot {s} mode {:?} out {} sending {} sent {} refs {} holds {} segs {}/{} work {} rx {}/{} spans {} parked {} dirty {} ready {} drawable {}",
+                    o.mode, o.out.len(), o.sending.len(), o.sent, o.refs, o.holds.len(), o.q.as_ref().map_or(0, |q| q.segs.len()), o.segs_len(), i.has_work(), i.rx_ready, i.rx.len(), i.spans.len(), o.parked(), o.dirty, o.ready, self.drawable(s as Slot)
                 );
             }
         }
@@ -2291,11 +2315,12 @@ impl Core {
             // Au repos depuis un relevé entier : aucun tampon gardé (RUNTIME_ARCH.md
             // §6.2 quinquies). `rx` non vide (trame coupée en attente) reste.
             if o.quiet && !o.send_in_flight() && o.nothing_to_send() && !i.has_work() {
-                let held = o.out.capacity() + o.sending.capacity() + i.spans.capacity();
+                let held = o.out.capacity() + o.sending.capacity() + i.spans.capacity() + o.q.is_some() as usize;
                 let rx_held = if i.rx.is_empty() { i.rx.capacity() } else { 0 };
                 if held + rx_held > 0 {
                     o.out = Vec::new();
                     o.sending = Vec::new();
+                    o.clear_segs();
                     i.spans = alloc::collections::VecDeque::new();
                     if i.rx.is_empty() {
                         i.rx = Vec::new();
@@ -2305,7 +2330,8 @@ impl Core {
             }
             o.quiet = true;
             let n = o.pending_out();
-            total += n;
+            // budget global : la mémoire réellement tenue (un partagé une fois en tout)
+            total += o.pending_out_real();
             max = max.max(n);
             with_out += (n > 0) as usize;
         }
@@ -2613,8 +2639,8 @@ impl Core {
             }
         }
         let o = &mut self.outs[s];
-        if !o.out.is_empty() {
-            if o.out.len() >= self.cfg.flush_early && !o.send_in_flight() && o.holds.is_empty() {
+        if !o.nothing_to_send() {
+            if o.out.len() + o.segs_len() >= self.cfg.flush_early && !o.send_in_flight() && o.holds.is_empty() {
                 self.send(slot);
             } else if !o.dirty {
                 o.dirty = true;
@@ -3120,19 +3146,21 @@ impl Core {
             return;
         }
         o.job_pending = false;
-        let start = o.out.len();
+        let start = o.out_pos();
         let hold = match (self.aof.as_ref().and_then(|w| w.release_upto()), &self.journal) {
             (Some(durable), Some(j)) => Some(j.end_mark()).filter(|&mark| mark > durable),
             _ => None,
         };
         match job {
-            // Grosse réponse partie de son tampon, sans copie dans `out` : seulement
-            // si rien ne la précède ni ne la retient (sinon l'ordre passe par `out`).
-            ConnJob::Keys(keys) if hold.is_none() && o.nothing_to_send() && o.holds.is_empty() => {
-                o.big = Some(keys.into_response());
+            // Grosse réponse partie de son tampon, sans copie dans `out` : segment
+            // de la file, à sa place dans le flux.
+            ConnJob::Keys(keys) => {
+                let (b, at) = keys.into_response();
+                o.push_seg(Seg::Big(b, at));
             }
-            ConnJob::Range(r) if hold.is_none() && o.nothing_to_send() && o.holds.is_empty() => {
-                o.big = Some(r.into_response());
+            ConnJob::Range(r) => {
+                let (b, at) = r.into_response();
+                o.push_seg(Seg::Big(b, at));
             }
             mut job => job.respond(&mut o.out),
         }
@@ -3212,25 +3240,18 @@ impl Core {
         let upto = self.aof.as_ref().and_then(|w| w.release_upto());
         let o = &mut self.outs[slot as usize];
         debug_assert!(!o.send_in_flight());
-        if o.big.is_some() {
-            // la grosse réponse d'abord : `out` ne contient que ce qui la suit
-            o.big_sending = true;
-            o.sent = 0;
-            o.send_cancelled = false;
-            o.refs += 1;
-            self.ops.push(Op::Send { slot });
+        let limit = o.send_limit(upto);
+        if o.q.is_some() {
+            // Segments en file : `out` les suit, scellé à son tour ; un seul envoi
+            // (RUNTIME_ARCH.md §6.2 quinquies).
+            o.seal();
+            self.send_segs(slot, limit);
             return;
         }
-        let n = o.sendable(upto);
+        // Chemin d'un seul tampon : `out` part tel quel (jusqu'à la première réponse
+        // retenue).
+        let n = limit.saturating_sub(o.out_at).min(o.out.len() as u64) as usize;
         if n == 0 {
-            if o.out.is_empty() && o.tail.is_some() {
-                // tout ce qui précède est parti : la grande valeur, depuis l'arbre
-                o.tail_sending = true;
-                o.sent = 0;
-                o.send_cancelled = false;
-                o.refs += 1;
-                self.ops.push(Op::Send { slot });
-            }
             return;
         }
         if n == o.out.len() {
@@ -3238,15 +3259,32 @@ impl Core {
         } else {
             o.sending.extend_from_slice(&o.out[..n]);
             o.out.drain(..n);
-            for h in o.holds.iter_mut() {
-                h.0 -= n;
-            }
         }
+        o.out_at += n as u64;
         o.sent = 0;
         o.send_cancelled = false;
         o.quiet = false;
         o.refs += 1;
         self.ops.push(Op::Send { slot });
+    }
+
+    /// Envoie la tête de `segs` jusqu'à `limit` (position du flux) : `SEND` pour un seul
+    /// morceau, `SENDMSG` au-delà (au plus `IOV_MAX` iovecs, la suite au CQE). Rien ne
+    /// peut partir (réponse retenue en tête) : rien n'est soumis.
+    fn send_segs(&mut self, slot: Slot, limit: u64) {
+        let o = &mut self.outs[slot as usize];
+        let n = o.fill_iov(limit);
+        if n == 0 {
+            return;
+        }
+        o.send_cancelled = false;
+        o.quiet = false;
+        o.refs += 1;
+        if o.q.as_deref().is_some_and(|q| q.iov.len() == 1) {
+            self.ops.push(Op::Send { slot });
+        } else {
+            self.ops.push(Op::SendMsg { slot });
+        }
     }
 
     /// Fin propre : plus de lecture, ce qui est reçu est exécuté (sauf
@@ -3332,10 +3370,7 @@ impl Core {
         o.out = Vec::new();
         o.holds.clear();
         o.sending = Vec::new();
-        o.big = None;
-        o.big_sending = false;
-        o.tail = None;
-        o.tail_sending = false;
+        o.clear_segs();
         o.link = false;
         o.connecting = false;
         self.forget_rx(s);
@@ -3431,15 +3466,13 @@ impl Core {
             if i.has_work() && !o.parked() && matches!(o.mode, Mode::Normal | Mode::Closing) {
                 assert!(o.ready && self.ready.contains(&(s as Slot)), "slot {s} a des frames hors de la liste prête");
             }
-            match (&o.big, &o.tail) {
-                (Some((b, start)), _) if o.big_sending => assert!(start + o.sent <= b.len()),
-                (_, Some(v)) if o.tail_sending => assert!(o.sent <= v.len()),
-                _ => assert!(o.sent <= o.sending.len()),
+            assert!(o.sent <= o.sending.len());
+            assert!(o.sending.is_empty() || o.seg_flight() == 0, "slot {s} : deux sends en vol");
+            if let Some(q) = o.q.as_deref() {
+                assert!(!q.segs.is_empty(), "slot {s} : file vide gardée");
+                assert!(q.flight <= q.len, "slot {s} : send de segments au-delà de la file");
+                assert_eq!(q.segs.iter().map(|g| g.bytes().len()).sum::<usize>() - q.head_off, q.len, "slot {s} : longueur de la file");
             }
-            assert!(!o.big_sending || o.big.is_some(), "slot {s} : send de big sans big");
-            assert!(!o.tail_sending || o.tail.is_some(), "slot {s} : send de tail sans tail");
-            assert!(!(o.big_sending && o.tail_sending), "slot {s} : deux sends en vol");
-            assert!(!o.tail_sending || o.out.is_empty() && o.sending.is_empty(), "slot {s} : tail avant la fin de out");
             if o.link {
                 assert!(!i.has_work() && !o.ready, "lien {s} : rien n'est exécuté");
                 assert!(
@@ -3450,7 +3483,7 @@ impl Core {
             }
             assert!(
                 o.holds.iter().zip(o.holds.iter().skip(1)).all(|(a, b)| a.0 <= b.0 && a.1 <= b.1)
-                    && o.holds.back().is_none_or(|h| h.0 <= o.out.len()),
+                    && o.holds.back().is_none_or(|h| h.0 <= o.out_pos()),
                 "slot {s} : réponses retenues désordonnées"
             );
             if !o.holds.is_empty() {
@@ -3515,7 +3548,7 @@ fn journal_finish(
     if let Some(durable) = release_upto {
         let mark = stream.end_mark();
         if mark > durable {
-            o.holds.push_back((start, mark));
+            o.holds.push_back((o.out_at + start as u64, mark));
             if o.holds.len() == 1 {
                 held.push(slot);
             }
@@ -3523,8 +3556,10 @@ fn journal_finish(
     }
 }
 
-/// Exécute une commande d'une connexion.
-fn run_cmd(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) -> After {
+/// Exécute une commande d'une connexion. Rend aussi la grande valeur de la réponse
+/// (`exec::BIG_REPLY`), à mettre en file par l'appelant (`ConnOut::push_tail`) après le
+/// journal, qui lit la réponse dans `out`.
+fn run_cmd(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) -> (After, Option<SharedByte>) {
     // Mode abonné : seules les commandes Pub/Sub, PING et QUIT passent.
     if o.subs != 0 && o.client.authed {
         match cmd {
@@ -3533,41 +3568,51 @@ fn run_cmd(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
                 radixox_lib::shared_frame::encode_array_len(&mut o.out, 2);
                 bulk(&mut o.out, b"pong");
                 bulk(&mut o.out, msg.unwrap_or(b""));
-                return After::Continue;
+                return (After::Continue, None);
             }
             ref c if !c.allowed_in_pubsub() => {
                 extend_encode(
                     &mut o.out,
                     &Frame::Error("ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context".into()),
                 );
-                return After::Continue;
+                return (After::Continue, None);
             }
             _ => {}
         }
     }
     let barrier = cmd.is_barrier();
     let (executed, tail) = crate::exec::with_big_tail(|| execute_into(cmd, art, &mut o.client, &mut o.out));
-    if tail.is_some() {
-        o.tail = tail;
-    }
+
     let after = match executed {
         Executed::Done if barrier => After::Barrier,
         Executed::Done => After::Continue,
         Executed::Runtime(cmd) => runtime(cmd, art, o, job_budget),
     };
-    // Audit d'unicité du GC (MEMORY_ARCH.md §16.9) : les arguments sont empruntés au
-    // buffer de réception, l'arbre est seul à tenir ce qu'il garde. Pas si un job est
-    // parqué : il peut tenir des clones entre deux tranches.
-    #[cfg(radixox_gc_debug)]
-    if !matches!(after, After::Park(_)) && gc_debug_audit_on() {
-        let shared = art.gc_audit_unique();
-        if !shared.is_empty() {
-            let raw = GC_DEBUG_RAW.borrow().escape_ascii().to_string();
-            radixox_lib::rx_eprintln!("radixox_gc_debug : après {raw:.300} : SharedByte partagés : {:?}", &shared[..shared.len().min(5)]);
-            panic!("audit d'unicité");
+    (after, tail)
+}
+
+/// Audit d'unicité du GC (MEMORY_ARCH.md §16.9), après une commande : les arguments sont
+/// empruntés au buffer de réception, l'arbre est seul à tenir ce qu'il garde, à part les
+/// clones en cours d'envoi (segments `Shared` des files de sortie).
+#[cfg(radixox_gc_debug)]
+pub(super) fn gc_debug_audit(art: &mut OxidArt, outs: &Slots<ConnOut>) {
+    if !gc_debug_audit_on() {
+        return;
+    }
+    let mut held: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    for o in outs.iter() {
+        for seg in o.q.iter().flat_map(|q| q.segs.iter()) {
+            if let Seg::Shared(v) = seg {
+                *held.entry(v.as_slice().as_ptr() as usize).or_default() += 1;
+            }
         }
     }
-    after
+    let shared = art.gc_audit_unique_except(&|p| held.get(&(p as usize)).copied().unwrap_or(0));
+    if !shared.is_empty() {
+        let raw = GC_DEBUG_RAW.borrow().escape_ascii().to_string();
+        radixox_lib::rx_eprintln!("radixox_gc_debug : après {raw:.300} : SharedByte partagés : {:?}", &shared[..shared.len().min(5)]);
+        panic!("audit d'unicité");
+    }
 }
 
 /// Commandes qui dépendent du runtime. KEYS et UNLINK s'exécutent encore d'une

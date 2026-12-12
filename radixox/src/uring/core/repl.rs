@@ -921,7 +921,7 @@ impl Core {
                     return Err(fatal(format!("ERR block {}: {}", blk.seq, e.0)));
                 }
                 f.cur = cur;
-                let start = self.outs[s].out.len();
+                let start = self.outs[s].out_pos();
                 reply(self, Frame::Integer(blk.seq as i64));
                 // Réplica avec AOF ou qui chaîne : le bloc reçu, tel quel.
                 if let Some(j) = &mut self.journal {

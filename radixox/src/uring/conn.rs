@@ -159,26 +159,23 @@ pub struct ConnOut {
     pub refs: u8,
     pub recv_armed: bool,
     pub recv_cancelled: bool,
-    /// Réponses en cours d'accumulation.
+    /// Réponses en cours d'accumulation : la fin du flux de sortie, après `segs`.
     pub out: Vec<u8>,
-    /// Tampon en vol (vide : pas de send en vol). Le noyau le lit par pointeur
-    /// jusqu'au CQE : jamais modifié pendant ce temps.
+    /// Position de `out[0]` dans le flux de sortie de la connexion (octets mis en file
+    /// depuis l'ouverture) : les réponses retenues (`holds`) y sont repérées.
+    pub out_at: u64,
+    /// Tampon en vol, chemin d'un seul tampon (vide : pas de send en vol de ce genre).
+    /// Le noyau le lit par pointeur jusqu'au CQE : jamais modifié pendant ce temps. Il
+    /// précède `segs` et `out` dans le flux.
     pub sending: Vec<u8>,
     /// Octets de `sending` déjà envoyés (filet de sécurité si un envoi rend
     /// moins que demandé malgré `MSG_WAITALL`).
     pub sent: usize,
-    /// Grosse réponse d'un job (KEYS), envoyée depuis son tampon sans copie
-    /// dans `out`, avant tout ce que `out` contient (MEMORY_ARCH.md §18.11) :
-    /// tampon, début de la réponse dedans.
-    pub big: Option<(radixox_lib::big_buf::BigBuf, usize)>,
-    /// Le send en vol est celui de `big` (`sent` compte alors dans `big`).
-    pub big_sending: bool,
-    /// Grande valeur d'une réponse (`exec::BIG_REPLY`), envoyée depuis l'arbre sans copie
-    /// **après** tout `out` (qui finit par son en-tête `$len`) ; son `\r\n` final est remis
-    /// dans `out` une fois envoyée. La connexion n'exécute plus rien d'ici là.
-    pub tail: Option<SharedByte>,
-    /// Le send en vol est celui de `tail`.
-    pub tail_sending: bool,
+    /// File de segments scellés (RUNTIME_ARCH.md §6.2 quinquies), entre `sending` et
+    /// `out` dans le flux. Allouée à la demande, rendue dès qu'elle est vide : une
+    /// connexion de petites réponses ne paie qu'un pointeur (`ConnOut` reste sur 4 lignes
+    /// de cache ; en ligne, la file coûtait 3 % de débit, mesuré).
+    pub q: Option<Box<SegQ>>,
     pub send_cancelled: bool,
     /// Aucun envoi depuis le dernier relevé (`out_check`, 100 ms) : au relevé suivant,
     /// si elle n'a toujours rien à faire, ses tampons sont rendus (RUNTIME_ARCH.md
@@ -211,9 +208,9 @@ pub struct ConnOut {
     /// connexion (marque du §7.5) : ce que `WAIT` attend des réplicas.
     pub write_mark: u64,
     /// Réponses retenues jusqu'au fsync qui les couvre (`appendfsync always`,
-    /// DURABILITY_DESIGN.md §7.5) : (début de la réponse dans `out`, marque).
-    /// Rien à partir du premier début retenu ne part (ordre des réponses).
-    pub holds: alloc::collections::VecDeque<(usize, u64)>,
+    /// DURABILITY_DESIGN.md §7.5) : (début de la réponse dans le flux, cf. `out_at`,
+    /// marque). Rien à partir du premier début retenu ne part (ordre des réponses).
+    pub holds: alloc::collections::VecDeque<(u64, u64)>,
     /// Abonnements (canaux + motifs) ; non nul = mode abonné. Les abonnements eux-mêmes
     /// sont dans l'arbre (`ByConn`, ROOTS_DESIGN.md §5.2).
     pub subs: u32,
@@ -235,12 +232,10 @@ impl ConnOut {
             recv_armed: false,
             recv_cancelled: false,
             out: Vec::new(),
+            out_at: 0,
             sending: Vec::new(),
-            big: None,
-            big_sending: false,
-            tail: None,
-            tail_sending: false,
             sent: 0,
+            q: None,
             send_cancelled: false,
             quiet: false,
             // Remplacé à l'accept (`Client::new` consomme un CLIENT ID).
@@ -268,29 +263,223 @@ impl ConnOut {
         self.job_pending || self.aof_wait || self.repl_wait || self.block_wait.is_some()
     }
 
-    /// Octets de sortie en attente : `out`, le send en vol, la grosse réponse.
+    /// Octets de sortie en attente : `out`, le send en vol, les segments, chacun en
+    /// entier (limite par client : un abonné qui ne lit pas tient ses trames vivantes,
+    /// partagées ou pas).
     pub fn pending_out(&self) -> usize {
-        self.out.len() + self.sending.len() + self.big.as_ref().map_or(0, |(b, at)| b.len().saturating_sub(*at))
+        self.out.len() + self.sending.len() + self.segs_len()
     }
 
+    /// Mémoire réellement tenue par la sortie (budget global) : un segment partagé compte
+    /// pour sa part (`len / rc`), une trame Pub/Sub tenue par N abonnés une seule fois en
+    /// tout (RUNTIME_ARCH.md §6.2 quinquies).
+    pub fn pending_out_real(&self) -> usize {
+        let segs = self.q.as_ref().map_or(0, |q| {
+            let all: usize = q
+                .segs
+                .iter()
+                .map(|s| match s {
+                    Seg::Shared(v) => v.len() / v.rc().max(1) as usize,
+                    s => s.bytes().len(),
+                })
+                .sum();
+            all.saturating_sub(q.head_off)
+        });
+        self.out.len() + self.sending.len() + segs
+    }
+
+    /// Octets des segments pas encore envoyés.
+    #[inline]
+    pub fn segs_len(&self) -> usize {
+        self.q.as_ref().map_or(0, |q| q.len)
+    }
+
+    /// Octets de segments du send en vol (0 : aucun).
+    #[inline]
+    pub fn seg_flight(&self) -> usize {
+        self.q.as_ref().map_or(0, |q| q.flight)
+    }
+
+    #[inline]
     pub fn send_in_flight(&self) -> bool {
-        !self.sending.is_empty() || self.big_sending || self.tail_sending
+        !self.sending.is_empty() || self.seg_flight() > 0
     }
 
-    /// Rien à envoyer : ni `out`, ni grosse réponse en attente.
+    /// Rien à envoyer : ni `out`, ni segments en attente.
+    #[inline]
     pub fn nothing_to_send(&self) -> bool {
-        self.out.is_empty() && self.big.is_none() && self.tail.is_none()
+        self.out.is_empty() && self.q.is_none()
     }
 
-    /// Octets de `out` qui peuvent partir : les réponses retenues dont la
-    /// marque est couverte sont libérées. `upto` : offset durable (`None` :
+    /// Position dans le flux de la fin de `out` : où commence la prochaine réponse.
+    #[inline]
+    pub fn out_pos(&self) -> u64 {
+        self.out_at + self.out.len() as u64
+    }
+
+    /// Scelle `out` (s'il n'est pas vide) en segment, puis met `seg` en file après lui.
+    pub fn push_seg(&mut self, seg: Seg) {
+        let n = seg.bytes().len();
+        if n == 0 {
+            return;
+        }
+        self.seal();
+        let q = self.q.get_or_insert_with(Box::default);
+        self.out_at += n as u64;
+        q.len += n;
+        q.segs.push_back(seg);
+    }
+
+    /// `out` devient un segment (le suivant écrit dans un `out` neuf).
+    pub fn seal(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        let v = core::mem::take(&mut self.out);
+        let q = self.q.get_or_insert_with(Box::default);
+        self.out_at += v.len() as u64;
+        q.len += v.len();
+        q.segs.push_back(Seg::Owned(v));
+    }
+
+    /// Grande valeur d'une réponse (`exec::BIG_REPLY`) : `out` finit par son en-tête
+    /// `$len` ; la valeur part de l'arbre sans copie, son `\r\n` suit dans `out`.
+    pub fn push_tail(&mut self, v: SharedByte) {
+        self.push_seg(Seg::Shared(v));
+        self.out.extend_from_slice(b"\r\n");
+    }
+
+    /// Les réponses retenues dont la marque est couverte par `upto` (offset durable)
+    /// sont libérées ; rend la position du flux où l'envoi doit s'arrêter (`u64::MAX` :
     /// rien n'est retenu).
-    pub fn sendable(&mut self, upto: Option<u64>) -> usize {
+    #[inline]
+    pub fn send_limit(&mut self, upto: Option<u64>) -> u64 {
         if let Some(upto) = upto {
             while self.holds.front().is_some_and(|&(_, m)| m <= upto) {
                 self.holds.pop_front();
             }
         }
-        self.holds.front().map_or(self.out.len(), |&(start, _)| start)
+        self.holds.front().map_or(u64::MAX, |&(start, _)| start)
+    }
+
+    /// Prépare le send de la tête de la file jusqu'à la position `limit` du flux (au plus
+    /// [`IOV_MAX`] iovecs, en-tête `msghdr` compris) ; rend les octets couverts (0 : rien
+    /// ne peut partir).
+    pub fn fill_iov(&mut self, limit: u64) -> usize {
+        let at = self.out_at;
+        let Some(q) = self.q.as_deref_mut() else { return 0 };
+        let mut pos = at - q.len as u64;
+        let mut total = 0;
+        let mut off = q.head_off;
+        q.iov.clear();
+        for seg in &q.segs {
+            if q.iov.len() == IOV_MAX || pos >= limit {
+                break;
+            }
+            let b = &seg.bytes()[off..];
+            off = 0;
+            let take = b.len().min((limit - pos).min(usize::MAX as u64) as usize);
+            q.iov.push(IoVec { base: b.as_ptr() as usize, len: take });
+            total += take;
+            pos += take as u64;
+            if take < b.len() {
+                break;
+            }
+        }
+        q.msg = MsgHdr { iov: q.iov.as_ptr() as usize, iovlen: q.iov.len(), ..MsgHdr::default() };
+        q.flight = total;
+        total
+    }
+
+    /// CQE d'un send de segments qui a envoyé `n` octets : les segments finis sont rendus
+    /// (clones relâchés, tampons de job démappés), la file aussi si elle est vide. Rend
+    /// les octets qui restaient du send (envoi partiel).
+    pub fn segs_sent(&mut self, n: usize) -> usize {
+        let q = self.q.as_deref_mut().expect("CQE de segments sans file");
+        let left = q.flight.saturating_sub(n);
+        let mut n = n.min(q.flight);
+        q.flight = 0;
+        q.len -= n;
+        while n > 0 {
+            let seg = q.segs.front().expect("segments envoyés au-delà de la file").bytes().len() - q.head_off;
+            if n < seg {
+                q.head_off += n;
+                break;
+            }
+            n -= seg;
+            q.head_off = 0;
+            q.segs.pop_front();
+        }
+        if q.segs.is_empty() {
+            self.q = None;
+        }
+        left
+    }
+
+    /// Tout ce qui est en file est oublié (fermeture : plus rien en vol).
+    pub fn clear_segs(&mut self) {
+        self.q = None;
+    }
+}
+
+/// File de segments d'une connexion, et l'état de son send en vol.
+#[derive(Default)]
+pub struct SegQ {
+    pub segs: VecDeque<Seg>,
+    /// Octets du segment de tête déjà envoyés.
+    pub head_off: usize,
+    /// Octets pas encore envoyés.
+    pub len: usize,
+    /// Octets du send en vol (0 : pas de send de segments en vol).
+    pub flight: usize,
+    /// iovecs du send en vol (le noyau les lit jusqu'au CQE).
+    pub iov: Vec<IoVec>,
+    /// En-tête du `SENDMSG` en vol (pointe sur `iov`) ; la boîte ne bouge pas.
+    pub msg: MsgHdr,
+}
+
+/// Au plus `UIO_MAXIOV` iovecs par `sendmsg` (au-delà `EINVAL`) : la suite part au CQE.
+pub const IOV_MAX: usize = 1024;
+
+/// `struct iovec`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoVec {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// `struct msghdr` (Linux, 64 bits), sans adresse ni données de contrôle.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MsgHdr {
+    pub name: usize,
+    pub namelen: u32,
+    pub iov: usize,
+    pub iovlen: usize,
+    pub control: usize,
+    pub controllen: usize,
+    pub flags: i32,
+}
+
+/// Segment scellé de la file de sortie (RUNTIME_ARCH.md §6.2 quinquies).
+pub enum Seg {
+    /// Un `out` scellé (avant un segment partagé).
+    Owned(Vec<u8>),
+    /// Valeur de l'arbre ou trame Pub/Sub, tenue par clone jusqu'à son envoi : le GC
+    /// recopie ce qu'il trouve partagé (MEMORY_ARCH.md §8.4), ces octets ne bougent pas.
+    Shared(SharedByte),
+    /// Grosse réponse d'un job (KEYS, LRANGE…) : tampon, début de la réponse dedans
+    /// (MEMORY_ARCH.md §18.11).
+    Big(radixox_lib::big_buf::BigBuf, usize),
+}
+
+impl Seg {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Seg::Owned(v) => v,
+            Seg::Shared(v) => v.as_slice(),
+            Seg::Big(b, at) => &b.as_slice()[*at..],
+        }
     }
 }

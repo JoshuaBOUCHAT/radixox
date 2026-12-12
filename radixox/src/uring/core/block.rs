@@ -248,7 +248,7 @@ impl Serve<'_> {
         let s = w.slot as usize;
         let o = &mut self.outs[s];
         o.block_wait = None;
-        let start = o.out.len();
+        let start = o.out_pos();
         write(&mut o.out);
         if let Some(j) = self.journal.as_deref() {
             let mark = j.end_mark();

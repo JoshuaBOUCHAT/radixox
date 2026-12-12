@@ -277,6 +277,12 @@ impl OxidArt {
     /// Audit d'unicité (MEMORY_ARCH.md §15, §16.9) : hors save, chaque `SharedByte` de
     /// l'arbre a `rc == 1`. Rend ceux qui ne l'ont pas (slab, octets, rc), pour le message.
     pub fn gc_audit_unique(&mut self) -> Vec<(&'static str, Vec<u8>, u32)> {
+        self.gc_audit_unique_except(&|_| 0)
+    }
+
+    /// Comme [`Self::gc_audit_unique`], en tolérant `held(octets)` détenteurs de plus
+    /// hors de l'arbre (clones en cours d'envoi dans les files de sortie du serveur).
+    pub fn gc_audit_unique_except(&mut self, held: &dyn Fn(*const u8) -> u32) -> Vec<(&'static str, Vec<u8>, u32)> {
         let mut shared = Vec::new();
         // Les images d'une save tiennent des clones, encore après `end_save` tant que
         // `drain_deferred` n'a pas vidé leurs feuilles : partage légitime, temporaire.
@@ -289,7 +295,7 @@ impl OxidArt {
         let valart_saving = !alone || valart().is_saving();
         let check = |slab: &'static str| {
             move |sb: &mut SharedByte| {
-                if sb.rc() != 1 {
+                if sb.rc() != 1 + held(sb.as_slice().as_ptr()) {
                     Some((slab, sb.to_vec(), sb.rc()))
                 } else {
                     None

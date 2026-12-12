@@ -601,8 +601,8 @@ impl Exec<'_> {
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
             journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, raw, self.art.now);
         }
-        if tail.is_some() {
-            o.tail = tail;
+        if let Some(v) = tail {
+            o.push_tail(v);
         }
         if output_full(o, self.cfg) {
             out.park_stops.push((slot, end.unwrap_or(0)));
@@ -649,10 +649,10 @@ impl Exec<'_> {
         };
         let range = matches!(cmd, Cmd::LRange { .. } | Cmd::ZRange { .. });
         let before = o.out.len();
-        let mut after = if let Some((_, _, vals)) = &hand_off {
+        let (mut after, tail) = if let Some((_, _, vals)) = &hand_off {
             // longueur après le push, avant le service (comme Redis)
             extend_encode(&mut o.out, &Frame::Integer(vals.len() as i64));
-            After::Continue
+            (After::Continue, None)
         } else {
             run_cmd(cmd, self.art, o, gate.job_budget)
         };
@@ -668,8 +668,16 @@ impl Exec<'_> {
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
             journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, raw, self.art.now);
         }
+        if let Some(v) = tail {
+            o.push_tail(v);
+        }
         if cont && output_full(o, self.cfg) {
             out.park_stops.push((slot, end.unwrap_or(0)));
+        }
+        // Pas si un job est parqué : il peut tenir des clones entre deux tranches.
+        #[cfg(radixox_gc_debug)]
+        if !matches!(out.afters.last(), Some((_, After::Park(_)))) {
+            super::gc_debug_audit(self.art, self.outs);
         }
         if let Some(key) = produced {
             let mut sv = block::Serve {
@@ -772,9 +780,9 @@ fn park_deferred_range(o: &mut ConnOut, slot: Slot, before: usize, end: Option<u
     true
 }
 
-/// Plafond de sortie, ou grande valeur à envoyer après `out` : les frames suivantes de
-/// la connexion attendent.
+/// Plafond de sortie (`out` et segments en file) : les frames suivantes de la connexion
+/// attendent.
 #[inline]
 fn output_full(o: &ConnOut, cfg: &Config) -> bool {
-    o.tail.is_some() || o.out.len() >= cfg.out_backpressure
+    o.out.len() + o.segs_len() >= cfg.out_backpressure
 }
