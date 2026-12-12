@@ -40,7 +40,7 @@ use crate::exec::{Executed, execute_into, resp_ok};
 use crate::tsc;
 
 use super::bufs::{Bid, BufPool};
-use super::conn::{ConnIn, ConnOut, IoVec, Mode, MsgHdr, Seg, Slots, Span};
+use super::conn::{COPY_MAX, ConnIn, ConnOut, IoVec, Mode, MsgHdr, Seg, Slots, Span};
 
 mod block;
 mod repl;
@@ -564,9 +564,9 @@ enum After {
 const PUBSUB_HARD: usize = 32 << 20;
 const PUBSUB_SOFT: usize = 8 << 20;
 const PUBSUB_SOFT_FOR: Duration = Duration::from_secs(60);
-/// Trame Pub/Sub partagée entre abonnés (pas copiée) à partir de cette taille. Provisoire :
-/// le seuil iovec est à mesurer (RUNTIME_ARCH.md §6.2 quinquies, questions ouvertes).
-const SHARE_MIN: usize = 4 << 10;
+/// Abonné en retard au-delà de tant d'octets en attente : il reçoit une référence aux
+/// trames suivantes au lieu d'une copie.
+const LAG_SHARE: usize = 64 << 10;
 
 fn bulk(out: &mut Vec<u8>, b: &[u8]) {
     radixox_lib::shared_frame::encode_bulk(out, b);
@@ -577,10 +577,11 @@ fn bulk(out: &mut Vec<u8>, b: &[u8]) {
 /// abonnés au-delà de leurs limites de sortie sont notés dans `over` (fermés après le
 /// parcours : aucun retrait pendant qu'on lit la liste).
 fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list: &[u64], msg: &[u8], over: &mut Window<Slot>) -> usize {
-    // Trame assez grosse : construite une fois, chaque abonné en tient un clone dans sa
-    // file de segments (envoyée par iovec, sans copie ; RUNTIME_ARCH.md §6.2 quinquies).
-    // Petite : copiée dans `out`, moins chère qu'un iovec de plus.
-    let shared = (msg.len() >= SHARE_MIN).then(|| SharedByte::from_slice(msg));
+    // Trame construite une fois, chaque abonné en tient un clone dans sa file de segments
+    // (RUNTIME_ARCH.md §6.2 quinquies) : un abonné en retard ne tient que des références.
+    // À l'envoi, les petites sont recopiées d'un bloc (`flatten_head`), les grosses
+    // partent par iovec.
+    let mut frame: Option<SharedByte> = None;
     let mut sent = 0;
     for &e in list {
         let (slot, epoch) = ((e >> 32) as Slot, e as u32);
@@ -588,9 +589,13 @@ fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list:
         if o.epoch != epoch || !matches!(o.mode, Mode::Normal | Mode::Closing) {
             continue;
         }
-        match &shared {
-            Some(v) => o.push_seg(Seg::Shared(v.clone())),
-            None => o.out.extend_from_slice(msg),
+        if msg.len() < COPY_MAX && o.pending_out() < LAG_SHARE {
+            // petite trame, abonné qui suit : copie dans `out`, part d'un bloc
+            o.out.extend_from_slice(msg);
+        } else {
+            // grosse trame (iovec) ou abonné en retard : une référence à la trame,
+            // construite au premier qui en a besoin
+            o.push_seg(Seg::Shared(frame.get_or_insert_with(|| SharedByte::from_slice(msg)).clone()));
         }
         sent += 1;
         // limites de l'abonné : tout ce qu'il tient, partagé ou pas
@@ -3241,11 +3246,20 @@ impl Core {
         let o = &mut self.outs[slot as usize];
         debug_assert!(!o.send_in_flight());
         let limit = o.send_limit(upto);
-        if o.q.is_some() {
-            // Segments en file : `out` les suit, scellé à son tour ; un seul envoi
-            // (RUNTIME_ARCH.md §6.2 quinquies).
+        if o.has_segs() {
+            // Segments en file : `out` les suit, scellé à son tour (RUNTIME_ARCH.md §6.2
+            // quinquies). Petits segments de tête : aplatis en un tampon contigu ; gros :
+            // iovecs.
             o.seal();
-            self.send_segs(slot, limit);
+            if o.flatten_head(limit, super::conn::FLAT_MAX) == 0 {
+                self.send_segs(slot, limit);
+                return;
+            }
+            o.sent = 0;
+            o.send_cancelled = false;
+            o.quiet = false;
+            o.refs += 1;
+            self.ops.push(Op::Send { slot });
             return;
         }
         // Chemin d'un seul tampon : `out` part tel quel (jusqu'à la première réponse
@@ -3469,7 +3483,6 @@ impl Core {
             assert!(o.sent <= o.sending.len());
             assert!(o.sending.is_empty() || o.seg_flight() == 0, "slot {s} : deux sends en vol");
             if let Some(q) = o.q.as_deref() {
-                assert!(!q.segs.is_empty(), "slot {s} : file vide gardée");
                 assert!(q.flight <= q.len, "slot {s} : send de segments au-delà de la file");
                 assert_eq!(q.segs.iter().map(|g| g.bytes().len()).sum::<usize>() - q.head_off, q.len, "slot {s} : longueur de la file");
             }

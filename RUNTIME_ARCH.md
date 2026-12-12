@@ -929,9 +929,12 @@ vraie carte.
 - Grande valeur (`push_tail`) : plus d'arrêt de la connexion jusqu'à son envoi, seulement
   le plafond de sortie (`out` + segments ≥ 2 Mio) ; mise en file **après** le journal, qui
   lit la réponse dans `out` (`run_cmd` la rend à l'appelant).
-- Pub/Sub : trame ≥ `SHARE_MIN` (4 Kio, provisoire) construite une fois, un clone par
-  abonné ; plus petite, copiée dans `out` comme avant. Limites des abonnés sur
-  `pending_out` (segments en entier).
+- Pub/Sub : **règle hybride** (2026-12-12, mesures ci-dessous) — petite trame (< `COPY_MAX`,
+  4 Kio) vers un abonné qui suit (< `LAG_SHARE`, 64 Kio en attente) : copiée dans `out` ;
+  grosse trame, ou abonné en retard : clone d'une trame construite une fois par publication.
+  À l'envoi, les petits segments de tête sont **aplatis** dans `sending` (≤ `FLAT_MAX`,
+  1 Mio) et relâchés aussitôt (`flatten_head`) ; les gros partent par iovec. Limites des
+  abonnés sur `pending_out` (segments en entier).
 - Faux noyau et bench : `Op::SendMsg` (iovecs vérifiés : `msghdr` à jour, ≤ `IOV_MAX`).
   Audit d'unicité du GC (`radixox_gc_debug`) : tolère les clones tenus par les files.
 - Tests : `pubsub_big_frames_are_shared_not_copied` (3 abonnés bloqués, 1 500 trames de
@@ -946,6 +949,41 @@ vraie carte.
   | aef023e (tampons rendus au repos) | 210 k | 250 k | 18,2 ms | 69 Mo |
   | file de segments | **455 k** | **620 k** | **7,5 ms** | **13 Mo** |
   | Valkey 9 (même passage) | 287 k | 452 k | 13,7 ms | 28 Mo |
+
+**Pub/Sub : copie, partage, hybride (mesures du 2026-12-12, 1 cœur, loopback, médianes).**
+
+Profil fanout-100 (`perf`, symboles noyau) : copier 128 o par iovec coûte ~5× plus cher au
+noyau qu'un tampon contigu (`_copy_from_iter`, branche iovec 21,5 % contre 4 %) — le partage
+seul (tout en iovecs) perd sur les abonnés rapides ; il ne paie que pour les trames qui
+**restent** en file (abonnés en retard).
+
+| livraisons/s · RSS | Valkey 9 | copie < 4 Kio | tout partagé | partagé + aplati | **hybride** |
+|---|---|---|---|---|---|
+| fanout-100 (128 o) | 6,9 M · 25 Mo | 17,3 M · 15 | 11,9 M · 13 | 15,2 M · 18 | **17,2 M · 15** |
+| fanout-1000 | 5,6 M · 61 | 11,8 M · 39 | 11,0 M · 21 | 11,1 M · 75 | **11,7 M · 39** |
+| fanout-5000 | 4,7 M · 227 | 10,5 M · 147 | 9,1 M · 58 | 8,8 M · 328 | **10,5 M · 147** |
+| slow (10 lents / 50, 1 Kio) | 2,1 M · 1 502 | 4,9 M · 420 | 5,3 M · 91 | 4,9 M · 96 | **4,9 M · 97** |
+| big (16 Kio, 200) | 287 k · 28 | 454 k · 13 | 410 k · 13 | 451 k · 13 | **439 k · 13** |
+
+- CPU par livraison (hybride / Valkey) : user 6–43 ns contre 85–269 ns ; noyau 32–45 ns
+  contre 40–56 ns (fanout), 111 contre 329 ns (slow). RadixOx : 70–97 % du CPU dans le noyau
+  (copie vers les sockets, `prep_new_page`, ~3 % de pare-feu sur le loopback).
+- fanout-5000 : les 147 Mo sont les **copies en vol** (un envoi d'~20 Kio par abonné tenu
+  jusqu'à `MSG_WAITALL`), pas la capacité gardée : plafonner le tampon chaud des abonnés
+  (0/4/16 Kio) ne gagne rien et coûte jusqu'à 15 % ; baisser `LAG_SHARE` (16/4 Kio) non
+  plus (155–178 Mo).
+- **Seuil de fan-out (≥ 1 000 abonnés → iovecs, jamais copiées) : essayé, retiré.** Isolé,
+  fanout-5000 147 → 58 Mo pour −12 % ; sur une charge mélangée (5 000 + 100 × 20 + 50 dont
+  10 lents, simultanés), −8 % sur le gros canal et **le même RSS** (95 Mo ; Valkey 412).
+- 3 cœurs (`RADIXOX_SEND_ASYNC=1`, 2 workers io-wq) contre Valkey `io-threads 3` : fanout
+  38,6 / 23,8 / 20,3 M (Valkey 8,1 / 6,5 / 5,4), slow 12,5 M (4,1), big 902 k (420) ; RadixOx
+  ×1,7–2,5 de 1 à 3 cœurs, Valkey ×1,1–1,4 (sauf slow ×2,5). fanout-5000 à 3 cœurs : RSS
+  280 Mo (Valkey 222). Un passage, client sur 6 CPU logiques : gains de RadixOx minorés.
+- **Plafond à 3 cœurs : le thread métier** (fanout-1000 : 97 % ; workers 52 %). Il y coûte
+  40 ns user par livraison contre 18 à 1 cœur alors qu'il n'envoie plus : défauts de cache
+  entre cœurs soupçonnés (tampons et `rc` écrits ici, lus par les workers, libérés ici).
+  **À faire** : `perf` du thread métier seul à 3 cœurs ; ~+50 % de plafond si l'écart se
+  récupère.
 
 **Tranché le 2026-12-12 (utilisateur)** : `SEND` pour un seul morceau, `SENDMSG` dès qu'il
 y en a plus d'un ; au plus 1024 iovecs par envoi (`UIO_MAXIOV`, imposé par le noyau : au-delà

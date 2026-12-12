@@ -885,6 +885,54 @@ fn pubsub_small_big_and_replies_keep_order() {
     }
 }
 
+/// Abonné en retard (plus de `LAG_SHARE` en attente) : les petites trames suivantes ne
+/// sont plus copiées mais tenues en références ; à l'envoi, aplaties d'un bloc
+/// (`flatten_head`), dans l'ordre, mêlées à ses réponses. Les abonnés qui suivent
+/// continuent de les recevoir copiées.
+#[test]
+fn pubsub_lagging_subscriber_holds_references() {
+    let mut f = Fake::new(Config { max_conn: 16, ..Config::default() });
+    let subs: Vec<_> = (0..4).map(|_| f.connect()).collect();
+    for &s in &subs {
+        f.send(s, b"SUBSCRIBE m\r\n");
+    }
+    f.settle();
+    for &s in &subs {
+        f.take(s);
+    }
+    let stalled = subs[1];
+    f.peers.get_mut(&stalled).unwrap().stalled = true;
+    let publ = f.connect();
+    let mut want = String::new();
+    const N: usize = 4000;
+    for i in 0..N {
+        let p = format!("small-{i:05}");
+        f.send(publ, format!("PUBLISH m {p}\r\n").as_bytes());
+        want += &message_frame("m", &p);
+        if i == 3000 {
+            f.settle();
+            f.send(stalled, b"PING\r\n");
+            f.settle();
+            want += "*2\r\n$4\r\npong\r\n$0\r\n\r\n";
+        }
+        if i % 200 == 199 {
+            f.settle();
+        }
+    }
+    f.settle();
+    assert_eq!(f.take(publ), ":4\r\n".repeat(N));
+    let frame = message_frame("m", "small-00000").len();
+    // copié jusqu'au seuil de retard, références au-delà
+    let copied = f.core.copied_out_of(stalled);
+    assert!(copied < (64 << 10) + 2 * frame, "abonné en retard : {copied} o recopiés");
+    assert!(f.core.pending_out_of(stalled) >= (N - 1) * frame, "tout est en attente");
+    unstall(&mut f, stalled);
+    assert!(f.take(stalled) == want, "abonné en retard : ordre du flux");
+    assert_eq!(f.core.pending_out_of(stalled), 0);
+    let fast: String = (0..N).map(|i| message_frame("m", &format!("small-{i:05}"))).collect();
+    assert!(f.take(subs[0]) == fast, "abonné rapide");
+}
+
 /// Pub/Sub : abonnement, publication (compte des abonnés atteints), mode
 /// abonné (seules les commandes Pub/Sub, PING et QUIT), désabonnement total
 /// puis retour au mode normal.

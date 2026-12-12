@@ -305,10 +305,16 @@ impl ConnOut {
         !self.sending.is_empty() || self.seg_flight() > 0
     }
 
+    /// Des segments attendent.
+    #[inline]
+    pub fn has_segs(&self) -> bool {
+        self.q.as_ref().is_some_and(|q| !q.segs.is_empty())
+    }
+
     /// Rien à envoyer : ni `out`, ni segments en attente.
     #[inline]
     pub fn nothing_to_send(&self) -> bool {
-        self.out.is_empty() && self.q.is_none()
+        self.out.is_empty() && !self.has_segs()
     }
 
     /// Position dans le flux de la fin de `out` : où commence la prochaine réponse.
@@ -362,6 +368,56 @@ impl ConnOut {
         self.holds.front().map_or(u64::MAX, |&(start, _)| start)
     }
 
+    /// Aplatit la tête de la file dans `sending` (vide : pas de send en vol), jusqu'à la
+    /// position `limit` du flux et `max` octets : un `out` scellé en tête y passe sans
+    /// copie, les petits segments suivants (< [`COPY_MAX`]) y sont recopiés et relâchés
+    /// aussitôt. Rend les octets mis dans `sending` (0 : la tête est un gros segment).
+    ///
+    /// Le noyau copie un iovec de 128 o cinq fois plus cher qu'un tampon contigu
+    /// (`_copy_from_iter`, profil fanout-100 du 2026-12-12) : les petites trames partagées
+    /// partent copiées, seules les grosses restent des iovecs.
+    pub fn flatten_head(&mut self, limit: u64, max: usize) -> usize {
+        debug_assert!(self.sending.is_empty());
+        let at = self.out_at;
+        let Some(q) = self.q.as_deref_mut() else { return 0 };
+        let mut pos = at - q.len as u64;
+        let mut n = 0;
+        while let Some(seg) = q.segs.front() {
+            if pos >= limit {
+                break;
+            }
+            let len = seg.bytes().len() - q.head_off;
+            let take = len.min((limit - pos).min(usize::MAX as u64) as usize);
+            let movable = n == 0 && q.head_off == 0 && take == len && matches!(seg, Seg::Owned(_));
+            if movable {
+                let Some(Seg::Owned(v)) = q.segs.pop_front() else { unreachable!() };
+                // le tampon chaud vide de `sending` repasse à `out` s'il n'en a plus
+                let old = core::mem::replace(&mut self.sending, v);
+                if self.out.capacity() == 0 {
+                    self.out = old;
+                }
+            } else {
+                if len >= COPY_MAX || n + take > max {
+                    break;
+                }
+                self.sending.extend_from_slice(&seg.bytes()[q.head_off..q.head_off + take]);
+                if take == len {
+                    q.segs.pop_front();
+                    q.head_off = 0;
+                } else {
+                    q.head_off += take;
+                }
+            }
+            q.len -= take;
+            n += take;
+            pos += take as u64;
+            if take < len {
+                break;
+            }
+        }
+        n
+    }
+
     /// Prépare le send de la tête de la file jusqu'à la position `limit` du flux (au plus
     /// [`IOV_MAX`] iovecs, en-tête `msghdr` compris) ; rend les octets couverts (0 : rien
     /// ne peut partir).
@@ -410,6 +466,7 @@ impl ConnOut {
             q.head_off = 0;
             q.segs.pop_front();
         }
+        // Vide : rendue (gardée, la file de 5 000 abonnés pesait 310 Mo au lieu de 58).
         if q.segs.is_empty() {
             self.q = None;
         }
@@ -437,6 +494,15 @@ pub struct SegQ {
     /// En-tête du `SENDMSG` en vol (pointe sur `iov`) ; la boîte ne bouge pas.
     pub msg: MsgHdr,
 }
+
+/// Segment recopié à l'envoi en dessous de cette taille, iovec au-delà (provisoire : à
+/// mesurer, RUNTIME_ARCH.md §6.2 quinquies).
+pub const COPY_MAX: usize = 4 << 10;
+
+/// Au plus tant d'octets aplatis par envoi : assez pour qu'un abonné rapide vide son
+/// retard d'un coup (à 64 Kio, plafonné par l'aller-retour, il décrochait), assez peu pour
+/// qu'un abonné bloqué n'épingle pas une copie de toute sa file.
+pub const FLAT_MAX: usize = 1 << 20;
 
 /// Au plus `UIO_MAXIOV` iovecs par `sendmsg` (au-delà `EINVAL`) : la suite part au CQE.
 pub const IOV_MAX: usize = 1024;
