@@ -38,11 +38,14 @@ impl<F: FnMut(&mut SharedByte)> GcVisitor for F {
 /// Visiteur de la passe : relocalise tout ce qui est dans un bloc marqué.
 struct Relocate {
     moved: usize,
+    /// Recopier aussi les `SharedByte` tenus ailleurs (`rc > 1`) : hors save seulement
+    /// (MEMORY_ARCH.md §8.4).
+    copy_shared: bool,
 }
 
 impl GcVisitor for Relocate {
     fn bytes(&mut self, sb: &mut SharedByte) {
-        self.moved += sb.gc_relocate();
+        self.moved += sb.gc_relocate(self.copy_shared);
     }
     fn path(&mut self, p: &mut CompactPath) {
         self.moved += p.gc_relocate();
@@ -94,7 +97,12 @@ impl GcPass {
         /// froids ≈ 10 µs).
         const CHUNK: u32 = 64;
         let t0 = radixox_lib::sys::Instant::now();
-        let mut v = Relocate { moved: 0 };
+        // Par tranche : une save peut démarrer ou finir entre deux. Ses images tiennent des
+        // clones, encore après `end_save` tant que `leftover` n'est pas vidé : recopier ce
+        // qu'elles tiennent doublerait la mémoire des blocs marqués pendant toute la save.
+        // Ce n'est qu'une question de mémoire : recopier resterait correct.
+        let copy_shared = !art.save_busy() && art.save.leftover.is_empty();
+        let mut v = Relocate { moved: 0, copy_shared };
         let mut slots = 0;
         while slots < max_slots && v.moved < max_bytes && (slots == 0 || t0.elapsed() < max_time) {
             let n = CHUNK.min(max_slots - slots);

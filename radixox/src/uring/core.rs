@@ -3038,9 +3038,10 @@ impl Core {
             && let (Some(r), Some((_, s0)), Some(s1)) = (r, self.gc.started.take(), pool::gc_stats())
         {
             radixox_lib::rx_eprintln!(
-                "[gc] fin : {} évacués ({} o), {} épinglés, {} Kio de blocs rendus, {} restent marqués, {} démarqués, {} ms",
+                "[gc] fin : {} évacués ({} o), {} partagés recopiés, {} épinglés, {} Kio de blocs rendus, {} restent marqués, {} démarqués, {} ms",
                 s1.evacuated_objects - s0.evacuated_objects,
                 s1.evacuated_bytes - s0.evacuated_bytes,
+                s1.copied_shared - s0.copied_shared,
                 s1.pinned - s0.pinned,
                 r.freed_bytes >> 10,
                 r.still_marked,

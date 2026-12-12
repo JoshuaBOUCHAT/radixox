@@ -377,15 +377,40 @@ Ce qui rend la réserve moins chère :
 - ce sont les mêmes blocs que la page d'avance préparée hors du chemin chaud (§3) ;
 - elle est dans le budget de `maxmemory` (§10.3).
 
-### 8.4 Objets épinglés (rc > 1)
+### 8.4 Objets tenus ailleurs (rc > 1) : recopiés, l'ancien rendu au dernier `drop`
 
-Un `SharedByte` tenu ailleurs (réponse en vol, Pub/Sub, commande en cours) ne peut pas être
-déplacé. Heuristique : on garde l'**index du nœud et de l'entrée** (instable), puis plus
-tard on vérifie que le slot est vivant (`is_occupied` de hislab) et que l'entrée contient
-**exactement le même pointeur**. C'est sûr parce qu'**on n'alloue jamais dans un bloc
-marquée** : une adresse égale désigne forcément le même objet (pas d'ABA). Si la
-vérification échoue (recompression, nœud compacté), la passe suivante le rattrape. Coût :
-un accès au nœud par objet épinglé, sans copie de clé ni descente.
+**Décision du 2026-12-12** (idée de l'utilisateur ; remplace l'épinglage avec index du
+nœud et vérification du pointeur à la relecture, jamais implémenté). Un `SharedByte` d'un
+bloc marqué tenu ailleurs (réponse en vol, Pub/Sub, commande en cours, futur `SEND_ZC`)
+est **recopié quand même** : l'arbre prend la copie (`rc == 1`, octet rc réécrit, la case
+de la table de débordement §10.2 ter reste à l'ancien), l'ancien objet perd un détenteur
+(n → n − 1) et garde les autres. Quand le dernier le lâche, rc tombe à 0, le compteur du
+bloc baisse et `release_block` rend le bloc marqué qui se vide, même hors passe
+(`freed_in_pass`). Code : `SharedByte::gc_relocate(copy_shared)`, compteur
+`gc_copied_shared`.
+
+Correct parce que :
+- les octets d'un objet partagé ne changent jamais (`overwrite_from`, `to_uppercase`
+  exigent `rc == 1` ; `clone_overflow` s'appuie déjà dessus pour copier quand la table
+  est pleine) : l'ancien et la copie restent identiques ;
+- tout détenteur hors de l'arbre tient un rc (§8.5) : personne ne lit l'ancienne adresse
+  sans le compter ;
+- aucun code ne compare l'adresse d'un clone tenu à celle de l'arbre (pas de `ptr_eq`) ;
+- mono-thread : rien ne bouge entre la lecture de rc et la copie.
+
+Ce que ça donne : les **clés chaudes** (presque toujours en vol sous pipeline) et les
+valeurs gardées longtemps par une sortie zéro copie ne retiennent plus leur bloc à chaque
+passe. Le prix : la copie, et les deux exemplaires coexistent tant que l'ancien est tenu
+(borné par les budgets de sortie). Prérequis : l'**unicité dans l'arbre** (§15). Un
+`rc > 1` venu d'un second emplacement de l'arbre (bug d'unicité) serait dédoublé au lieu
+d'être épinglé ; `gc_audit_unique` le détecte dans les tests.
+
+**Exception : pendant une save** (`save_busy()`, ou feuilles d'images pas encore vidées
+après `end_save`), l'objet reste **épinglé** (`gc_pinned`) : les images tiennent un clone
+de tout ce qu'elles capturent jusqu'à la fin, recopier doublerait la mémoire des blocs
+marqués pendant toute la save. Ce n'est qu'une question de mémoire : recopier resterait
+correct. Testé par tranche (une save peut démarrer entre deux). Les listes différées
+ZSet/List vidées après la fin de la save ne sont pas attendues (cas rare, correct).
 
 ### 8.5 Interdits
 
@@ -399,7 +424,7 @@ un accès au nœud par objet épinglé, sans copie de clé ni descente.
      save à sa nouvelle adresse, avec les mêmes octets ;
   2. entre deux tranches, la save ne tient aucun pointeur brut (SAVE_DESIGN I5 :
      `own_pending` clone avant toute pause) et les images oxidart tiennent un clone : tout
-     ce que la save garde a rc > 1, donc est épinglé (§8.4) ;
+     ce que la save garde a rc > 1, donc est épinglé pendant la save (exception de §8.4) ;
   3. **valart est sauté pendant une save** : ses images sont des copies bit à bit **sans
      refcount** (SAVE_DESIGN §2.A), une valeur à rc == 1 peut donc être lue par une image ;
      la déplacer et libérer l'ancienne adresse serait une lecture de mémoire libérée.
@@ -1124,8 +1149,8 @@ Dans la v1 :
   le tag dit quels mots sont des `SharedByte` (valeur du nœud, feuilles inline, champs et
   membres valart). C'est l'API à poser en premier : un énumérateur d'emplacements
   `&mut SharedByte` par plage de slots, dans oxidart et valart ;
-- **épinglés** : la règle d'unicité (§6) dit qu'un `SharedByte` de l'arbre a rc == 1 ;
-  rc > 1 → épinglé (§8.4). Pas de comptage d'occurrences dans une même structure : si un
+- **tenus ailleurs** : la règle d'unicité (§6) dit qu'un `SharedByte` de l'arbre a rc == 1 ;
+  rc > 1 → recopié, épinglé seulement pendant une save (§8.4). Pas de comptage d'occurrences dans une même structure : si un
   cas de double emplacement apparaît, on le corrige par une copie profonde ;
 - **interrupteur `--cfg`** sur le modèle de `radixox_sysalloc` pour revenir à mimalloc
   (comparaisons, ASan) ;
@@ -1369,7 +1394,9 @@ courant : `top` recule, §16.4).
 
 1. EXTERNE → rien. Adresse hors plage → rien.
 2. `marked` faux pour son bloc → rien.
-3. `rc != 1` → épinglé : `gc_pinned += 1`, rien.
+3. `rc != 1` et save en cours → épinglé : `gc_pinned += 1`, rien. Hors save : recopié
+   comme en 4, octet rc de la copie mis à 1, `gc_copied_shared += 1` ; le `drop` fait
+   n → n − 1 et l'ancien est rendu au dernier détenteur (§8.4, 2026-12-12).
 4. Sinon : `new = alloc_survivor(emplacement)`, copie de l'en-tête et des données,
    `let old = mem::replace(sb, new); drop(old);` (le `drop` fait tomber rc à 0 et libère
    l'ancien emplacement par le chemin normal). `gc_evacuated_objects/bytes += …`.
@@ -1450,7 +1477,7 @@ capture (accès sans barrière) ; valart sauté ; compactage HiSlab inexistant e
 `mem_pool_sync_faults`, `mem_pool_range_full`, `mem_external_bytes`,
 `mem_external_objects`, `mem_external_bg_thread`, `gc_enabled`, `gc_running`,
 `gc_passes`, `gc_evacuated_objects`, `gc_evacuated_bytes`, `gc_pinned`,
-`gc_unmarked_blocks`, `gc_fresh_pages`, `gc_last_pass_ms`, `gc_reserve_bytes`.
+`gc_copied_shared`, `gc_unmarked_blocks`, `gc_fresh_pages`, `gc_last_pass_ms`, `gc_reserve_bytes`.
 
 ### 16.9 `SharedByte` vivant hors de l'arbre
 

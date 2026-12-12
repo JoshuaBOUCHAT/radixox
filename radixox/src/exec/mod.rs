@@ -611,7 +611,7 @@ pub fn info_memory(out: &mut String, gc_enabled: bool, gc_running: bool, gc_max_
         let _ = write!(
             out,
             "gc_enabled:{}\r\ngc_running:{}\r\ngc_passes:{}\r\ngc_evacuated_objects:{}\r\n\
-             gc_evacuated_bytes:{}\r\ngc_pinned:{}\r\ngc_unmarked_blocks:{}\r\ngc_fresh_pages:{}\r\n\
+             gc_evacuated_bytes:{}\r\ngc_pinned:{}\r\ngc_copied_shared:{}\r\ngc_unmarked_blocks:{}\r\ngc_fresh_pages:{}\r\n\
              gc_last_pass_ms:{}\r\ngc_marked_blocks:{}\r\ngc_reserve_bytes:{reserve}\r\n\
              gc_max_slice_us:{gc_max_slice_us}\r\n",
             gc_enabled as u8,
@@ -620,6 +620,7 @@ pub fn info_memory(out: &mut String, gc_enabled: bool, gc_running: bool, gc_max_
             g.evacuated_objects,
             g.evacuated_bytes,
             g.pinned,
+            g.copied_shared,
             g.unmarked_blocks,
             g.fresh_pages,
             g.last_pass_ms,

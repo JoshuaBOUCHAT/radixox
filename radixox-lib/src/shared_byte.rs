@@ -139,12 +139,18 @@ impl SharedByte {
         true
     }
 
-    /// GC (MEMORY_ARCH.md §16.6) : un objet d'un bloc marqué est recopié au curseur des
-    /// survivants et l'ancien emplacement rendu. Tenu ailleurs (`rc > 1`) : épinglé,
-    /// laissé en place. À n'appeler que sur un emplacement que l'arbre est seul à voir
-    /// (énumérateurs du GC) : `self` est réécrit vers les mêmes octets.
+    /// GC (MEMORY_ARCH.md §16.6, §8.4) : un objet d'un bloc marqué est recopié au curseur
+    /// des survivants et l'ancien emplacement rendu. Tenu ailleurs (`rc > 1`) : recopié
+    /// aussi si `copy_shared`, la copie (`rc == 1`) va à l'arbre et l'ancien objet garde
+    /// les autres détenteurs ; son bloc est rendu quand le dernier le lâche. Correct parce
+    /// que les octets d'un objet partagé ne changent jamais (`overwrite_from` et
+    /// `to_uppercase` exigent `rc == 1`) et que tout détenteur hors de l'arbre tient un rc
+    /// (§8.5). Sans `copy_shared` (save en cours : ses images tiennent des clones jusqu'au
+    /// bout, la copie doublerait la mémoire), épinglé, laissé en place.
+    /// À n'appeler que sur un emplacement que l'arbre est seul à voir (énumérateurs du GC) :
+    /// `self` est réécrit vers les mêmes octets.
     /// Rend les octets recopiés (0 : rien à faire, épinglé, ou plage pleine).
-    pub fn gc_relocate(&mut self) -> usize {
+    pub fn gc_relocate(&mut self, copy_shared: bool) -> usize {
         #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
         {
             // L'adresse d'abord : la plupart des objets ne sont pas dans un bloc marqué,
@@ -154,7 +160,8 @@ impl SharedByte {
             if !crate::pool::is_marked(base as usize) || self.is_external() {
                 return 0;
             }
-            if self.rc() != 1 {
+            let shared = self.rc() != 1;
+            if shared && !copy_shared {
                 crate::pool::note_pinned();
                 return 0;
             }
@@ -166,14 +173,24 @@ impl SharedByte {
             unsafe {
                 core::ptr::copy_nonoverlapping(base, new, size);
                 let moved = Self { ptr: NonNull::new_unchecked(new.add(Self::SHORT_HEADER)) };
-                // rc 1 → 0 : l'ancien emplacement est rendu par le chemin normal.
+                // L'octet rc recopié peut valoir n > 1, ou désigner une case de la table de
+                // débordement : la copie n'a qu'un détenteur, l'arbre. `lfu` suit.
+                *moved.rc_ptr() = 1;
+                // rc n → n − 1 : à 1, rendu par le chemin normal ; au-delà, les autres
+                // détenteurs gardent l'ancien objet, rendu au dernier `drop`.
                 drop(core::mem::replace(self, moved));
+            }
+            if shared {
+                crate::pool::note_copied_shared();
             }
             crate::pool::note_evacuated(size);
             size
         }
         #[cfg(any(radixox_nopool, radixox_sysalloc))]
-        0
+        {
+            let _ = copy_shared;
+            0
+        }
     }
 
     /// Emplacement dans le pool (adresse de l'en-tête, taille), `None` hors pool

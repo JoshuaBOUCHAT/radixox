@@ -926,10 +926,12 @@ fn gc_census_matches_tree_bytes() {
     assert_eq!(radixox_lib::pool::live_bytes(), before);
 }
 
-/// Passe de GC forcée : avec le pool, chaque valeur que l'arbre est seul à tenir change
-/// d'adresse et garde ses octets ; une valeur tenue ailleurs (rc > 1) reste en place.
+/// Passe de GC forcée hors save : avec le pool, chaque valeur change d'adresse et garde
+/// ses octets, y compris celles tenues ailleurs (rc > 1, MEMORY_ARCH.md §8.4) : l'arbre
+/// prend une copie à rc == 1, les autres détenteurs gardent l'ancien objet, rendu au
+/// dernier `drop`.
 #[test]
-fn gc_full_pass_moves_values_and_pins_shared() {
+fn gc_full_pass_moves_values_and_copies_shared() {
     let mut art = OxidArt::new();
     for i in 0..300 {
         art.set(sb(&format!("k:{i}")), Value::String(sb(&format!("valeur-{i}-{}", "z".repeat(i % 50)))));
@@ -949,19 +951,66 @@ fn gc_full_pass_moves_values_and_pins_shared() {
         let (q, w) = str_ptr(&mut art, &format!("k:{i}"));
         assert_eq!(&w, v, "k:{i} : octets");
         if cfg!(not(any(radixox_nopool, radixox_sysalloc))) {
-            assert_eq!(q == *p, i == 5 || i == 9, "k:{i} : déplacée sauf les épinglées");
+            assert_ne!(q, *p, "k:{i} : déplacée, partagée ou non");
         }
     }
     assert_eq!(hash_ptr(&mut art, "h", "f7").1, b"v7");
+    let Some(Value::String(old5)) = &held else { panic!() };
+    let Some(Value::String(old9)) = &held_many[0] else { panic!() };
+    // Les détenteurs gardent l'ancien objet, à son ancienne adresse, octets intacts.
+    assert_eq!((old5.as_ptr(), old5.to_vec()), before[5]);
+    assert_eq!((old9.as_ptr(), old9.to_vec()), before[9]);
     if cfg!(not(any(radixox_nopool, radixox_sysalloc))) {
+        // L'arbre ne partage plus : rc 2 → 1 pour l'ancien k:5, 201 → 200 pour k:9.
+        assert_eq!(old5.rc(), 1);
+        assert_eq!(old9.rc(), 200);
+        assert!(art.gc_audit_unique().is_empty(), "les copies de l'arbre sont à rc == 1");
         assert_ne!(hash_ptr(&mut art, "h", "f7").0, hp, "valart aussi");
-        assert!(stats1.evacuated_objects - stats0.evacuated_objects >= 300 - 1 + 40);
-        assert!(stats1.pinned > stats0.pinned);
+        assert!(stats1.evacuated_objects - stats0.evacuated_objects >= 300 + 40);
+        assert_eq!(stats1.copied_shared - stats0.copied_shared, 2);
+        assert_eq!(stats1.pinned, stats0.pinned);
         assert_eq!(radixox_lib::pool::gc_stats().unwrap().marked_blocks, 0);
     }
+    let live = radixox_lib::pool::live_bytes();
     drop(held);
     drop(held_many);
+    if cfg!(not(any(radixox_nopool, radixox_sysalloc))) {
+        assert!(radixox_lib::pool::live_bytes() < live, "anciens objets rendus au dernier drop");
+    }
     assert_eq!(radixox_lib::shared_byte::rc_overflow_stats().0, 0);
+    assert!(radixox_lib::pool::verify_census(&art.gc_census()).is_ok());
+    for (i, (_, v)) in before.iter().enumerate() {
+        assert_eq!(&str_ptr(&mut art, &format!("k:{i}")).1, v, "k:{i} après les drop");
+    }
+}
+
+/// Pendant une save, une valeur tenue ailleurs reste épinglée : les images tiennent des
+/// clones de tout ce qu'elles capturent, recopier doublerait la mémoire des blocs marqués.
+#[test]
+fn gc_full_pass_pins_shared_during_save() {
+    let mut art = OxidArt::new();
+    for i in 0..300 {
+        art.set(sb(&format!("k:{i}")), Value::String(sb(&format!("valeur-{i}"))));
+    }
+    let before: Vec<_> = (0..300).map(|i| str_ptr(&mut art, &format!("k:{i}"))).collect();
+    let held = art.get(b"k:5");
+    art.begin_save();
+    let stats0 = radixox_lib::pool::gc_stats().unwrap_or_default();
+    art.gc_full_pass();
+    let stats1 = radixox_lib::pool::gc_stats().unwrap_or_default();
+    for (i, (p, v)) in before.iter().enumerate() {
+        let (q, w) = str_ptr(&mut art, &format!("k:{i}"));
+        assert_eq!(&w, v, "k:{i} : octets");
+        if cfg!(not(any(radixox_nopool, radixox_sysalloc))) {
+            assert_eq!(q == *p, i == 5, "k:{i} : déplacée sauf l'épinglée");
+        }
+    }
+    if cfg!(not(any(radixox_nopool, radixox_sysalloc))) {
+        assert!(stats1.pinned > stats0.pinned);
+        assert_eq!(stats1.copied_shared, stats0.copied_shared);
+    }
+    art.finish_save();
+    drop(held);
     assert!(radixox_lib::pool::verify_census(&art.gc_census()).is_ok());
 }
 

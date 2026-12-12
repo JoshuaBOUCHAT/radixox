@@ -144,8 +144,11 @@ pub struct GcStats {
     pub passes: u64,
     pub evacuated_objects: u64,
     pub evacuated_bytes: u64,
-    /// Objets d'un bloc marqué tenus ailleurs (rc > 1) : pas déplacés.
+    /// Objets d'un bloc marqué tenus ailleurs (rc > 1) pendant une save : pas déplacés.
     pub pinned: u64,
+    /// Objets d'un bloc marqué tenus ailleurs (rc > 1) hors save : recopiés, l'ancien
+    /// rendu au dernier `drop` de ses autres détenteurs (MEMORY_ARCH.md §8.4).
+    pub copied_shared: u64,
     /// Blocs démarqués après [`MAX_MARKED_PASSES`] passes sans se vider.
     pub unmarked_blocks: u64,
     /// Pages prises faute de bloc libre pendant une passe.
@@ -1082,6 +1085,10 @@ impl Pool {
         self.gc.pinned += 1;
     }
 
+    pub fn note_copied_shared(&mut self) {
+        self.gc.copied_shared += 1;
+    }
+
     pub fn note_evacuated(&mut self, size: usize) {
         self.gc.evacuated_objects += 1;
         self.gc.evacuated_bytes += size as u64;
@@ -1325,6 +1332,12 @@ pub fn is_marked(a: usize) -> bool {
 pub fn note_pinned() {
     if let Some(p) = global() {
         p.note_pinned();
+    }
+}
+
+pub fn note_copied_shared() {
+    if let Some(p) = global() {
+        p.note_copied_shared();
     }
 }
 
