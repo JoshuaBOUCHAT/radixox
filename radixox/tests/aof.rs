@@ -301,10 +301,18 @@ fn conditional_writes_replay_exactly() {
         &["SADD", "s", "m", "n"],
         &["SMOVE", "s", "d2", "m"],
         &["SMOVE", "s", "d2", "zz"], // échoue
+        &["SET", "x1", "1"],
+        &["EXPIRE", "x1", "-1"], // passée : supprimée
+        &["SET", "x2", "1"],
+        &["PEXPIREAT", "x2", "1000", "NX"], // passée : supprimée
+        &["SET", "x3", "1"],
+        &["GETEX", "x3", "EXAT", "1"], // passée : supprimée
+        &["SET", "x4", "1"],
+        &["GETEX", "x4", "EX", "900"],
     ];
     let dump = |con: &mut redis::Connection| -> Vec<String> {
         let mut v = Vec::new();
-        for k in ["a", "b", "c", "d", "e", "z", "r", "r2"] {
+        for k in ["a", "b", "c", "d", "e", "z", "r", "r2", "x1", "x2", "x3", "x4"] {
             v.push(format!("{k}={:?}", q(con, &["GET", k])));
         }
         v.push(format!("a.ttl>0={:?}", matches!(q(con, &["PTTL", "a"]), redis::Value::Int(t) if t > 500_000)));

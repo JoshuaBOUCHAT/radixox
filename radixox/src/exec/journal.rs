@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 
 use oxidart::OxidArt;
-use radixox_lib::cmd::{Cmd, ExpireCond, Parse, SetCondition};
+use radixox_lib::cmd::{Cmd, ExpireArg, GetExOp, Parse, SetCondition};
 use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
 
 use super::client::Client;
@@ -70,7 +70,9 @@ pub fn plan<'a>(cmd: &Cmd<'a>) -> Journal<'a> {
         Cmd::LPush { exists: true, right, .. } => {
             Journal::Uncond(Uncond::Rename(if *right { b"RPUSH" } else { b"LPUSH" }))
         }
-        Cmd::ExpireOpt { cond, .. } if *cond != ExpireCond::Always => Journal::Uncond(Uncond::ExpireCond),
+        Cmd::ExpireOpt { at, .. } => Journal::Uncond(Uncond::Expire { at: *at }),
+        Cmd::GetEx { op: Some(GetExOp::At(at)), .. } => Journal::Uncond(Uncond::GetEx { at: *at }),
+        Cmd::GetEx { op: None, .. } => Journal::Skip,
         Cmd::SMove { .. } => Journal::Uncond(Uncond::SMove),
         Cmd::Del(_)
         | Cmd::Unlink(_)
@@ -86,8 +88,7 @@ pub fn plan<'a>(cmd: &Cmd<'a>) -> Journal<'a> {
         | Cmd::LInsert { .. }
         | Cmd::LMove { .. }
         | Cmd::GetDel(_)
-        | Cmd::GetEx { .. }
-        | Cmd::ExpireOpt { .. } => Journal::IfChanged,
+        | Cmd::GetEx { .. } => Journal::IfChanged,
         // INCRBYFLOAT / HINCRBYFLOAT : telles quelles. Redis les propage en `SET … KEEPTTL`
         // / `HSET` parce que son `long double` dépend de la plateforme ; ici le calcul
         // (exec/float.rs) est déterministe, le même binaire rejoue le même résultat.
@@ -106,15 +107,18 @@ pub enum Uncond {
     Rename(&'static [u8]),
     /// `SET k v [EX|PX …] NX|XX` → sans `NX` / `XX`.
     SetCond,
-    /// `EXPIRE|PEXPIRE|EXPIREAT|PEXPIREAT k t NX|XX|GT|LT` → sans l'option.
-    ExpireCond,
+    /// `EXPIRE|PEXPIRE|EXPIREAT|PEXPIREAT k t [NX|XX|GT|LT]` : échéance déjà passée
+    /// (la clé a été supprimée) → `DEL k` ; sinon sans l'option.
+    Expire { at: ExpireArg },
+    /// `GETEX k EX|PX|EXAT|PXAT t` : échéance déjà passée → `DEL k` ; sinon telle quelle.
+    GetEx { at: ExpireArg },
     /// `SMOVE src dst m` → `SREM src m` puis `SADD dst m`, dans le même bloc.
     SMove,
 }
 
 /// Effet inconditionnel de `raw` (frame exécutée avec succès), encodé dans `cmd`.
 /// `false` : frame illisible (ne devrait pas arriver : elle vient d'être exécutée).
-fn uncond(u: Uncond, raw: &[u8], cmd: &mut Vec<u8>) -> bool {
+fn uncond(u: Uncond, raw: &[u8], now: u64, cmd: &mut Vec<u8>) -> bool {
     let Some(args) = radixox_lib::cmd::frame_args(raw) else { return false };
     let mut put = |parts: &[&[u8]]| {
         encode_array_len(cmd, parts.len());
@@ -138,11 +142,18 @@ fn uncond(u: Uncond, raw: &[u8], cmd: &mut Vec<u8>) -> bool {
                 .collect();
             put(&v);
         }
-        Uncond::ExpireCond => {
+        Uncond::Expire { at } | Uncond::GetEx { at } => {
             if args.len() < 3 {
                 return false;
             }
-            put(&args[..3]);
+            // même résolution qu'à l'exécution (même horloge) : passée = supprimée
+            if at.resolve(now).is_some_and(|(_, past)| past) {
+                put(&[b"DEL", args[1]]);
+            } else if matches!(u, Uncond::Expire { .. }) {
+                put(&args[..3]);
+            } else {
+                cmd.extend_from_slice(raw);
+            }
         }
         Uncond::SMove => {
             let [_, src, dst, m] = args[..] else { return false };
@@ -179,7 +190,7 @@ pub fn finish(j: Journal<'_>, reply: &[u8], raw: &[u8], now: u64, out: &mut Stre
             }
             // un seul `push` : SREM + SADD de SMOVE restent dans le même bloc
             let mut cmd = Vec::with_capacity(raw.len() + 32);
-            if uncond(u, raw, &mut cmd) {
+            if uncond(u, raw, now, &mut cmd) {
                 out.push(now, &cmd);
             } else {
                 debug_assert!(false, "frame illisible : {:?}", raw.escape_ascii().to_string());
@@ -627,7 +638,12 @@ pub fn apply_into(art: &mut OxidArt, payload: &[u8], pending: &mut Vec<FlushJob>
             Parse::Invalid(e) => return Err(BadPayload(format!("octet {pos} : {e}"))),
         };
         pos += n;
-        if matches!(cmd, Cmd::Invalid { .. }) || !matches!(plan(&cmd), Journal::Verbatim | Journal::IfChanged) {
+        // Formes écrites par ce binaire ou un plus ancien : un AOF d'avant la
+        // réécriture des conditions (`SETNX`, `MSETNX`, `RENAMENX`, `EXPIRE … NX`,
+        // `GETEX` sans option…) se relit tel quel.
+        let replayable = matches!(plan(&cmd), Journal::Verbatim | Journal::IfChanged | Journal::Uncond(_))
+            || matches!(cmd, Cmd::GetEx { .. });
+        if matches!(cmd, Cmd::Invalid { .. }) || !replayable {
             return Err(BadPayload(format!(
                 "commande hors flux à l'octet {} : {:?}",
                 pos - n,
@@ -821,9 +837,47 @@ mod tests {
         ] {
             assert!(journaled(raw, reply).is_empty(), "{}", raw.escape_ascii());
         }
-        // sans condition : telle quelle
-        assert_eq!(journaled(b"EXPIRE k -1\r\n", b":1\r\n"), b"EXPIRE k -1\r\n");
+        // échéance déjà passée : la clé a été supprimée → DEL (horloge du test : 1 s)
+        for raw in [
+            &b"EXPIRE k -1\r\n"[..],
+            b"EXPIRE k 0 NX\r\n",
+            b"PEXPIREAT k 500\r\n",
+            b"EXPIREAT k 1 GT\r\n",
+            b"GETEX k EXAT 1\r\n",
+            b"GETEX k PXAT 1\r\n",
+        ] {
+            assert_eq!(journaled(raw, b":1\r\n"), resp(&[b"DEL", b"k"]), "{}", raw.escape_ascii());
+        }
+        assert!(journaled(b"EXPIRE k -1\r\n", b":0\r\n").is_empty(), "clé absente");
+        assert!(journaled(b"GETEX k EXAT 1\r\n", b"$-1\r\n").is_empty(), "clé absente");
+        // échéance future : telle quelle (sans option)
+        assert_eq!(journaled(b"EXPIREAT k 99999999999\r\n", b":1\r\n"), resp(&[b"EXPIREAT", b"k", b"99999999999"]));
+        assert_eq!(journaled(b"GETEX k EX 10\r\n", b"$1\r\nv\r\n"), b"GETEX k EX 10\r\n");
+        assert!(journaled(b"GETEX k\r\n", b"$1\r\nv\r\n").is_empty(), "lecture");
         assert_eq!(journaled(b"LPUSH l x\r\n", b":1\r\n"), b"LPUSH l x\r\n");
+    }
+
+    /// Un AOF écrit avant la réécriture des conditions (formes conditionnelles
+    /// telles quelles) se relit.
+    #[test]
+    fn old_conditional_forms_replay() {
+        let mut art = OxidArt::new();
+        let old: &[u8] = b"SET a 1\r\nSETNX b 1\r\nMSETNX c 1\r\nHSETNX h f 1\r\nRENAMENX a a2\r\n\
+            EXPIRE b 500 NX\r\nSET k v NX\r\nGETEX k\r\nRPUSH l x\r\nRPUSHX l y\r\nSADD s m\r\nSMOVE s d m\r\n\
+            EXPIRE c -1\r\nDEL zz\r\n";
+        apply(&mut art, old).unwrap();
+        let mut client = Client::new();
+        client.authed = true;
+        let mut q = |c: &[u8]| {
+            let Parse::Done(cmd, _) = Cmd::parse(c) else { panic!() };
+            let mut out = Vec::new();
+            let _ = execute_into(cmd, &mut art, &mut client, &mut out);
+            out
+        };
+        assert_eq!(q(b"GET a2\r\n"), b"$1\r\n1\r\n");
+        assert_eq!(q(b"EXISTS c\r\n"), b":0\r\n");
+        assert_eq!(q(b"LLEN l\r\n"), b":2\r\n");
+        assert_eq!(q(b"SCARD d\r\n"), b":1\r\n");
     }
 
     #[test]
