@@ -706,6 +706,47 @@ fn bgsave_writes_a_consistent_dump() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Tampons rendus au repos (RUNTIME_ARCH.md §6.2 quinquies) : une connexion active garde
+/// son tampon chaud ; restée sans envoi pendant un relevé entier (100 ms), elle rend
+/// `out`, `sending`, `rx` et `spans`, puis repart normalement. Une trame coupée (`rx`)
+/// est rendue dès qu'elle est exécutée.
+#[test]
+fn idle_connection_releases_buffers() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let c = f.connect();
+    let v = "v".repeat(40_000); // plus grand qu'un tampon de l'anneau (32 Kio) : trame coupée
+    f.send(c, format!("SET k {v}\r\nGET k\r\n").as_bytes());
+    f.settle();
+    assert_eq!(f.take(c), format!("+OK\r\n$40000\r\n{v}\r\n"));
+    let hot = f.core.held_buffers(c);
+    assert!(hot >= 40_000, "tampon chaud gardé après l'envoi : {hot}");
+    let scan = |f: &mut Fake| {
+        f.clock += Duration::from_millis(150);
+        f.step();
+        f.core.fire_timers();
+        f.settle();
+    };
+    // Active entre deux relevés : rien n'est rendu.
+    scan(&mut f);
+    f.send(c, b"GET k\r\n");
+    f.settle();
+    f.take(c);
+    scan(&mut f);
+    assert!(f.core.held_buffers(c) >= 40_000, "active : tampon gardé");
+    // Un relevé entier sans envoi : tout est rendu.
+    scan(&mut f);
+    assert_eq!(f.core.held_buffers(c), 0, "au repos : aucun tampon");
+    f.send(c, b"INFO clients\r\n");
+    f.settle();
+    let info = f.take(c);
+    let n: u64 = info_field(&info, "clients_idle_buffer_releases").expect("compteur dans INFO").trim().parse().unwrap();
+    assert!(n >= 1, "{info}");
+    // Et elle repart normalement.
+    f.send(c, b"GET k\r\n");
+    f.settle();
+    assert_eq!(f.take(c), format!("$40000\r\n{v}\r\n"));
+}
+
 /// Cas tordu : F envoie `GET` puis `SUBSCRIBE` dans le même paquet pendant qu'un autre
 /// client publie sur ce canal vers 100 abonnés. Mono-thread : les commandes du tour sont
 /// sérialisées, le PUBLISH passe avant ou après le SUBSCRIBE de F, jamais « pendant ».

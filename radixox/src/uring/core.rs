@@ -732,6 +732,8 @@ struct OutStats {
     over_checks: u64,
     /// Réceptions suspendues par le budget d'entrée, depuis le démarrage.
     throttle_events: u64,
+    /// Connexions dont les tampons ont été rendus au repos, depuis le démarrage.
+    idle_releases: u64,
 }
 
 pub struct Core {
@@ -1908,18 +1910,21 @@ impl Core {
             self.ops.push(Op::Send { slot });
             return;
         }
-        // Après un gros envoi, le tampon revient à sa petite taille (MEMORY_ARCH.md §10.5) :
-        // une connexion ne garde pas la capacité de sa plus grosse réponse.
+        o.sent = 0;
+        // Après un envoi, on ne garde qu'un tampon chaud d'au plus `flush_early` (64 Kio) :
+        // une connexion ne garde pas la capacité de sa plus grosse réponse (MEMORY_ARCH.md
+        // §10.5). Le reste est rendu au repos par `out_check` (RUNTIME_ARCH.md §6.2
+        // quinquies). Tout rendre ici coûtait 10 % en pipeline 1 (memtier_core, 2026-12-12) :
+        // un client sans pipeline n'a jamais de travail en attente au CQE.
         let keep = self.cfg.flush_early;
-        if o.sending.capacity() > 4 * keep {
-            o.sending = Vec::with_capacity(keep);
+        if o.sending.capacity() > keep {
+            o.sending = Vec::new();
         } else {
             o.sending.clear();
         }
-        if o.out.is_empty() && o.out.capacity() > 4 * keep {
+        if o.out.is_empty() && o.out.capacity() > keep {
             o.out = Vec::new();
         }
-        o.sent = 0;
         // Rien n'attend : on écrira dans le tampon qui vient d'être envoyé,
         // encore chaud en cache, plutôt que dans l'autre (+1,4 défaut L1 par
         // commande mesuré avec l'alternance).
@@ -2274,7 +2279,8 @@ impl Core {
     /// besoin d'être exact à l'octet.
     fn out_check(&mut self) {
         let (mut total, mut max, mut input, mut with_out) = (0, 0, 0, 0);
-        for (o, i) in self.outs.iter().zip(self.ins.iter_mut()) {
+        let mut released = 0;
+        for (o, i) in self.outs.iter_mut().zip(self.ins.iter_mut()) {
             // resynchronise le compte par écart (une écriture dans `rx` pas suivie de
             // `account_rx` ne fait qu'un écart d'au plus un relevé)
             i.rx_counted = i.rx.len();
@@ -2282,6 +2288,22 @@ impl Core {
             if o.mode == Mode::Free {
                 continue;
             }
+            // Au repos depuis un relevé entier : aucun tampon gardé (RUNTIME_ARCH.md
+            // §6.2 quinquies). `rx` non vide (trame coupée en attente) reste.
+            if o.quiet && !o.send_in_flight() && o.nothing_to_send() && !i.has_work() {
+                let held = o.out.capacity() + o.sending.capacity() + i.spans.capacity();
+                let rx_held = if i.rx.is_empty() { i.rx.capacity() } else { 0 };
+                if held + rx_held > 0 {
+                    o.out = Vec::new();
+                    o.sending = Vec::new();
+                    i.spans = alloc::collections::VecDeque::new();
+                    if i.rx.is_empty() {
+                        i.rx = Vec::new();
+                    }
+                    released += 1;
+                }
+            }
+            o.quiet = true;
             let n = o.pending_out();
             total += n;
             max = max.max(n);
@@ -2330,6 +2352,7 @@ impl Core {
         (st.total, st.max, st.input) = (total, max, input);
         st.paused = if self.out_over { with_out } else { 0 };
         st.over_checks += self.out_over as u64;
+        st.idle_releases += released;
         self.shrink_slots();
     }
 
@@ -2507,9 +2530,10 @@ impl Core {
                     format_args!(
                         "clients_output_bytes:{}\r\nclients_output_max_bytes:{}\r\nclients_input_bytes:{}\r\n\
                          output_budget_exceeded:{}\r\noutput_budget_paused_clients:{}\r\noutput_budget_exceeded_checks:{}\r\n\
-                         client_output_limit_closed:{}\r\ninput_budget_throttled_clients:{}\r\ninput_budget_throttle_events:{}\r\n",
+                         client_output_limit_closed:{}\r\ninput_budget_throttled_clients:{}\r\ninput_budget_throttle_events:{}\r\n\
+                         clients_idle_buffer_releases:{}\r\n",
                         st.total, st.max, st.input, self.out_over as u8, st.paused, st.over_checks, st.limit_closed,
-                        self.throttled.len(), st.throttle_events
+                        self.throttled.len(), st.throttle_events, st.idle_releases
                     ),
                 );
                 let st = self.art.amac_stats;
@@ -3220,6 +3244,7 @@ impl Core {
         }
         o.sent = 0;
         o.send_cancelled = false;
+        o.quiet = false;
         o.refs += 1;
         self.ops.push(Op::Send { slot });
     }
@@ -3322,6 +3347,13 @@ impl Core {
     // ── Invariants (RUNTIME_ARCH.md §1.1) ────────────────────────────────
 
     /// Vérifie la cohérence de tout l'état ; panique au premier écart.
+    /// Capacité tenue par les tampons de la connexion (`out`, `sending`, `rx`, `spans`).
+    #[cfg(test)]
+    pub fn held_buffers(&self, slot: Slot) -> usize {
+        let (i, o) = (&self.ins[slot as usize], &self.outs[slot as usize]);
+        o.out.capacity() + o.sending.capacity() + i.rx.capacity() + i.spans.capacity()
+    }
+
     pub fn check_invariants(&self) {
         // Pub/Sub : autant d'entrées dans les listes que de positions dans `ByConn`, et
         // autant de positions que d'abonnements comptés par les connexions (chaque

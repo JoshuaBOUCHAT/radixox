@@ -763,19 +763,34 @@ repos) : sa file n'est qu'une suite de `Shared`, rien à sceller.
 - La file vit aussi longtemps que l'abonné (ROOTS_DESIGN §1) : quelques entrées inline,
   puis blocs chaînés pris dans le pool, pas de `VecDeque` qui grandit.
 
-**Toutes les connexions : aucun tampon de sortie gardé au repos.** Garder `out` /
-`sending` tant que la connexion a du travail (réécrire dans le tampon tout juste envoyé,
-encore chaud : −1,4 défaut L1 par commande mesuré), les **rendre quand elle n'a plus rien
-en attente** en fin de tour (ou après un court délai). Chemin chaud inchangé, connexion
-inactive gratuite. Variante plus lourde : morceaux de sortie pris dans un pool partagé
-(MEMORY_ARCH §7 v2).
+**Toutes les connexions : aucun tampon gardé au repos. Fait le 2026-12-12.**
+- **Au CQE d'un envoi** : tampon chaud gardé jusqu'à `flush_early` (64 Kio ; avant :
+  4 × 64 Kio), au-delà rendu (`sending` et `out` vide). Réécrire dans le tampon tout juste
+  envoyé, encore chaud, vaut −1,4 défaut L1 par commande.
+- **Au relevé de 100 ms** (`out_check`) : une connexion sans envoi depuis le relevé
+  précédent (`ConnOut::quiet`, remis à faux par `send`), sans envoi en vol, sans rien à
+  envoyer ni à exécuter, rend `out`, `sending`, `spans` et `rx` vide.
+  `INFO` : `clients_idle_buffer_releases`.
+- **`rx`** : rendu dès que la trame coupée qu'il tenait est exécutée (`core/window.rs`).
+- Écarté, mesuré : tout rendre au CQE quand la connexion n'a plus de travail. Un client
+  sans pipeline n'a **jamais** de travail en attente au CQE : `out` libéré puis réalloué
+  à chaque requête, −10 % en pipeline 1 et −8 % en pipeline 16 (`memtier_core`, 2 passages
+  alternés).
+- Mesures (`memtier_core`, cœur seul, 5 s, 2 passages alternés contre 6b2a183) : p1
+  −0,4 %, p16 +0,1 %, p256 −0,5 % (bruit). `bench_pubsub_stress.sh big` : livraisons
+  162 k → 231 k/s, par s de CPU 184 k → 273 k, p99 25,1 → 14,7 ms, RSS 117 → 70 Mo
+  (Valkey : 307 k, 490 k, 12,8 ms, 28 Mo ; reste : les copies en vol, que la file de
+  segments supprime).
+- Test : `idle_connection_releases_buffers` (faux noyau).
+- Variante plus lourde, non retenue : morceaux de sortie pris dans un pool partagé
+  (MEMORY_ARCH §7 v2).
 
 **Entrée : `rx` n'existe que pendant une trame coupée.** La réception est déjà sur l'anneau
 partagé (`BufPool`, 64 × 32 Kio pour tout le serveur) ; une connexion n'y tient que des
 `Span`. `rx` n'apparaît que pour une trame à cheval sur deux tampons ou une connexion
 parquée. Défaut relevé le 2026-12-12 : après exécution, `rx.drain(..)` (`core/window.rs`)
 vide `rx` mais garde sa capacité jusqu'à la fermeture (un `SET` coupé de 1 Mio : 1 Mio
-gardé). Règle : `rx` vide après exécution → rendu. Pas de pool de tampons de swap à nous
+gardé). Règle : `rx` vide après exécution → rendu (fait le 2026-12-12). Pas de pool de tampons de swap à nous
 (l'allocateur réutilise déjà ses petites classes ; tampons recyclés entre fenêtres refusés
 le 2026-12-05). Variante à mesurer seulement si l'allocation coûte : `rx` inline de 64 o
 (une trame GET coupée fait ~30 o), +64 o par case. Une trame coupée qui attend longtemps
@@ -883,7 +898,8 @@ Invariants : un send en vol par connexion (ordre), `MSG_WAITALL`, reprise à l'i
 clones rendus au CQE ou à la notification ; GC qui recopie les objets tenus
 (MEMORY_ARCH §8.4) ; budgets sur `out` + segments ; `SO_SNDBUF` borné.
 
-**Ordre proposé** (revu après la mesure) : tampons rendus au repos (`out`, `sending`, `rx`) →
+**Ordre proposé** (revu après la mesure) : ~~tampons rendus au repos (`out`, `sending`,
+`rx`)~~ (fait le 2026-12-12) →
 file de segments + `SENDMSG` (remplace `tail` et `big`, sert aussi `deliver`) → abonnés sans `out` au repos
 → seuil iovec mesuré → `SO_SNDBUF` borné → zone de fan-out enregistrée + `SEND_ZC` sur
 vraie carte.

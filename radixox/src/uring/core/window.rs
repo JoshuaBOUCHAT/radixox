@@ -238,7 +238,13 @@ impl Core {
             let s = plan.slot as usize;
             let i = &mut self.ins[s];
             if plan.from_rx {
-                i.rx.drain(..i.rx_ready);
+                if i.rx.len() == i.rx_ready {
+                    // Trame coupée exécutée : `rx` n'existe que pendant une trame coupée
+                    // (RUNTIME_ARCH.md §6.2 quinquies), sa capacité n'est pas gardée.
+                    i.rx = Vec::new();
+                } else {
+                    i.rx.drain(..i.rx_ready);
+                }
                 i.rx_ready = 0;
                 i.rx_check = !i.rx.is_empty();
             }

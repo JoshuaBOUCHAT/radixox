@@ -180,6 +180,10 @@ pub struct ConnOut {
     /// Le send en vol est celui de `tail`.
     pub tail_sending: bool,
     pub send_cancelled: bool,
+    /// Aucun envoi depuis le dernier relevé (`out_check`, 100 ms) : au relevé suivant,
+    /// si elle n'a toujours rien à faire, ses tampons sont rendus (RUNTIME_ARCH.md
+    /// §6.2 quinquies). Remis à faux par chaque `send`.
+    pub quiet: bool,
     pub client: Client,
     /// Dans la liste des connexions sales du tour.
     pub dirty: bool,
@@ -238,6 +242,7 @@ impl ConnOut {
             tail_sending: false,
             sent: 0,
             send_cancelled: false,
+            quiet: false,
             // Remplacé à l'accept (`Client::new` consomme un CLIENT ID).
             client: Client { authed: false, id: 0, name: None },
             dirty: false,
