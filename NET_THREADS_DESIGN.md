@@ -26,9 +26,8 @@ MEMORY_ARCH (allocateur, GC).
 | accept | **un seul socket d'écoute** ; le métier choisit le worker de chaque connexion, le descripteur lui est transmis |
 | migration | connexions entières (jamais de vol de messages) ; demande du worker, ordonnée par la réponse du métier ; **v2** |
 | journal | contenu produit par le métier seul (effets, jamais les conditions : DURABILITY §3.1) |
+| limites par connexion | **gérées par le worker**, propriétaire de ses tampons (sortie, entrée, contre-pression) ; budget global au métier (mémoire prêtée + pointeurs en vol) |
 | cohabitation | `RADIXOX_IO_THREADS=N`, `0` = boucle actuelle (défaut tant que la v1 n'est pas complète) |
-
-À confirmer : limites de sortie appliquées par le métier en octets exacts (§4.8).
 
 ---
 
@@ -136,7 +135,7 @@ pointeur dans les tampons du worker.
 | M → W | `Resp{slot, seq, réponse}` | réponse ou push, vocabulaire fermé (§4.4) |
 | M → W | `Fanout{trame, n}` + n slots | Pub/Sub : une trame pour plusieurs connexions du worker (§6) |
 | W → M | `Ack{slot, seq, octets_envoyés}` | cumulé : tout jusqu'à `seq` est envoyé (ou jeté) |
-| W → M | `Closed{slot, epoch}` | le client a coupé, ou erreur de protocole |
+| W → M | `Closed{slot, epoch, raison}` | le client a coupé, erreur de protocole, ou limite par connexion dépassée (§4.8) |
 | M → W | `Close{slot, epoch}` | le serveur coupe (`CLIENT KILL`, limite, `QUIT`, arrêt) |
 | W → M | `Idle{slot}` | délai d'inactivité atteint (la décision suit la configuration) |
 | W ↔ M | `Mem` (§5) | prêt et retour de blocs mémoire |
@@ -154,8 +153,8 @@ pointeur dans les tampons du worker.
 Par connexion : les pointeurs émis (`SharedByte` clonés, tampons alloués par le métier
 pour `INFO` & co) et leur `seq`. Le `rc` reste > 0 tant qu'un pointeur est en vol, donc
 rien n'est libéré sous les pieds du worker ; le GC recopie déjà une valeur partagée au
-lieu de la déplacer (`rc` > 1). Les octets non acquittés par connexion = la mesure des
-limites de sortie (§4.8). Pub/Sub : une entrée par worker, pas par abonné (§6).
+lieu de la déplacer (`rc` > 1). Ces pointeurs comptent dans le budget global du métier
+(§4.8). Pub/Sub : une entrée par worker, pas par abonné (§6).
 
 ### 4.4 Requêtes et réponses
 
@@ -201,18 +200,25 @@ de syntaxe marque la transaction (`EXECABORT` au `EXEC`). `EXEC` → un seul mes
 - Un message qui vise un slot fermé puis réutilisé porte un ancien `epoch` : le worker le
   jette et l'acquitte.
 
-### 4.8 Limites de sortie (à confirmer)
+### 4.8 Limites (décidé le 2026-12-12)
 
-Le métier les applique, en octets exacts : il connaît la taille encodée de ce qu'il émet
-(longueur RESP d'une chaîne = longueur + en-tête) ; les `Ack` portent les octets
-envoyés. Mêmes règles qu'aujourd'hui (limite par client, budget global, abonné lent
-coupé) ; le worker n'en décide aucune.
+- **Par connexion : le worker**, propriétaire de ses tampons, voit exactement ce qu'il
+  garde (octets encodés + pointeurs en attente d'envoi).
+  - Sortie (`client-output-buffer-limit`, abonnés lents compris) : il coupe et envoie
+    `Closed{slot, epoch, OutputLimit}` ; le métier nettoie et relâche les pointeurs.
+  - Contre-pression : file d'envoi au-delà du seuil → le worker cesse de transmettre les
+    requêtes de la connexion, puis de lire son socket (TCP freine le client). Le métier
+    n'a plus d'équivalent d'`output_full` : il ne reçoit simplement plus rien de ce client.
+  - Entrée (taille de requête, budget d'entrée) : le worker, qui parse.
+- **Global : le métier**, sans mécanisme de plus : la mémoire des workers est prêtée par
+  lui (§5), donc bornée et comptée ; les pointeurs en vol sont dans son anneau (§4.3).
+  Mêmes valeurs de configuration qu'aujourd'hui, transmises aux workers.
 
 ### 4.9 État de connexion
 
 | métier | worker |
 |---|---|
-| authentification, nom, `SELECT`, abonnements, `WATCH`, bloquée, séquence, pointeurs en vol, octets non acquittés, worker propriétaire | socket, tampons, parse en cours, file `MULTI`, file d'envoi, adresse, dernière lecture |
+| authentification, nom, `SELECT`, abonnements, `WATCH`, bloquée, séquence, pointeurs en vol, worker propriétaire | socket, tampons, parse en cours, file `MULTI`, file d'envoi et limites, adresse, dernière lecture |
 
 `CLIENT LIST` se construit côté métier (adresse reçue à `Open`, activité dans les `Ack`).
 
@@ -261,7 +267,7 @@ worker cède le bloc plein et en reçoit un autre dans le même message.
   chaque worker concerné `Fanout{trame, n}` suivi des slots de sa part, sans liste
   temporaire. La trame est construite une fois ; un incrément de `rc` par worker.
 - Le worker acquitte la trame une fois tous ses sockets servis.
-- Abonné lent : le métier voit ses octets non acquittés et garde la décision de le couper.
+- Abonné lent : coupé par son worker à la limite de sortie (§4.8).
 - Réserve (§2) : listes d'abonnés par worker (le métier n'envoie qu'un message par
   worker) si le très gros fan-out coûte trop au métier.
 
