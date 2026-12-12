@@ -174,11 +174,14 @@ lieu de la déplacer (`rc` > 1). Ces pointeurs comptent dans le budget global du
   copiée dans son tampon d'envoi et acquittée tout de suite ; grosse en iovec (plus tard
   `SEND_ZC` sur vraie carte). Un iovec de 128 o coûte ~5× plus au noyau qu'un tampon
   contigu : le zéro copie s'arrête au worker pour les petites valeurs.
-- **v1 : toute donnée passe par pointeur** (décidé le 2026-12-12) : valeurs, trames
-  Pub/Sub, textes d'`INFO`. Seuls `Ok`, `Int`, `Nil`, erreurs statiques et en-têtes de
-  tableau sont dans le message (ils *sont* la réponse). Un seul chemin à écrire et tester.
-- **Après la v1, si la mesure le justifie** : petites chaînes en ligne dans l'entrée
-  (~40 o) ou copiées dans une **arène circulaire par worker** (jusqu'à ~1–4 Kio), libérée
+- **v1 (décidé le 2026-12-12) : en ligne ou par pointeur.** Entrée de 64 o = en-tête
+  (~16 o : slot, séquence, type, longueur) + champ de données de 48 o, union comme
+  `CompactPath` (oxidart/src/compact_path.rs) : **octets en ligne jusqu'à ~47 o** (longueur
+  dans l'octet de tête, bit de forme), sinon **pointeur** (`SharedByte`) avec
+  acquittement. Une valeur en ligne n'a ni `rc` ni acquittement. `Ok`, `Int`, `Nil`,
+  erreurs statiques et en-têtes de tableau sont la réponse elle-même. Pas d'arène en v1.
+- **Après la v1, si la mesure le justifie** : chaînes de ~47 o à quelques Kio copiées
+  dans une **arène circulaire par worker** (jusqu'à ~1–4 Kio), libérée
   par le seul index de lecture du worker, sans acquittement ni `rc` ; règle : le worker
   recopie dans ses tampons d'envoi et ne garde jamais d'octets de l'arène (sinon un client
   lent la bloquerait) ; arène pleine ou pression mémoire → pointeur. Pub/Sub : trame
