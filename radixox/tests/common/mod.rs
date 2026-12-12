@@ -6,25 +6,41 @@ use std::time::Duration;
 
 /// Port libre pour un serveur de test : tiré au hasard dans 20000–31999, sous la plage des
 /// ports éphémères du noyau (32768–60999 : ceux des connexions sortantes, qui ne peuvent
-/// donc pas le prendre), vérifié libre par un bind, jamais rendu deux fois par le même
-/// processus. Chaque processus de test (un par fichier avec `cargo test`, un par test
+/// donc pas le prendre), vérifié libre par un bind, jamais donné deux fois ni à deux
+/// processus de test à la fois (`flock` sur `$TMPDIR/radixox-test-ports/<port>`, tenu
+/// jusqu'à la fin du processus). Chaque processus de test (un par fichier avec `cargo test`, un par test
 /// avec `cargo nextest`) a ainsi ses serveurs à lui : les tests tournent en parallèle.
 #[allow(dead_code)]
 pub fn free_port() -> u16 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    use std::os::fd::AsRawFd;
+    // Verrous tenus jusqu'à la fin du processus : un port n'est donné qu'à un seul
+    // processus de test à la fois (nextest en lance des dizaines en parallèle ; sans
+    // verrou, deux tiraient parfois le même port, et le second test parlait au serveur
+    // du premier).
+    static GIVEN: Mutex<Vec<(u16, std::fs::File)>> = Mutex::new(Vec::new());
+    let dir = std::env::temp_dir().join("radixox-test-ports");
+    let _ = std::fs::create_dir_all(&dir);
     let seed = RandomState::new();
     for i in 0u32..10_000 {
         let mut h = seed.build_hasher();
         h.write_u32(i);
         let port = 20_000 + (h.finish() % 12_000) as u16;
         let mut given = GIVEN.lock().unwrap();
-        if given.contains(&port) {
+        if given.iter().any(|(p, _)| *p == port) {
             continue;
         }
+        let Ok(lock) = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(port.to_string()))
+        else {
+            continue;
+        };
+        // SAFETY: descripteur ouvert juste au-dessus.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue; // un autre processus de test le tient
+        }
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            given.push(port);
+            given.push((port, lock));
             return port;
         }
     }
