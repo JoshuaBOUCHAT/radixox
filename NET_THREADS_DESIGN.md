@@ -174,11 +174,15 @@ lieu de la déplacer (`rc` > 1). Ces pointeurs comptent dans le budget global du
   copiée dans son tampon d'envoi et acquittée tout de suite ; grosse en iovec (plus tard
   `SEND_ZC` sur vraie carte). Un iovec de 128 o coûte ~5× plus au noyau qu'un tampon
   contigu : le zéro copie s'arrête au worker pour les petites valeurs.
-- **v1 (décidé le 2026-12-12) : en ligne ou par pointeur.** Entrée de 64 o = en-tête
-  (~16 o : slot, séquence, type, longueur) + champ de données de 48 o, union comme
-  `CompactPath` (oxidart/src/compact_path.rs) : **octets en ligne jusqu'à ~47 o** (longueur
-  dans l'octet de tête, bit de forme), sinon **pointeur** (`SharedByte`) avec
-  acquittement. Une valeur en ligne n'a ni `rc` ni acquittement. `Ok`, `Int`, `Nil`,
+- **v1 (décidé le 2026-12-12) : en ligne ou par pointeur.** Entrées de 64 o (une ligne de
+  cache : pas de faux partage), mais la place libre dépend du message. Un seul type,
+  **`CompactBytes<const N: usize>`**, codage de `CompactPath` (oxidart/src/compact_path.rs)
+  généralisé : en ligne, octet de tête `(len << 1) | 1` puis jusqu'à `N − 1` octets ;
+  sinon pointeur `SharedByte` (adresse alignée : bit 0 à 0), avec acquittement. `N ≥ 8` ;
+  stockage `[u8; N]`, capacité en constante associée (pas de `[u8; N - 1]` en Rust
+  stable). Chaque message prend le `N` qui lui reste ; `assert!(size_of::<Entry>() == 64)`
+  à la compilation. Une valeur en ligne n'a ni `rc` ni acquittement. Codage partagé avec
+  `CompactPath`, propriété propre à chacun (`CompactPath` : propriétaire unique sans `rc`). `Ok`, `Int`, `Nil`,
   erreurs statiques et en-têtes de tableau sont la réponse elle-même. Pas d'arène en v1.
 - **Après la v1, si la mesure le justifie** : chaînes de ~47 o à quelques Kio copiées
   dans une **arène circulaire par worker** (jusqu'à ~1–4 Kio), libérée
