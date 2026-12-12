@@ -21,6 +21,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > - racines réservées d'oxidart, règle « tout octet à vie indéterminée est déplaçable »,
 >   Pub/Sub (PSUBSCRIBE, PUBSUB), clients bloqués, ROLE →
 >   [`ROOTS_DESIGN.md`](ROOTS_DESIGN.md) ;
+> - threads I/O (le métier ne fait plus que du métier : SPSC, pointeurs en vol, mémoire
+>   prêtée, Pub/Sub, sommeil ; v1 arrêtée le 2026-12-12, non implémentée) →
+>   [`NET_THREADS_DESIGN.md`](NET_THREADS_DESIGN.md) ;
 > - bitset natif (B-tree de nœuds de 64 o sur slab global, GC, insertion SIMD) →
 >   [`BITSET_DESIGN.md`](BITSET_DESIGN.md).
 
