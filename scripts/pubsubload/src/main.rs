@@ -15,7 +15,7 @@
 //!     prefix ch:N:evt:*  star *:N:evt  other user:N:*  ; --decoys-per-conn (1000)
 //!   --slow abonnés (pris parmi --subs) qui ne lisent plus après l'abonnement (0)
 //!   --churn connexions qui enchaînent SUBSCRIBE/UNSUBSCRIBE sur des canaux non publiés (0)
-//!   --sub-threads (4)
+//!   --sub-threads (4) --prefix des canaux (ch) : charges simultanées distinctes
 //!
 //! Sortie : une ligne `clé=valeur` (lue par scripts/bench_pubsub_stress.sh).
 //! `expected` = livraisons dues aux abonnés rapides (comptées par canal côté éditeur),
@@ -53,6 +53,14 @@ struct Cfg {
     slow: usize,
     churn: usize,
     sub_threads: usize,
+}
+
+/// Préfixe des canaux (`ch` par défaut) : deux charges simultanées sur des canaux
+/// distincts (fan-out mélangés).
+static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn prefix() -> &'static str {
+    PREFIX.get().map_or("ch", |s| s.as_str())
 }
 
 fn parse_args() -> Cfg {
@@ -94,6 +102,7 @@ fn parse_args() -> Cfg {
             "--psubs" => c.psubs = n(),
             "--decoys" => c.decoys = n(),
             "--decoy-kind" => c.decoy_kind = v.clone(),
+            "--prefix" => PREFIX.set(v.clone()).expect("--prefix une seule fois"),
             "--decoys-per-conn" => c.decoys_per_conn = n().max(1),
             "--slow" => c.slow = n(),
             "--churn" => c.churn = n(),
@@ -278,7 +287,7 @@ fn plans(cfg: &Cfg) -> Vec<Plan> {
         let n = cfg.decoys_per_conn.min(cfg.decoys - d);
         let pats = (d..d + n)
             .map(|k| match cfg.decoy_kind.as_str() {
-                "prefix" => format!("ch:{k}:evt:*"),
+                "prefix" => format!("{}:{k}:evt:*", prefix()),
                 "star" => format!("*:{k}:evt"),
                 "other" => format!("user:{k}:*"),
                 o => panic!("--decoy-kind {o} : prefix, star ou other"),
@@ -293,8 +302,8 @@ fn plans(cfg: &Cfg) -> Vec<Plan> {
 fn subscribe_cmd(p: &Plan) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
     let (verb, args): (&[u8], Vec<Vec<u8>>) = match &p.kind {
-        Kind::Chans(c) => (b"SUBSCRIBE", c.iter().map(|c| format!("ch:{c}").into_bytes()).collect()),
-        Kind::PAll => (b"PSUBSCRIBE", vec![b"ch:*".to_vec()]),
+        Kind::Chans(c) => (b"SUBSCRIBE", c.iter().map(|c| format!("{}:{c}", prefix()).into_bytes()).collect()),
+        Kind::PAll => (b"PSUBSCRIBE", vec![format!("{}:*", prefix()).into_bytes()]),
         Kind::Decoy(p) => (b"PSUBSCRIBE", p.iter().map(|s| s.clone().into_bytes()).collect()),
     };
     let mut all: Vec<&[u8]> = vec![verb];
@@ -532,7 +541,7 @@ fn publisher(cfg: Arc<Cfg>, id: usize, sh: Arc<Shared>) -> PubOut {
     let mut rng = Rng(id as u64 * 7919 + 1);
     let mut o = PubOut { published: 0, receivers: 0, per_chan: vec![0; cfg.channels], rtt: Hist::new(), error: None };
     let payload = vec![b'x'; cfg.size];
-    let names: Vec<Vec<u8>> = (0..cfg.channels).map(|c| format!("ch:{c}").into_bytes()).collect();
+    let names: Vec<Vec<u8>> = (0..cfg.channels).map(|c| format!("{}:{c}", prefix()).into_bytes()).collect();
     let mut out = Vec::with_capacity(cfg.pipeline * (cfg.size + 64));
     let mut inb = vec![0u8; 64 << 10];
     let mut ilen = 0;
@@ -595,7 +604,7 @@ fn churner(cfg: Arc<Cfg>, id: usize, sh: Arc<Shared>) -> (u64, Option<String>) {
         out.clear();
         for _ in 0..16 {
             // canaux jamais publiés : la structure bouge, aucun message à lire
-            let ch = format!("ch:{}", cfg.channels as u64 + rng.next() % 100_000);
+            let ch = format!("{}:{}", prefix(), cfg.channels as u64 + rng.next() % 100_000);
             cmd(&mut out, &[b"SUBSCRIBE", ch.as_bytes()]);
             cmd(&mut out, &[b"UNSUBSCRIBE", ch.as_bytes()]);
         }
