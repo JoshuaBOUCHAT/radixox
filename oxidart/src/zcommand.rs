@@ -565,14 +565,14 @@ impl OxidArt {
     }
 
     /// ZREM : nombre de membres retirés ; un ZSet vidé disparaît.
-    pub fn cmd_zrem(&mut self, key: &[u8], members: &[SharedByte]) -> Result<u32, RedisType> {
+    pub fn cmd_zrem<M: AsRef<[u8]>>(&mut self, key: &[u8], members: &[M]) -> Result<u32, RedisType> {
         debug_assert!(!members.is_empty());
         let (removed, empty) = {
             let Some(val) = self.get_ref(key) else {
                 return Ok(0);
             };
             let zset = zset_mut(val.zset_idx()?);
-            let removed = members.iter().filter(|m| zset.remove(m).is_some()).count() as u32;
+            let removed = members.iter().filter(|m| zset.remove(m.as_ref()).is_some()).count() as u32;
             (removed, zset.is_empty())
         };
         if empty {

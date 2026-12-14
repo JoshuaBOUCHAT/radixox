@@ -17,7 +17,7 @@ pub fn cmd_sadd(art: &mut OxidArt, key: &[u8], members: &[SharedByte]) -> Frame 
     }
 }
 
-pub fn cmd_srem(art: &mut OxidArt, key: &[u8], members: &[SharedByte]) -> Frame {
+pub fn cmd_srem(art: &mut OxidArt, key: &[u8], members: &[&[u8]]) -> Frame {
     match art.cmd_srem(key, members) {
         Ok(count) => Frame::Integer(count as i64),
         Err(redis_type) => Frame::Error(format!(
@@ -27,7 +27,7 @@ pub fn cmd_srem(art: &mut OxidArt, key: &[u8], members: &[SharedByte]) -> Frame 
     }
 }
 
-pub fn cmd_sismember(art: &mut OxidArt, key: &[u8], member: SharedByte) -> Frame {
+pub fn cmd_sismember(art: &mut OxidArt, key: &[u8], member: &[u8]) -> Frame {
     match art.cmd_sismember(key, member) {
         Ok(exists) => Frame::Integer(if exists { 1 } else { 0 }),
         Err(redis_type) => Frame::Error(format!(

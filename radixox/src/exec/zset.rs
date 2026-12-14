@@ -81,7 +81,7 @@ pub fn zrange_reply(
     }
 }
 
-pub fn cmd_zscore(art: &mut OxidArt, key: &[u8], member: SharedByte) -> Frame {
+pub fn cmd_zscore(art: &mut OxidArt, key: &[u8], member: &[u8]) -> Frame {
     match art.cmd_zscore(key, member) {
         Ok(Some(score)) => score_bulk(score),
         Ok(None) => Frame::Null,
@@ -128,7 +128,7 @@ pub fn zmscore_reply(art: &mut OxidArt, key: &[u8], members: &[&[u8]], out: &mut
     }
 }
 
-pub fn cmd_zrem(art: &mut OxidArt, key: &[u8], members: &[SharedByte]) -> Frame {
+pub fn cmd_zrem(art: &mut OxidArt, key: &[u8], members: &[&[u8]]) -> Frame {
     match art.cmd_zrem(key, members) {
         Ok(removed) => Frame::Integer(removed as i64),
         Err(redis_type) => Frame::Error(format!(

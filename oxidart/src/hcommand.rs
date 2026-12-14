@@ -230,7 +230,7 @@ impl OxidArt {
     /// HDEL - delete one or more hash fields.
     /// Returns the number of fields that were removed.
     /// Auto-deletes the key if the hash becomes empty.
-    pub fn cmd_hdel(&mut self, key: &[u8], fields: &[SharedByte]) -> Result<u32, RedisType> {
+    pub fn cmd_hdel<F: AsRef<[u8]>>(&mut self, key: &[u8], fields: &[F]) -> Result<u32, RedisType> {
         debug_assert!(!fields.is_empty());
         match self.get_ref(key).map(|v| v.tag) {
             None => return Ok(0),
@@ -239,7 +239,7 @@ impl OxidArt {
         }
         let v = self.value_mut(key).expect("Hash vivant");
         let mut h = HashMut { tag: v.tag, val: v.val, node: v.node };
-        let deleted = fields.iter().filter(|f| h.remove(f)).count() as u32;
+        let deleted = fields.iter().filter(|f| h.remove(f.as_ref())).count() as u32;
         if h.len() == 0 {
             self.del(key);
         }
@@ -278,15 +278,15 @@ impl OxidArt {
 
     /// HMGET - get the values of multiple hash fields.
     /// Returns a vector with the same length as fields, with None for missing fields.
-    pub fn cmd_hmget(
+    pub fn cmd_hmget<F: AsRef<[u8]>>(
         &mut self,
         key: &[u8],
-        fields: &[SharedByte],
+        fields: &[F],
     ) -> Result<Vec<Option<SharedByte>>, RedisType> {
         let Some(h) = self.hash_view(key)? else {
             return Ok(vec![None; fields.len()]);
         };
-        Ok(fields.iter().map(|f| h.get(f).cloned()).collect())
+        Ok(fields.iter().map(|f| h.get(f.as_ref()).cloned()).collect())
     }
 
     /// HINCRBY - increment a hash field by an integer value.
@@ -295,11 +295,12 @@ impl OxidArt {
     pub fn cmd_hincrby(
         &mut self,
         key: &[u8],
-        field: SharedByte,
+        field: impl AsRef<[u8]>,
         increment: i64,
     ) -> Result<i64, TypeError> {
+        let field = field.as_ref();
         let mut h = self.hash_mut(key, None)?;
-        let current = match h.get(&field) {
+        let current = match h.get(field) {
             Some(bytes) => {
                 let s = core::str::from_utf8(bytes).map_err(|_| TypeError::NotAInt)?;
                 s.parse::<i64>().map_err(|_| TypeError::NotAInt)?
@@ -307,7 +308,7 @@ impl OxidArt {
             None => 0,
         };
         let new_val = current.checked_add(increment).ok_or(TypeError::NotAInt)?;
-        h.set(field, SharedByte::from_slice(new_val.to_string()));
+        h.set(SharedByte::from_slice(field), SharedByte::from_slice(new_val.to_string()));
         Ok(new_val)
     }
 }

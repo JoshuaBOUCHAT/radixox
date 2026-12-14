@@ -35,7 +35,7 @@ pub fn cmd_hgetall(art: &mut OxidArt, key: &[u8]) -> Frame {
     }
 }
 
-pub fn cmd_hdel(art: &mut OxidArt, key: &[u8], fields: &[SharedByte]) -> Frame {
+pub fn cmd_hdel(art: &mut OxidArt, key: &[u8], fields: &[&[u8]]) -> Frame {
     match art.cmd_hdel(key, fields) {
         Ok(count) => Frame::Integer(count as i64),
         Err(_) => {
@@ -80,7 +80,7 @@ pub fn cmd_hvals(art: &mut OxidArt, key: &[u8]) -> Frame {
     }
 }
 
-pub fn cmd_hmget(art: &mut OxidArt, key: &[u8], fields: &[SharedByte]) -> Frame {
+pub fn cmd_hmget(art: &mut OxidArt, key: &[u8], fields: &[&[u8]]) -> Frame {
     match art.cmd_hmget(key, fields) {
         Ok(values) => Frame::Array(
             values
@@ -97,7 +97,7 @@ pub fn cmd_hmget(art: &mut OxidArt, key: &[u8], fields: &[SharedByte]) -> Frame 
     }
 }
 
-pub fn cmd_hincrby(art: &mut OxidArt, key: &[u8], field: SharedByte, delta: i64) -> Frame {
+pub fn cmd_hincrby(art: &mut OxidArt, key: &[u8], field: &[u8], delta: i64) -> Frame {
     match art.cmd_hincrby(key, field, delta) {
         Ok(new_val) => Frame::Integer(new_val),
         Err(TypeError::NotAInt) => Frame::Error("ERR hash value is not an integer".into()),
@@ -128,7 +128,7 @@ pub fn cmd_hstrlen(art: &mut OxidArt, key: &[u8], field: &[u8]) -> Frame {
     }
 }
 
-pub fn cmd_hincrbyfloat(art: &mut OxidArt, key: &[u8], field: SharedByte, incr: &[u8]) -> Frame {
+pub fn cmd_hincrbyfloat(art: &mut OxidArt, key: &[u8], field: &[u8], incr: &[u8]) -> Frame {
     use super::float::{FloatErr, add};
     // ordre de Redis : l'incrément (valide, fini), puis le type, puis la valeur du champ
     match add(Some(b"0"), incr) {
@@ -136,14 +136,14 @@ pub fn cmd_hincrbyfloat(art: &mut OxidArt, key: &[u8], field: SharedByte, incr: 
         Err(FloatErr::NanInf) => return Frame::Error("ERR value is NaN or Infinity".into()),
         _ => {}
     }
-    let cur = match art.cmd_hget(key, &field) {
+    let cur = match art.cmd_hget(key, field) {
         Err(_) => return wrongtype(),
         Ok(cur) => cur,
     };
     match add(cur.as_deref(), incr) {
         Ok(r) => {
             let r = SharedByte::from_slice(r);
-            if art.cmd_hset(key, &[(field, r.clone())], None).is_err() {
+            if art.cmd_hset(key, &[(SharedByte::from_slice(field), r.clone())], None).is_err() {
                 return wrongtype();
             }
             Frame::BulkString(r)

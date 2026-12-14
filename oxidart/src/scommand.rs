@@ -245,12 +245,12 @@ impl OxidArt {
         Ok(members.iter().filter(|m| set.add((*m).clone())).count() as u32)
     }
 
-    pub fn cmd_srem(&mut self, key: &[u8], members: &[SharedByte]) -> Result<u32, RedisType> {
+    pub fn cmd_srem<M: AsRef<[u8]>>(&mut self, key: &[u8], members: &[M]) -> Result<u32, RedisType> {
         debug_assert!(!members.is_empty());
         let Some(mut set) = self.set_mut(key)? else {
             return Ok(0);
         };
-        let count = members.iter().filter(|m| set.remove(m)).count() as u32;
+        let count = members.iter().filter(|m| set.remove(m.as_ref())).count() as u32;
         if set.len() == 0 {
             self.del(key);
         }
@@ -266,8 +266,8 @@ impl OxidArt {
         Ok(res)
     }
 
-    pub fn cmd_sismember(&mut self, key: &[u8], member: SharedByte) -> Result<bool, RedisType> {
-        Ok(self.set_view(key)?.is_some_and(|s| s.contains(&member)))
+    pub fn cmd_sismember(&mut self, key: &[u8], member: impl AsRef<[u8]>) -> Result<bool, RedisType> {
+        Ok(self.set_view(key)?.is_some_and(|s| s.contains(member.as_ref())))
     }
 
     pub fn cmd_scard(&mut self, key: &[u8]) -> Result<u32, RedisType> {

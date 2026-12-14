@@ -317,13 +317,14 @@ pub fn hint_field<'c>(cmd: &'c Cmd<'_>) -> Option<(&'c [u8], oxidart::ZProbe)> {
         Cmd::HGet { field, .. } | Cmd::HExists { field, .. } => Some((field, Index)),
         Cmd::HIncrBy { field, .. } | Cmd::SIsMember { member: field, .. } => Some((field, Index)),
         Cmd::HSet { fields, .. } => fields.first().map(|(f, _)| (f.as_slice(), Index)),
-        Cmd::HDel { fields, .. } | Cmd::HMGet { fields, .. } => fields.first().map(|f| (f.as_slice(), Index)),
-        Cmd::SAdd { members, .. } | Cmd::SRem { members, .. } => members.first().map(|m| (m.as_slice(), Index)),
+        Cmd::HDel { fields, .. } | Cmd::HMGet { fields, .. } => fields.first().map(|f| (*f, Index)),
+        Cmd::SAdd { members, .. } => members.first().map(|m| (m.as_slice(), Index)),
+        Cmd::SRem { members, .. } => members.first().map(|m| (*m, Index)),
         Cmd::ZScore { member, .. } => Some((member, Index)),
         Cmd::ZMScore { members, .. } => members.first().map(|m| (*m, Index)),
         Cmd::ZRank { member, .. } => Some((member, Tree)),
         Cmd::ZIncrBy { member, .. } => Some((member, Tree)),
-        Cmd::ZRem { members, .. } => members.first().map(|m| (m.as_slice(), Tree)),
+        Cmd::ZRem { members, .. } => members.first().map(|m| (*m, Tree)),
         Cmd::ZAdd { members, .. } => members.first().map(|&(s, m)| (m, Add(s))),
         Cmd::ZRange { range: radixox_lib::cmd::ZRangeBy::Rank(start, stop), rev, limit: None, .. } => {
             Some((&[][..], oxidart::ZProbe::Rank { start: *start, stop: *stop, rev: *rev }))

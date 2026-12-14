@@ -374,7 +374,7 @@ pub enum Cmd<'a> {
     /// HDEL key field [field ...]
     HDel {
         key: &'a [u8],
-        fields: SmallVec<4, SharedByte>,
+        fields: SmallVec<4, &'a [u8]>,
     },
 
     /// HEXISTS key field
@@ -392,13 +392,13 @@ pub enum Cmd<'a> {
     /// HMGET key field [field ...]
     HMGet {
         key: &'a [u8],
-        fields: SmallVec<4, SharedByte>,
+        fields: SmallVec<4, &'a [u8]>,
     },
 
     /// HINCRBY key field delta
     HIncrBy {
         key: &'a [u8],
-        field: SharedByte,
+        field: &'a [u8],
         delta: i64,
     },
     /// HSETNX key field value
@@ -406,7 +406,7 @@ pub enum Cmd<'a> {
     /// HSTRLEN key field
     HStrLen { key: &'a [u8], field: &'a [u8] },
     /// HINCRBYFLOAT key field increment (incrément validé à l'exécution)
-    HIncrByFloat { key: &'a [u8], field: SharedByte, incr: &'a [u8] },
+    HIncrByFloat { key: &'a [u8], field: &'a [u8], incr: &'a [u8] },
     /// HRANDFIELD key [count [WITHVALUES]]
     HRandField { key: &'a [u8], count: Option<i64>, with_values: bool },
 
@@ -420,11 +420,11 @@ pub enum Cmd<'a> {
     /// SREM key member [member ...]
     SRem {
         key: &'a [u8],
-        members: SmallVec<4, SharedByte>,
+        members: SmallVec<4, &'a [u8]>,
     },
 
     /// SISMEMBER key member
-    SIsMember { key: &'a [u8], member: SharedByte },
+    SIsMember { key: &'a [u8], member: &'a [u8] },
 
     /// SCARD key
     SCard(&'a [u8]),
@@ -534,12 +534,12 @@ pub enum Cmd<'a> {
     ZRandMember { key: &'a [u8], count: Option<i64>, with_scores: bool },
 
     /// ZSCORE key member
-    ZScore { key: &'a [u8], member: SharedByte },
+    ZScore { key: &'a [u8], member: &'a [u8] },
 
     /// ZREM key member [member ...]
     ZRem {
         key: &'a [u8],
-        members: SmallVec<4, SharedByte>,
+        members: SmallVec<4, &'a [u8]>,
     },
 
     /// ZUNION / ZINTER / ZDIFF numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE SUM|MIN|MAX]
@@ -1431,16 +1431,16 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         }
         b"hget" => { exact!(2); Cmd::HGet { key: args[0], field: args[1] } }
         b"hgetall" => { exact!(1); Cmd::HGetAll(args[0]) }
-        b"hdel" => { at_least!(2); Cmd::HDel { key: args[0], fields: owned!(1) } }
+        b"hdel" => { at_least!(2); Cmd::HDel { key: args[0], fields: borrowed!(1) } }
         b"hexists" => { exact!(2); Cmd::HExists { key: args[0], field: args[1] } }
         b"hlen" => { exact!(1); Cmd::HLen(args[0]) }
         b"hkeys" => { exact!(1); Cmd::HKeys(args[0]) }
         b"hvals" => { exact!(1); Cmd::HVals(args[0]) }
-        b"hmget" => { at_least!(2); Cmd::HMGet { key: args[0], fields: owned!(1) } }
-        b"hincrby" => { exact!(3); Cmd::HIncrBy { key: args[0], field: sb(args[1]), delta: int(args[2])? } }
+        b"hmget" => { at_least!(2); Cmd::HMGet { key: args[0], fields: borrowed!(1) } }
+        b"hincrby" => { exact!(3); Cmd::HIncrBy { key: args[0], field: args[1], delta: int(args[2])? } }
         b"hsetnx" => { exact!(3); Cmd::HSetNx { key: args[0], field: sb(args[1]), val: sb(args[2]) } }
         b"hstrlen" => { exact!(2); Cmd::HStrLen { key: args[0], field: args[1] } }
-        b"hincrbyfloat" => { exact!(3); Cmd::HIncrByFloat { key: args[0], field: sb(args[1]), incr: args[2] } }
+        b"hincrbyfloat" => { exact!(3); Cmd::HIncrByFloat { key: args[0], field: args[1], incr: args[2] } }
         b"hrandfield" => {
             between!(1, 3);
             let with_values = match args.get(2) {
@@ -1454,8 +1454,8 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
 
         // ── Set ──────────────────────────────────────────────────────────
         b"sadd" => { at_least!(2); Cmd::SAdd { key: args[0], members: owned!(1) } }
-        b"srem" => { at_least!(2); Cmd::SRem { key: args[0], members: owned!(1) } }
-        b"sismember" => { exact!(2); Cmd::SIsMember { key: args[0], member: sb(args[1]) } }
+        b"srem" => { at_least!(2); Cmd::SRem { key: args[0], members: borrowed!(1) } }
+        b"sismember" => { exact!(2); Cmd::SIsMember { key: args[0], member: args[1] } }
         b"scard" => { exact!(1); Cmd::SCard(args[0]) }
         b"smembers" => { exact!(1); Cmd::SMembers(args[0]) }
         b"spop" => {
@@ -1774,8 +1774,8 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
             let count = args.get(1).map(|c| rand_count(c, with_scores)).transpose()?;
             Cmd::ZRandMember { key: args[0], count, with_scores }
         }
-        b"zscore" => { exact!(2); Cmd::ZScore { key: args[0], member: sb(args[1]) } }
-        b"zrem" => { at_least!(2); Cmd::ZRem { key: args[0], members: owned!(1) } }
+        b"zscore" => { exact!(2); Cmd::ZScore { key: args[0], member: args[1] } }
+        b"zrem" => { at_least!(2); Cmd::ZRem { key: args[0], members: borrowed!(1) } }
         b"zincrby" => { exact!(3); Cmd::ZIncrBy { key: args[0], delta: float(args[1])?, member: args[2] } }
         b"zunion" | b"zinter" | b"zdiff" | b"zunionstore" | b"zinterstore" | b"zdiffstore" => {
             let store = lc.ends_with(b"store");
@@ -2212,7 +2212,8 @@ impl<'a> Cmd<'a> {
             Cmd::Unlink(keys) => keys.len(),
             Cmd::HSet { fields, .. } | Cmd::HMSet { fields, .. } => fields.len(),
             Cmd::HDel { fields, .. } => fields.len(),
-            Cmd::SAdd { members, .. } | Cmd::SRem { members, .. } => members.len(),
+            Cmd::SAdd { members, .. } => members.len(),
+            Cmd::SRem { members, .. } => members.len(),
             Cmd::SPop { count, .. } => count.unwrap_or(1) as usize,
             Cmd::ZAdd { members, .. } => members.len(),
             Cmd::ZRem { members, .. } => members.len(),

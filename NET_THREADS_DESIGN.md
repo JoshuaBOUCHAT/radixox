@@ -491,8 +491,13 @@ tel quel : A/B direct entre les deux binaires.
 
 0. Ce document ; mesures de référence : répartition sans pipeline ni SQPOLL et latence
    d'une seule connexion (**faites le 2026-12-12**, §1.2).
-1. **Parse sans allocation** : `Cmd` ne porte que des tranches ; le métier alloue les
-   valeurs à l'écriture. A/B, aucun thread.
+1. **Parse sans allocation**, en deux temps, sans thread :
+   a. *(fait le 2026-12-14)* champs de recherche empruntés : HDEL, HMGET, HINCRBY,
+      HINCRBYFLOAT, SREM, SISMEMBER, ZSCORE, ZREM portent des `&[u8]` (ZSCORE −110
+      instructions). Restent possédés ce qui est stocké (SET, HSET, SADD, LPUSH…), SMOVE et
+      le Pub/Sub (`After` survit au tampon de la frame).
+   b. contexte d'allocation injectable au parse, pour que le worker alloue les valeurs
+      stockées dans ses blocs prêtés (§5.1).
 2. Briques seules : SPSC, sonnette, attente adaptative, sommeil sur futex dans l'anneau,
    allocateur des workers dans des blocs prêtés, tampon de sortie par blocs (pages
    dédiées de `RxAlloc`) et chaîne de jalons ; tests déterministes d'entrelacement.
