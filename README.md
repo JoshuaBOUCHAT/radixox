@@ -14,7 +14,7 @@ client libraries work for the [supported commands](#commands).
 allocator and `memcpy`. No glibc, no musl, no shared library: a 2.9 MB static file you copy
 to any Linux ≥ 6.12 x86-64 machine and run, even under `env -i`; `cargo install radixox`
 builds it too. It costs nothing (same throughput as the glibc build, 1 MB less private
-memory) and passes the whole test suite. [Download it](https://github.com/JoshuaBOUCHAT/radixox/releases/tag/v0.6.0-nostd)
+memory) and passes the whole test suite. [Download it](https://github.com/JoshuaBOUCHAT/radixox/releases/tag/v0.7.1)
 or [build it](#portable-and-static-builds).
 
 ## At a glance
@@ -58,8 +58,8 @@ data that must survive anything**:
 Static binary, nothing to build or install (Linux ≥ 6.12, x86-64 with AVX2):
 
 ```bash
-curl -L https://github.com/JoshuaBOUCHAT/radixox/releases/download/v0.6.0-nostd/radixox-nostd-x86_64-linux-v3.tar.gz | tar xz
-./radixox-nostd-x86_64-linux-v3/radixox          # 127.0.0.1:6379
+curl -L https://github.com/JoshuaBOUCHAT/radixox/releases/download/v0.7.1/radixox-0.7.1-x86_64-linux-v3.tar.gz | tar xz
+./radixox-0.7.1-x86_64-linux-v3/radixox          # 127.0.0.1:6379
 ```
 
 From source:
