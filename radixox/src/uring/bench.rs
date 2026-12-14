@@ -117,6 +117,36 @@ fn push_cmd(b: &mut Vec<u8>, set: bool, key: &[u8], value: &[u8]) {
     }
 }
 
+/// Commande RESP quelconque.
+fn push_args(b: &mut Vec<u8>, args: &[&[u8]]) {
+    b.push(b'*');
+    push_dec(b, args.len() as u64);
+    b.extend_from_slice(b"\r\n");
+    for a in args {
+        push_bulk(b, a);
+    }
+}
+
+/// `<prefix><n>` en décimal dans `out`.
+fn num_key<'a>(prefix: &[u8], n: u64, out: &'a mut [u8; 32]) -> &'a [u8] {
+    out[..prefix.len()].copy_from_slice(prefix);
+    let mut v = Vec::new();
+    push_dec(&mut v, n);
+    out[prefix.len()..prefix.len() + v.len()].copy_from_slice(&v);
+    &out[..prefix.len() + v.len()]
+}
+
+/// Opération de la phase ZSet.
+#[derive(Clone, Copy, Debug)]
+enum ZOp {
+    /// ZADD d'un membre existant, nouveau score (déplacement dans l'ordre).
+    Add,
+    Score,
+    Rank,
+    /// ZRANGE key a a+RANGE-1 WITHSCORES.
+    Range,
+}
+
 /// `memtier-<n>`, comme le `--key-prefix` par défaut de memtier.
 fn memtier_key(n: u64, out: &mut [u8; 32]) -> &[u8] {
     let p = b"memtier-";
@@ -206,6 +236,10 @@ enum Workload {
     UuidLoad { next: u64, enc: Enc },
     /// SET:GET aléatoires sur `uuid(0..n)` (clés existantes).
     UuidRandom { n: u64, set_w: u64, get_w: u64, rng: Rng, enc: Enc },
+    /// ZADD `z:<k>` score `m:<i>`, `keys × members` en tout, ZSet remplis de front.
+    ZFill { next: u64, keys: u64, members: u64 },
+    /// Une opération ZSet sur un ZSet et un membre tirés uniformément.
+    Zset { op: ZOp, keys: u64, members: u64, range: u64, rng: Rng },
 }
 
 impl Workload {
@@ -235,6 +269,36 @@ impl Workload {
                     let set = rng.below(*set_w + *get_w) < *set_w;
                     let key = uuid_key(rng.below(*n), *enc, &mut ub);
                     push_cmd(b, set, key, value);
+                }
+                Workload::ZFill { next, keys, members } => {
+                    if *next == *keys * *members {
+                        return k;
+                    }
+                    let (mut zb, mut mb, mut sb) = ([0u8; 32], [0u8; 32], [0u8; 32]);
+                    let z = num_key(b"z:", *next % *keys, &mut zb);
+                    let m = num_key(b"m:", *next / *keys, &mut mb);
+                    let sc = num_key(b"", mix(*next) % 1_000_000_000, &mut sb);
+                    push_args(b, &[b"ZADD", z, sc, m]);
+                    *next += 1;
+                }
+                Workload::Zset { op, keys, members, range, rng } => {
+                    let (mut zb, mut mb, mut sb, mut eb) = ([0u8; 32], [0u8; 32], [0u8; 32], [0u8; 32]);
+                    let z = num_key(b"z:", rng.below(*keys), &mut zb);
+                    match op {
+                        ZOp::Add => {
+                            let m = num_key(b"m:", rng.below(*members), &mut mb);
+                            let sc = num_key(b"", rng.below(1_000_000_000), &mut sb);
+                            push_args(b, &[b"ZADD", z, sc, m]);
+                        }
+                        ZOp::Score => push_args(b, &[b"ZSCORE", z, num_key(b"m:", rng.below(*members), &mut mb)]),
+                        ZOp::Rank => push_args(b, &[b"ZRANK", z, num_key(b"m:", rng.below(*members), &mut mb)]),
+                        ZOp::Range => {
+                            let a = rng.below(members.saturating_sub(*range).max(1));
+                            let s = num_key(b"", a, &mut sb);
+                            let e = num_key(b"", a + *range - 1, &mut eb);
+                            push_args(b, &[b"ZRANGE", z, s, e, b"WITHSCORES"]);
+                        }
+                    }
                 }
             }
         }
@@ -285,6 +349,7 @@ struct Bench {
     turns: u64,
     /// Temps du cœur par tour, en ns (percentiles).
     turn_ns: Vec<u32>,
+    pmu: Option<Pmu>,
 }
 
 impl Bench {
@@ -306,6 +371,7 @@ impl Bench {
             kernel_time: Duration::ZERO,
             turns: 0,
             turn_ns: Vec::new(),
+            pmu: if env("BENCH_PMU", 1u8) != 0 { Pmu::open() } else { None },
         }
     }
 
@@ -319,6 +385,7 @@ impl Bench {
 
     /// Un tour du thread métier : les appels de `Server::run`, dans l'ordre.
     fn core_turn(&mut self) {
+        let c0 = self.pmu.as_ref().map(Pmu::read);
         let t0 = StdInstant::now();
         let core = &mut self.core;
         core.tick();
@@ -342,6 +409,10 @@ impl Bench {
         core.end_turn();
         core.take_ops(&mut self.ops);
         let dt = t0.elapsed();
+        if let (Some(pmu), Some(c0)) = (self.pmu.as_mut(), c0) {
+            let c1 = pmu.read();
+            pmu.add(&c0, &c1);
+        }
         self.core_time += dt;
         self.turns += 1;
         self.turn_ns.push(dt.as_nanos().min(u32::MAX as u128) as u32);
@@ -511,6 +582,9 @@ impl Bench {
         self.kernel_time = Duration::ZERO;
         self.turns = 0;
         self.turn_ns.clear();
+        if let Some(p) = self.pmu.as_mut() {
+            p.acc = [0; PMU_EVENTS.len()];
+        }
     }
 
     /// Résultats de la phase, puis remise à zéro des compteurs.
@@ -550,6 +624,10 @@ impl Bench {
             pct(&t, 0.999),
             pct(&t, 1.0)
         );
+        let cmds = c.cmds;
+        if let Some(p) = self.pmu.as_mut() {
+            p.report(cmds);
+        }
         println!(
             "  mémoire          used_memory {:.1} Mo, RSS {:.1} Mo",
             self.core.used_memory() as f64 / MB,
@@ -561,6 +639,80 @@ impl Bench {
 
 const MB: f64 = (1u64 << 20) as f64;
 
+// ---------------------------------------------------------------------------
+// Compteurs matériels (perf_event_open), espace utilisateur seul, autour du cœur
+
+/// Événements du groupe, dans l'ordre de lecture.
+const PMU_EVENTS: [(&str, u32, u64); 5] = [
+    ("cycles", 0, 0),           // PERF_COUNT_HW_CPU_CYCLES
+    ("instructions", 0, 1),     // PERF_COUNT_HW_INSTRUCTIONS
+    ("branch-misses", 0, 5),    // PERF_COUNT_HW_BRANCH_MISSES
+    ("L1d-misses", 3, 0x10000), // HW_CACHE : L1D | READ | MISS
+    ("cache-misses", 0, 3),     // PERF_COUNT_HW_CACHE_MISSES (dernier niveau)
+];
+
+/// Groupe de compteurs lus au début et à la fin de chaque tour du cœur.
+/// `None` si le noyau refuse (perf_event_paranoid, machine virtuelle).
+struct Pmu {
+    leader: i32,
+    acc: [u64; PMU_EVENTS.len()],
+}
+
+impl Pmu {
+    fn open() -> Option<Self> {
+        let mut leader = -1;
+        for &(_, ty, config) in &PMU_EVENTS {
+            // perf_event_attr (taille VER5 = 112 o), champs par position.
+            let mut attr = [0u64; 14];
+            attr[0] = u64::from(ty) | (112u64 << 32);
+            attr[1] = config;
+            attr[4] = 8; // read_format = PERF_FORMAT_GROUP
+            attr[5] = (1 << 5) | (1 << 6); // exclude_kernel | exclude_hv
+            // SAFETY: attr vit pendant l'appel ; pid 0 = ce thread, cpu -1.
+            let fd = unsafe { libc::syscall(libc::SYS_perf_event_open, attr.as_ptr(), 0, -1, leader, 0) } as i32;
+            if fd < 0 {
+                eprintln!("perf_event_open refusé : sans compteurs matériels");
+                return None;
+            }
+            if leader < 0 {
+                leader = fd;
+            }
+        }
+        Some(Self { leader, acc: [0; PMU_EVENTS.len()] })
+    }
+
+    fn read(&self) -> [u64; PMU_EVENTS.len()] {
+        let mut buf = [0u64; 1 + PMU_EVENTS.len()];
+        // SAFETY: tampon de la taille du groupe.
+        let n = unsafe { libc::read(self.leader, buf.as_mut_ptr().cast(), size_of_val(&buf)) };
+        assert_eq!(n as usize, size_of_val(&buf), "lecture du groupe perf");
+        let mut v = [0; PMU_EVENTS.len()];
+        v.copy_from_slice(&buf[1..]);
+        v
+    }
+
+    fn add(&mut self, a: &[u64; PMU_EVENTS.len()], b: &[u64; PMU_EVENTS.len()]) {
+        for i in 0..PMU_EVENTS.len() {
+            self.acc[i] += b[i] - a[i];
+        }
+    }
+
+    fn report(&mut self, cmds: u64) {
+        let [cyc, ins, br, l1, llc] = self.acc;
+        let per = |x: u64| x as f64 / cmds as f64;
+        println!(
+            "  cœur, par cmd    {:.0} instr, {:.0} cycles, IPC {:.2} ; br-miss {:.2}, L1d-miss {:.2}, LLC-miss {:.2}",
+            per(ins),
+            per(cyc),
+            ins as f64 / cyc as f64,
+            per(br),
+            per(l1),
+            per(llc)
+        );
+        self.acc = [0; PMU_EVENTS.len()];
+    }
+}
+
 fn rss() -> u64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -568,11 +720,46 @@ fn rss() -> u64 {
         .map_or(0, |pages| pages * 4096)
 }
 
+/// Saute une réponse RESP2 commençant en `i` ; rend la position suivante.
+fn skip_reply(b: &[u8], i: usize, c: &mut Counts) -> usize {
+    let line_end = i + b[i..].iter().position(|&x| x == b'\n').expect("réponse coupée") + 1;
+    let num = || -> i64 { core::str::from_utf8(&b[i + 1..line_end - 2]).unwrap().parse().unwrap() };
+    match b[i] {
+        b'+' => c.oks += 1,
+        b'-' => c.errors += 1,
+        b':' => {}
+        b'$' => match num() {
+            -1 => c.misses += 1,
+            len => {
+                c.hits += 1;
+                return line_end + len as usize + 2;
+            }
+        },
+        b'*' => {
+            let mut j = line_end;
+            let mut tmp = Counts::default();
+            for _ in 0..num().max(0) {
+                j = skip_reply(b, j, &mut tmp);
+            }
+            c.errors += tmp.errors;
+            c.hits += 1;
+            return j;
+        }
+        t => panic!("type de réponse inattendu {:?}", t as char),
+    }
+    line_end
+}
+
 /// Compte les réponses complètes de `b` (le send part entier : jamais coupées).
 fn count_replies(b: &[u8], c: &mut Counts) -> u32 {
     let mut i = 0;
     let mut n = 0;
     while i < b.len() {
+        if b[i] == b'*' {
+            i = skip_reply(b, i, c);
+            n += 1;
+            continue;
+        }
         let line_end = i + b[i..].iter().position(|&x| x == b'\n').expect("réponse coupée") + 1;
         match b[i] {
             b'+' => c.oks += 1,
@@ -740,4 +927,36 @@ fn uuid_core() {
     let mut mixed = Workload::UuidRandom { n: keys, set_w, get_w, rng: Rng(0xB0B), enc };
     let wall = b.run_for(&mut mixed, pipeline, secs);
     b.report(&format!("SET:GET {set_w}:{get_w} aléatoires sur {keys} UUID (SET = écrasement)"), wall);
+}
+
+/// ZSet : `BENCH_ZKEYS` ZSet de `BENCH_ZMEMBERS` membres (scores entiers aléatoires),
+/// puis une phase par opération : ZSCORE, ZRANK, ZADD (nouveau score d'un membre
+/// existant), ZRANGE de `BENCH_ZRANGE` éléments WITHSCORES.
+#[test]
+#[ignore = "bench : cargo test --release -p radixox --lib zset_core -- --ignored --nocapture"]
+fn zset_core() {
+    debug_warning();
+    let secs: f64 = env("BENCH_SECS", 5.0);
+    let clients: u32 = env("BENCH_CLIENTS", 200);
+    let pipeline: usize = env("BENCH_PIPELINE", 1);
+    let keys: u64 = env("BENCH_ZKEYS", 1000);
+    let members: u64 = env("BENCH_ZMEMBERS", 1000);
+    let range: u64 = env("BENCH_ZRANGE", 10);
+
+    let mut b = Bench::new(clients, 0);
+    b.connect_all(clients);
+    let mut fill = Workload::ZFill { next: 0, keys, members };
+    let t = StdInstant::now();
+    while !b.stop {
+        b.turn(&mut fill, pipeline.max(16));
+    }
+    b.drain(&mut fill, pipeline.max(16));
+    b.report(&format!("chargement ZADD : {keys} ZSet × {members} membres, pipeline {}", pipeline.max(16)), t.elapsed());
+
+    for (i, op) in [ZOp::Score, ZOp::Rank, ZOp::Add, ZOp::Range].into_iter().enumerate() {
+        let mut w = Workload::Zset { op, keys, members, range, rng: Rng(0x2E7 + i as u64) };
+        let wall = b.run_for(&mut w, pipeline, secs);
+        let what = if matches!(op, ZOp::Range) { format!("ZRANGE {range} WITHSCORES") } else { format!("{op:?}") };
+        b.report(&format!("{what} : {clients} clients, pipeline {pipeline}"), wall);
+    }
 }
