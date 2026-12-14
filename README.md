@@ -255,7 +255,7 @@ dump on a SATA SSD. RadixOx writes its files from an io_uring worker on CPU 1
 |---|---|---|---|---|---|---|
 | RadixOx | **30 s** | 7.7 GiB | **224,731** (−14 %) | +0.65 GiB (+8 %) | 1.21 ms | **14.5 s** |
 | Valkey, fork (default) | 51 s | 7.8 GiB | 167,692 (−6 %) | +2.9 GiB (+31 %) | **0.82 ms** | 21.3 s |
-| Valkey, forkless (opt-in) | 54 s | | 148,477 (−17 %) | **~0** | 2.32 ms | |
+| Valkey, forkless (opt-in) | 54 s | 7.8 GiB | 148,477 (−17 %) | **~0** | 2.32 ms | 21.2 s |
 
 - **No fork, by default.** RadixOx saves from its serving thread, in slices, behind a
   copy-on-write barrier inside the process: only the values written during the save are
