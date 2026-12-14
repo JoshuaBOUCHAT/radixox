@@ -1273,3 +1273,23 @@ Les deux écarts avec Valkey viennent de la forme, pas du code :
 Pistes, à décider : éléments courts en ligne dans le bloc (listpack dans un bloc de taille
 fixe) ; petite forme pour les List courtes ; index grossier par groupes de blocs pour les
 positions.
+
+
+### 13.13 Score dans l'objet du membre (2026-12-14)
+
+Mesuré contre Valkey 9.2.1 (grands ZSet en B+tree depuis la 9.2) : 73 o/membre contre 59
+au classement de 10M membres. Décomposition (`memory_breakdown`, membres de 14 o) : objets
+20 + table 8 + B+tree 16 + **index 23** = 67. L'entrée d'index `{empreinte, poignée,
+score}` gardait une deuxième copie du score ; une recherche lit de toute façon l'objet pour
+comparer le membre. L'objet devient `score (8 o, LE) ++ membre` (`large::new_member`,
+`score_of`, `handle::new_obj_with` / `bytes_mut`) et l'entrée d'index `{empreinte,
+poignée}` : seau de 128 o à **23** entrées au lieu de 9. ZSCORE, ZADD d'un membre présent,
+ZREM : même nombre d'accès (le score est lu dans l'objet déjà chargé pour la
+comparaison). Mise à jour d'un score : écrite dans l'objet hors barrière ; la save lit les
+scores des feuilles (§13.7), jamais celui de l'objet.
+
+Après : objets 28 + table 8 + B+tree 16 + index 10,2 (dont 2,2 de répertoires) = **62,1**
+(`memory_breakdown`) ; mesuré : 62 o/membre au classement (Valkey 59), 62 / 70 pour des
+membres de 11 / 19 o (Valkey 62 / 62). Débit du classement inchangé (243k p1, 986k p16).
+Pistes suivantes : répertoires de l'index (1 pour 3,7 seaux), table des poignées (8 o),
+en-tête d'objet (6 o).

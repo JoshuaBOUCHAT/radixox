@@ -87,7 +87,7 @@ pub fn step(mut budget: u32) -> bool {
     {
         let ZSet::Large(z) = crate::value::zset_mut(*zset) else { unreachable!("cimetière d'un petit ZSet") };
         BTree::free_step(stack, &mut budget, |h| {
-            z.index.remove_by(super::large::rehash(h), |x, _| x == h).expect("entrée périmée");
+            z.index.remove(super::large::rehash(h), |x| x == h).expect("entrée périmée");
             z.stale -= 1;
             super::save::free_handle(h);
         });

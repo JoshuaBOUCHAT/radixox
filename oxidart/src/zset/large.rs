@@ -17,11 +17,34 @@ pub fn member_hash(m: &[u8]) -> u64 {
     valart().probe_hash(m)
 }
 
-/// Octets du membre `h`.
+/// Octets du membre `h`. L'objet est `score (8 o, LE) ++ membre`.
 #[inline]
 pub fn member(h: u32) -> &'static [u8] {
     // SAFETY: poignée tenue par le ZSet ; lue avant toute libération ou pas du GC.
-    unsafe { handle::bytes(h) }
+    unsafe { handle::bytes(h).get_unchecked(SCORE..) }
+}
+
+/// Octets du score devant le membre dans son objet.
+const SCORE: usize = 8;
+
+/// Score (encodé) du membre `h`, lu dans son objet : l'index ne garde que la poignée, et
+/// une recherche lit l'objet de toute façon pour comparer le membre.
+#[inline]
+pub fn score_of(h: u32) -> u64 {
+    // SAFETY: comme `member` ; un objet de ZSet a toujours ses 8 o de score.
+    unsafe { u64::from_le_bytes(*(handle::bytes(h).as_ptr() as *const [u8; SCORE])) }
+}
+
+#[inline]
+fn set_score(h: u32, s: u64) {
+    // SAFETY: comme `member` ; la save lit les scores dans les feuilles, pas ici.
+    unsafe { handle::bytes_mut(h)[..SCORE].copy_from_slice(&s.to_le_bytes()) }
+}
+
+/// Nouvel objet du membre `m` de score `s`. `None` : table des poignées pleine.
+#[inline]
+pub fn new_member(s: u64, m: &[u8]) -> Option<u32> {
+    handle::new_obj_with(&s.to_le_bytes(), m)
 }
 
 #[inline]
@@ -168,7 +191,7 @@ impl ZLarge {
     pub fn from_sorted<'a>(entries: impl ExactSizeIterator<Item = (u64, &'a [u8])>) -> Option<Self> {
         let mut hs = Vec::with_capacity(entries.len());
         for (s, m) in entries {
-            match handle::new_obj(m) {
+            match new_member(s, m) {
                 Some(h) => hs.push((s, h)),
                 None => {
                     for (_, h) in hs {
@@ -192,7 +215,9 @@ impl ZLarge {
             if index.find(hm, |x| member(x) == member(h)).is_some() {
                 return true;
             }
-            index.insert(hm, h, s, rehash);
+            debug_assert_eq!(score_of(h), s);
+            let _ = s;
+            index.insert(hm, h, rehash);
             false
         });
         let mut z = Self { tree, index, stale: 0 };
@@ -218,14 +243,17 @@ impl ZLarge {
     /// `(poignée, score)` de `m`.
     #[inline]
     pub fn get(&self, m: &[u8]) -> Option<(u32, u64)> {
-        self.find_live(member_hash(m), m).map(Index::entry)
+        self.find_live(member_hash(m), m).map(|l| {
+            let h = Index::entry(l);
+            (h, score_of(h))
+        })
     }
 
     /// Entrée de `m` (hash `hm`) dans l'index, sauf entrée périmée (membre décroché pas
     /// encore nettoyé : sa poignée vit encore, le B+tree ne la contient plus).
     #[inline]
     fn find_live(&self, hm: u64, m: &[u8]) -> Option<super::index::Loc> {
-        self.index.find_by(hm, |h, s| member(h) == m && (self.stale == 0 || self.tree.find(s, h, &tie).is_some()))
+        self.index.find(hm, |h| member(h) == m && (self.stale == 0 || self.tree.find(score_of(h), h, &tie).is_some()))
     }
 
     /// Retire les rangs `[lo, hi)` ; `zset` : idx de l'en-tête. Au-delà de [`CUT_MIN`], les
@@ -242,7 +270,7 @@ impl ZLarge {
         }
         for _ in 0..(hi - lo) - cut {
             let (s, h) = BTree::entry(self.tree.select(lo).expect("rang de la plage"));
-            self.index.remove_by(rehash(h), |x, _| x == h).expect("entrée d'index");
+            self.index.remove(rehash(h), |x| x == h).expect("entrée d'index");
             let ok = self.tree.remove(s, h, &tie);
             debug_assert!(ok);
             super::save::free_handle(h);
@@ -261,16 +289,17 @@ impl ZLarge {
     pub fn upsert(&mut self, m: &[u8], f: impl FnOnce(Option<u64>) -> Option<u64>) -> Option<Added> {
         let hm = member_hash(m);
         if let Some(loc) = self.find_live(hm, m) {
-            let (h, old) = Index::entry(loc);
+            let h = Index::entry(loc);
+            let old = score_of(h);
             let Some(s) = f(Some(old)).filter(|&s| s != old) else { return Some(Added::Unchanged) };
             self.tree.update(old, h, s, &tie);
-            Index::set_score(loc, s);
+            set_score(h, s);
             return Some(Added::Updated(old));
         }
         let Some(s) = f(None) else { return Some(Added::Unchanged) };
-        let h = handle::new_obj(m)?;
+        let h = new_member(s, m)?;
         self.tree.insert(s, h, &tie);
-        self.index.insert(hm, h, s, rehash);
+        self.index.insert(hm, h, rehash);
         Some(Added::New)
     }
 
@@ -278,9 +307,10 @@ impl ZLarge {
     pub fn remove(&mut self, m: &[u8]) -> Option<u64> {
         let stale = self.stale;
         let tree = self.tree;
-        let (h, s) = self
+        let h = self
             .index
-            .remove_by(member_hash(m), |h, s| member(h) == m && (stale == 0 || tree.find(s, h, &tie).is_some()))?;
+            .remove(member_hash(m), |h| member(h) == m && (stale == 0 || tree.find(score_of(h), h, &tie).is_some()))?;
+        let s = score_of(h);
         let ok = self.tree.remove(s, h, &tie);
         debug_assert!(ok);
         super::save::free_handle(h);
@@ -342,8 +372,8 @@ impl ZLarge {
             return Err(format!("arbre {} entrées + {} périmées, index {}", self.tree.len(), self.stale, self.index.len()));
         }
         for (s, h) in self.tree.iter() {
-            match self.index.find(rehash(h), |x| x == h).map(Index::entry) {
-                Some((_, is)) if is == s => {}
+            match self.index.find(rehash(h), |x| x == h).map(|l| score_of(Index::entry(l))) {
+                Some(is) if is == s => {}
                 other => return Err(format!("poignée {h} : arbre {s}, index {other:?}")),
             }
         }

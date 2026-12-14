@@ -899,7 +899,7 @@ mod breakdown {
             bt / n,
             n / (leaves as f64 * 41.0),
             ix / n,
-            n / (buckets as f64 * 9.0)
+            n / (buckets as f64 * super::index::B as f64)
         );
         eprintln!("total {:.1} o/m", (table as f64 + pool as f64 + bt + ix) / n);
     }

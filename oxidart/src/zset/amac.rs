@@ -17,7 +17,7 @@ use radixox_lib::prefetch::prefetch_l1;
 
 use super::btree::{self, BTree};
 use super::index::{self, Index};
-use super::large::{member, member_hash};
+use super::large::{member, member_hash, score_of};
 use super::{ZSet, encode_score};
 use crate::prefetch_batch::{FieldStep, RANK_AHEAD, ZProbe};
 use crate::value::zset_ref;
@@ -66,7 +66,7 @@ pub(crate) fn step(
                 return FieldStep::ZIdx { level: level + 1 };
             }
             match Index::candidate(*idx, Index::fingerprint(*fh), 0) {
-                Some((i, h, _)) => {
+                Some((i, h)) => {
                     prefetch_l1(handle::slot_ptr(h) as *const u8);
                     FieldStep::ZSlot { i: i as u8 }
                 }
@@ -74,21 +74,21 @@ pub(crate) fn step(
             }
         }
         FieldStep::ZSlot { i } => {
-            let (_, h, _) = Index::candidate(*idx, Index::fingerprint(*fh), i as usize).expect("candidat");
+            let (_, h) = Index::candidate(*idx, Index::fingerprint(*fh), i as usize).expect("candidat");
             prefetch_l1(handle::addr(h) as *const u8);
             FieldStep::ZObj { i }
         }
         FieldStep::ZObj { i } => {
             let f = Index::fingerprint(*fh);
-            let (_, h, old) = Index::candidate(*idx, f, i as usize).expect("candidat");
+            let (_, h) = Index::candidate(*idx, f, i as usize).expect("candidat");
             if member(h) == field {
                 return match zp {
                     ZProbe::Index | ZProbe::Rank { .. } => FieldStep::Done,
-                    ZProbe::Tree | ZProbe::Add(_) => tree(field, old, *zidx, idx, zscore),
+                    ZProbe::Tree | ZProbe::Add(_) => tree(field, score_of(h), *zidx, idx, zscore),
                 };
             }
             match Index::candidate(*idx, f, i as usize + 1) {
-                Some((j, h, _)) => {
+                Some((j, h)) => {
                     prefetch_l1(handle::slot_ptr(h) as *const u8);
                     FieldStep::ZSlot { i: j as u8 }
                 }

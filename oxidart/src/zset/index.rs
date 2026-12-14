@@ -22,8 +22,8 @@
 use crate::prelude::*;
 use radixox_lib::hislab::HiSlab;
 
-/// Entrées par seau.
-pub const B: usize = 9;
+/// Entrées par seau : `{empreinte, poignée}`, 5 o (le score vit dans l'objet du membre).
+pub const B: usize = 23;
 const FANOUT: usize = 16;
 const LEVELS: usize = 16;
 const NONE: u32 = u32::MAX;
@@ -37,11 +37,9 @@ struct Bucket {
     ctrl: [u8; B],
     /// Seau suivant de la chaîne (au-delà des 16 niveaux seulement).
     next: u32,
-    handles: [u32; B],
     /// Répertoire parent, seau précédent d'une chaîne, ou `NONE` (racine) : compactage.
-    /// Dans les 4 octets que l'alignement des scores laissait libres.
     parent: u32,
-    scores: [u64; B],
+    handles: [u32; B],
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +129,7 @@ fn dir(i: u32) -> &'static mut Dir {
 }
 
 fn new_bucket() -> u32 {
-    slab().insert(INode { b: Bucket { n: 0, ctrl: [0; B], next: NONE, handles: [0; B], parent: NONE, scores: [0; B] } })
+    slab().insert(INode { b: Bucket { n: 0, ctrl: [0; B], next: NONE, parent: NONE, handles: [0; B] } })
 }
 
 fn new_dir(child: u32, span: u8) -> u32 {
@@ -244,23 +242,16 @@ impl Index {
     }
 
     /// Chaînes AMAC, au seau : premier candidat d'empreinte `f` à partir du rang `from`
-    /// (maillon `b` seulement) : `(rang, poignée, score)`.
+    /// (maillon `b` seulement) : `(rang, poignée)`.
     #[inline]
-    pub fn candidate(b: u32, f: u8, from: usize) -> Option<(usize, u32, u64)> {
+    pub fn candidate(b: u32, f: u8, from: usize) -> Option<(usize, u32)> {
         let bk = bucket(b);
-        (from..bk.n as usize).find(|&i| bk.ctrl[i] == f).map(|i| (i, bk.handles[i], bk.scores[i]))
+        (from..bk.n as usize).find(|&i| bk.ctrl[i] == f).map(|i| (i, bk.handles[i]))
     }
 
     /// Entrée du membre de hash `h` (`eq` : la poignée désigne-t-elle ce membre ?).
     #[inline]
     pub fn find(&self, h: u64, eq: impl Fn(u32) -> bool) -> Option<Loc> {
-        self.find_by(h, |x, _| eq(x))
-    }
-
-    /// Comme [`find`](Self::find), `eq(poignée, score)` (validation des entrées périmées
-    /// après un retrait de plage, `ZLarge`).
-    #[inline]
-    pub fn find_by(&self, h: u64, eq: impl Fn(u32, u64) -> bool) -> Option<Loc> {
         if self.root == NONE {
             return None;
         }
@@ -274,7 +265,7 @@ impl Index {
         loop {
             let bk = bucket(b);
             for i in 0..bk.n as usize {
-                if bk.ctrl[i] == f && eq(bk.handles[i], bk.scores[i]) {
+                if bk.ctrl[i] == f && eq(bk.handles[i]) {
                     return Some(Loc { node: b, i: i as u8 });
                 }
             }
@@ -285,19 +276,14 @@ impl Index {
         }
     }
 
+    /// Poignée de l'entrée.
     #[inline]
-    pub fn entry(loc: Loc) -> (u32, u64) {
-        let bk = bucket(loc.node);
-        (bk.handles[loc.i as usize], bk.scores[loc.i as usize])
+    pub fn entry(loc: Loc) -> u32 {
+        bucket(loc.node).handles[loc.i as usize]
     }
 
-    #[inline]
-    pub fn set_score(loc: Loc, s: u64) {
-        bucket(loc.node).scores[loc.i as usize] = s;
-    }
-
-    /// Ajoute `(poignée, score)` de hash `h`, membre absent.
-    pub fn insert(&mut self, h: u64, handle: u32, score: u64, rehash: impl Fn(u32) -> u64) {
+    /// Ajoute la poignée `handle` de hash `h`, membre absent.
+    pub fn insert(&mut self, h: u64, handle: u32, rehash: impl Fn(u32) -> u64) {
         self.len += 1;
         if self.root == NONE {
             self.root = new_bucket();
@@ -306,7 +292,7 @@ impl Index {
         loop {
             let (b, level) = self.descend(h, &mut path);
             if level == LEVELS {
-                Self::chain_push(b, h, handle, score);
+                Self::chain_push(b, h, handle);
                 return;
             }
             let bk = bucket(b);
@@ -314,7 +300,6 @@ impl Index {
                 let n = bk.n as usize;
                 bk.ctrl[n] = fp(h);
                 bk.handles[n] = handle;
-                bk.scores[n] = score;
                 bk.n += 1;
                 return;
             }
@@ -368,21 +353,19 @@ impl Index {
                 let n = dst.n as usize;
                 dst.ctrl[n] = src.ctrl[i];
                 dst.handles[n] = src.handles[i];
-                dst.scores[n] = src.scores[i];
                 dst.n += 1;
             }
         }
     }
 
     /// Ajout au-delà des 16 niveaux : premier maillon de la chaîne qui a de la place.
-    fn chain_push(mut b: u32, h: u64, handle: u32, score: u64) {
+    fn chain_push(mut b: u32, h: u64, handle: u32) {
         loop {
             let bk = bucket(b);
             if (bk.n as usize) < B {
                 let n = bk.n as usize;
                 bk.ctrl[n] = fp(h);
                 bk.handles[n] = handle;
-                bk.scores[n] = score;
                 bk.n += 1;
                 return;
             }
@@ -395,13 +378,8 @@ impl Index {
         }
     }
 
-    /// Retire le membre de hash `h` ; rend `(poignée, score)`.
-    pub fn remove(&mut self, h: u64, eq: impl Fn(u32) -> bool) -> Option<(u32, u64)> {
-        self.remove_by(h, |x, _| eq(x))
-    }
-
-    /// Comme [`remove`](Self::remove), `eq(poignée, score)`.
-    pub fn remove_by(&mut self, h: u64, eq: impl Fn(u32, u64) -> bool) -> Option<(u32, u64)> {
+    /// Retire le membre de hash `h` ; rend sa poignée.
+    pub fn remove(&mut self, h: u64, eq: impl Fn(u32) -> bool) -> Option<u32> {
         if self.root == NONE {
             return None;
         }
@@ -412,7 +390,7 @@ impl Index {
         let mut b = head;
         let at = loop {
             let bk = bucket(b);
-            if let Some(i) = (0..bk.n as usize).find(|&i| bk.ctrl[i] == f && eq(bk.handles[i], bk.scores[i])) {
+            if let Some(i) = (0..bk.n as usize).find(|&i| bk.ctrl[i] == f && eq(bk.handles[i])) {
                 break i;
             }
             if bk.next == NONE {
@@ -420,7 +398,7 @@ impl Index {
             }
             b = bk.next;
         };
-        let out = (bucket(b).handles[at], bucket(b).scores[at]);
+        let out = bucket(b).handles[at];
         self.len -= 1;
         // Le trou prend la dernière entrée du dernier maillon.
         let (mut tail, mut before) = (head, NONE);
@@ -433,7 +411,6 @@ impl Index {
         let bk = bucket(b);
         bk.ctrl[at] = tb.ctrl[last];
         bk.handles[at] = tb.handles[last];
-        bk.scores[at] = tb.scores[last];
         bucket(tail).n -= 1;
         if bucket(tail).n == 0 && before != NONE {
             free_node(tail);
@@ -480,7 +457,6 @@ impl Index {
                 for i in 0..nb {
                     bk.ctrl[na + i] = bb.ctrl[i];
                     bk.handles[na + i] = bb.handles[i];
-                    bk.scores[na + i] = bb.scores[i];
                 }
                 bk.n += nb as u8;
                 free_node(other);
@@ -508,9 +484,9 @@ impl Index {
         }
     }
 
-    /// Toutes les entrées `(poignée, score)`, chaque nœud une fois.
-    pub fn for_each(&self, mut f: impl FnMut(u32, u64)) {
-        fn rec(i: u32, f: &mut impl FnMut(u32, u64)) {
+    /// Toutes les poignées, chaque nœud une fois.
+    pub fn for_each(&self, mut f: impl FnMut(u32)) {
+        fn rec(i: u32, f: &mut impl FnMut(u32)) {
             if is_dir(i) {
                 let dr = *dir(i);
                 let mut s = 0;
@@ -524,7 +500,7 @@ impl Index {
             while b != NONE {
                 let bk = bucket(b);
                 for j in 0..bk.n as usize {
-                    f(bk.handles[j], bk.scores[j]);
+                    f(bk.handles[j]);
                 }
                 b = bk.next;
             }
@@ -678,7 +654,7 @@ impl Index {
             return Err(format!("len {} mais {n} entrées", self.len));
         }
         let mut err = None;
-        self.for_each(|handle, _| {
+        self.for_each(|handle| {
             if err.is_none() && self.find(rehash(handle), |x| x == handle).is_none() {
                 err = Some(format!("poignée {handle} introuvable par son hash"));
             }
@@ -725,7 +701,7 @@ mod tests {
             let rehash = hasher(mask);
             let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ mask);
             let mut idx = Index::new();
-            let mut model: HashMap<u32, u64> = HashMap::new();
+            let mut model: HashMap<u32, ()> = HashMap::new();
             let mut keys: Vec<u32> = Vec::new();
             let mut next = 0u32;
             for step in 0..40_000 {
@@ -733,29 +709,27 @@ mod tests {
                 if keys.is_empty() || op < 5 {
                     let h = next;
                     next += 1;
-                    let s = rng.next();
                     assert!(idx.find(rehash(h), |x| x == h).is_none());
-                    idx.insert(rehash(h), h, s, &rehash);
-                    model.insert(h, s);
+                    idx.insert(rehash(h), h, &rehash);
+                    model.insert(h, ());
                     keys.push(h);
                 } else if op < 8 {
                     let i = rng.below(keys.len() as u64) as usize;
                     let h = keys.swap_remove(i);
-                    assert_eq!(idx.remove(rehash(h), |x| x == h), Some((h, model.remove(&h).unwrap())));
+                    assert_eq!(idx.remove(rehash(h), |x| x == h), Some(h));
+                    model.remove(&h).unwrap();
                     assert_eq!(idx.remove(rehash(h), |x| x == h), None);
                 } else {
                     let h = keys[rng.below(keys.len() as u64) as usize];
                     let loc = idx.find(rehash(h), |x| x == h).unwrap();
-                    assert_eq!(Index::entry(loc), (h, model[&h]));
-                    let s = rng.next();
-                    Index::set_score(loc, s);
-                    model.insert(h, s);
+                    assert_eq!(Index::entry(loc), h);
+                    assert!(model.contains_key(&h));
                 }
                 if step % 1999 == 0 || (mask == 0x3 && step % 97 == 0) {
                     idx.verify(&rehash).unwrap();
                     let mut seen = HashMap::new();
-                    idx.for_each(|h, s| {
-                        seen.insert(h, s);
+                    idx.for_each(|h| {
+                        seen.insert(h, ());
                     });
                     assert_eq!(seen, model);
                 }
@@ -781,14 +755,14 @@ mod tests {
         }
     }
 
-    /// Remplissage des seaux sur des hash uniformes (~69 % attendu).
+    /// Remplissage des seaux sur des hash uniformes (~68 % attendu ; 11 o/entrée).
     #[test]
     fn bucket_fill() {
         let rehash = hasher(u64::MAX);
         let mut idx = Index::new();
         let n = 200_000u32;
         for h in 0..n {
-            idx.insert(rehash(h), h, h as u64, &rehash);
+            idx.insert(rehash(h), h, &rehash);
         }
         idx.verify(&rehash).unwrap();
         let (buckets, dirs) = idx.node_counts();
@@ -796,7 +770,7 @@ mod tests {
         let per = (buckets + dirs) as f64 * 128.0 / n as f64;
         assert!(fill > 0.6, "remplissage {fill}");
         eprintln!("index : remplissage {fill:.3}, {buckets} seaux, {dirs} répertoires, {per:.1} o/entrée");
-        assert!(per < 25.0, "{per} o/entrée");
+        assert!(per < 12.0, "{per} o/entrée");
         idx.free_all();
     }
 }

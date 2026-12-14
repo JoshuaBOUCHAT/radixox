@@ -35,12 +35,12 @@ CPU's cache**, so nearly every access goes to DRAM as in production. Values of 6
 | Memory after deleting 63 % of the keys | **3.2 GiB** (−59 %) | 8.9 GiB (−4 %) |
 | `SCAN MATCH user:1234*` (11,111 matches) | **4 ms** | 1,970 ms |
 | 3M user profiles (hashes of 5 fields): memory / ops/s, pipeline 16 | **0.54 GiB** / **2.05 M** | 0.64 GiB / 1.17 M |
-| Leaderboard ZSet of 10M members: memory / ops/s | 0.68 GiB / **241 k** | **0.55 GiB** / 178 k |
+| Leaderboard ZSet of 10M members: memory / ops/s | 0.58 GiB / **243 k** | **0.55 GiB** / 178 k |
 | 15M UUID keys (worst case of a radix tree): memory / ops/s | 1.85 GiB / **282 k** | **1.74 GiB** / 203 k |
 
 Higher throughput in every test here, and a lower p99 in nearly all of them. Less memory
 for plain keys and values and for small hashes, and memory given back after deletions.
-**More memory than Valkey for large sorted sets (+24 %) and random keys (+6 %).** Every weak point is listed in
+**More memory than Valkey for large sorted sets (+5 %) and random keys (+6 %).** Every weak point is listed in
 [Where Valkey is better](#where-valkey-is-better). AOF, `maxmemory`, eviction, replication
 and blocking commands are in [Smaller measurements](#smaller-measurements).
 
@@ -283,7 +283,7 @@ measured once the load has settled.
 | RadixOx | **0.54 GiB** (192 B/hash) | **15.0 s** | **267,404** | **0.30 ms** | **2,051,878** | **0.66 ms** |
 | Valkey | 0.64 GiB (228 B/hash) | 19.0 s | 194,667 | 0.59 ms | 1,170,532 | 1.37 ms |
 | **Leaderboard**: one ZSet of 10M members `player:N`; `ZINCRBY` / `ZREVRANK` / `ZSCORE` / `ZREVRANGE 0 9 WITHSCORES` / `ZRANGEBYSCORE … LIMIT 0 10`, 4/3/1/1/1 | | | | | | |
-| RadixOx | 0.68 GiB (73 B/member) | **19.0 s** | **240,781** | **0.31 ms** | **984,756** | **1.41 ms** |
+| RadixOx | 0.58 GiB (62 B/member) | **19.0 s** | **242,856** | **0.29 ms** | **985,714** | **1.35 ms** |
 | Valkey | **0.55 GiB** (59 B/member) | 26.0 s | 178,307 | 0.65 ms | 639,348 | 2.66 ms |
 | **Random keys**: 15M UUID keys of 36 B, 36 B values; `GET`:`SET` 4:1 (`scripts/uuidload`, throughput only) | | | | | | |
 | RadixOx | 1.85 GiB (132 B/key) | **6.1 s** | **282 k** (Zipf: 283 k) | | **3.54 M** (pipeline 64; Zipf: 3.79 M) | |
@@ -297,9 +297,10 @@ measured once the load has settled.
   `hash-max-listpack-*` limits.
 - Ranks and ranges of a sorted set run on a counted B+tree: +35 % without pipelining,
   +54 % with it. Valkey 9.2 also moved its large sorted sets from a skiplist to a B+tree,
-  and needs 24 % less memory than RadixOx here (59 against 73 bytes per member). RadixOx
-  keeps four structures per member (the member, a handle, a B+tree entry and an index
-  entry); its member index is the largest share and the next thing to shrink.
+  and needs 5 % less memory than RadixOx here (59 against 62 bytes per member). RadixOx
+  keeps one object per member (score and bytes), reached through a handle, and two
+  structures that hold only the handle: a B+tree entry (score and handle, for order and
+  ranks) and an index entry (one byte of hash and the handle, for `ZSCORE`).
 - Random keys share no prefix, which is the worst case of a radix tree: 6 % more memory
   than Valkey, and the speed advantage stays (+39 % without pipelining, +52 % with it,
   hot keys scattered in the key space).
@@ -313,7 +314,9 @@ the size of the database.
 
 ### Where Valkey is better
 
-- **Large sorted sets take 24 % more memory** (73 against 59 bytes per member).
+- **Large sorted sets take 5 % more memory** (62 against 59 bytes per member), and the gap
+  grows with the member: Valkey stays at 62 bytes from 11- to 19-byte members, RadixOx
+  goes from 62 to 70.
 - **Random keys** (UUIDs, hashes) take 6 % more memory: a radix tree saves nothing on
   keys without a common prefix.
 - **Under sustained writes of changing sizes**, RadixOx grows up to 22 % above its loaded

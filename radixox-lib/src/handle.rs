@@ -165,10 +165,10 @@ unsafe fn obj_bytes<'a>(a: usize, in_pool: bool) -> &'a [u8] {
     }
 }
 
-/// Écrit un objet `bytes` de poignée `h` : dans `pool` si possible, sinon en externe.
-/// Rend l'adresse.
-fn write_obj(pool: Option<&mut pool::Pool>, h: u32, bytes: &[u8]) -> usize {
-    let len = bytes.len();
+/// Écrit un objet `head ++ bytes` de poignée `h` : dans `pool` si possible, sinon en
+/// externe. Rend l'adresse.
+fn write_obj(pool: Option<&mut pool::Pool>, h: u32, head: &[u8], bytes: &[u8]) -> usize {
+    let len = head.len() + bytes.len();
     if len <= POOL_MAX_LEN
         && let Some(p) = pool
     {
@@ -177,7 +177,8 @@ fn write_obj(pool: Option<&mut pool::Pool>, h: u32, bytes: &[u8]) -> usize {
             unsafe {
                 (a as *mut u16).write(len as u16);
                 (a.add(2) as *mut u32).write_unaligned(h);
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), a.add(HEADER), len);
+                core::ptr::copy_nonoverlapping(head.as_ptr(), a.add(HEADER), head.len());
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), a.add(HEADER + head.len()), bytes.len());
             }
             return a as usize;
         }
@@ -187,7 +188,8 @@ fn write_obj(pool: Option<&mut pool::Pool>, h: u32, bytes: &[u8]) -> usize {
         let a = external::malloc(EXT_HEADER + len);
         (a as *mut u32).write(len32);
         (a.add(4) as *mut u32).write(h);
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), a.add(EXT_HEADER), len);
+        core::ptr::copy_nonoverlapping(head.as_ptr(), a.add(EXT_HEADER), head.len());
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), a.add(EXT_HEADER + head.len()), bytes.len());
         a as usize
     }
 }
@@ -222,8 +224,13 @@ pub struct Space<'a> {
 impl Space<'_> {
     /// Nouvel objet, copie de `bytes`. `None` : table pleine.
     pub fn new_obj(&mut self, bytes: &[u8]) -> Option<u32> {
+        self.new_obj_with(&[], bytes)
+    }
+
+    /// Nouvel objet, copie de `head ++ bytes`. `None` : table pleine.
+    pub fn new_obj_with(&mut self, head: &[u8], bytes: &[u8]) -> Option<u32> {
         let h = self.table.alloc(0)?;
-        let a = write_obj(self.pool.as_deref_mut(), h, bytes);
+        let a = write_obj(self.pool.as_deref_mut(), h, head, bytes);
         self.table.set(h, a);
         Some(h)
     }
@@ -353,6 +360,26 @@ fn space() -> Space<'static> {
 /// Nouvel objet global, copie de `bytes`. `None` : table pleine.
 pub fn new_obj(bytes: &[u8]) -> Option<u32> {
     Space { pool: global_pool(), table: table() }.new_obj(bytes)
+}
+
+/// Nouvel objet global, copie de `head ++ bytes` (le ZSet y met le score devant le
+/// membre). `None` : table pleine.
+pub fn new_obj_with(head: &[u8], bytes: &[u8]) -> Option<u32> {
+    Space { pool: global_pool(), table: table() }.new_obj_with(head, bytes)
+}
+
+/// Octets de l'objet `h`, modifiables (taille fixe). Hors barrière de save : seul ce que
+/// la save ne lit pas dans l'objet peut changer (le score d'un membre de ZSet : la save
+/// lit celui des feuilles).
+///
+/// # Safety
+/// `h` vivante ; le résultat ne survit ni à sa libération ni à un pas du GC.
+#[inline]
+pub unsafe fn bytes_mut(h: u32) -> &'static mut [u8] {
+    unsafe {
+        let b = space().bytes(h);
+        core::slice::from_raw_parts_mut(b.as_ptr() as *mut u8, b.len())
+    }
 }
 
 /// Octets de l'objet `h`.

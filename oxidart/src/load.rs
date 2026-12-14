@@ -474,7 +474,7 @@ impl<R: Source> DumpReader<R> {
                 if prev.is_some_and(|(ps, ph)| (ps, crate::zset::large::member(ph)) >= (s, m)) {
                     return Err(DumpError("ZSet hors d'ordre").into());
                 }
-                let h = radixox_lib::handle::new_obj(m).ok_or(DumpError("table des poignées pleine"))?;
+                let h = crate::zset::large::new_member(s, m).ok_or(DumpError("table des poignées pleine"))?;
                 Ok((s, h))
             })();
             match r {
