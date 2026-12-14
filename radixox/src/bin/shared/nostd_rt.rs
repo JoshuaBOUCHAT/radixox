@@ -1,23 +1,13 @@
-//! `radixox-nostd` : le même serveur ([`radixox::server`]) sans `std` ni libc
-//! (NOSTD_PLAN.md). Point d'entrée `_start` à nous, `panic` = message puis abort, tas de
-//! RadixOx pour Rust comme pour le C lié (zstd : `malloc` exporté), fonctions mémoire de
-//! `radixox-mem`. Lié statiquement, non PIE (build.rs) : pas de relocations à traiter au
-//! démarrage, pas d'ASLR du binaire. Pas de TLS : rien ici ne lit `%fs`.
-
-#![no_std]
-#![no_main]
+//! Exécution sans `std` ni libc (NOSTD_PLAN.md) : point d'entrée `_start` à nous, `panic`
+//! = message puis abort, fonctions mémoire de `radixox-mem`. Lié statiquement, non PIE
+//! (build.rs) : pas de relocations à traiter au démarrage, pas d'ASLR du binaire. Pas de
+//! TLS : rien ici ne lit `%fs`.
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-compile_error!("radixox-nostd : Linux x86_64 seulement (`_start` en assembleur).");
+compile_error!("radixox sans libc : Linux x86_64 seulement (`_start` en assembleur).");
 
 // memcpy, memmove, memset, memcmp, bcmp sous leurs noms C.
 extern crate radixox_mem;
-
-#[global_allocator]
-static HEAP: radixox_lib::raw_alloc::heap::RxAlloc = radixox_lib::raw_alloc::heap::RxAlloc;
-
-#[path = "shared/c_malloc.rs"]
-mod c_malloc;
 
 // Le noyau saute ici avec `rsp` sur `argc` (puis `argv`, `envp`, auxv), aligné sur 16.
 // Rien à lire : l'environnement vient de `/proc/self/environ` (`radixox_lib::sys::env`).

@@ -1166,13 +1166,13 @@ impl Core {
 
 /// Adresse de la cible `host:port`. Sous `std`, résolue par la libc (`getaddrinfo`,
 /// bloquant : une IP en pratique) ; sans, une IP littérale ou `localhost`.
-#[cfg(feature = "std")]
+#[cfg(radixox_std)]
 fn resolve(host: &str, port: u16) -> Result<Option<core::net::SocketAddr>, String> {
     use std::net::ToSocketAddrs;
     (host, port).to_socket_addrs().map(|mut a| a.next()).map_err(|e| e.to_string())
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(radixox_std))]
 fn resolve(host: &str, port: u16) -> Result<Option<core::net::SocketAddr>, String> {
     let ip = if host == "localhost" { Ok(core::net::IpAddr::from([127, 0, 0, 1])) } else { host.parse() };
     ip.map(|ip| Some(core::net::SocketAddr::new(ip, port)))

@@ -32,7 +32,7 @@ mkdir -p "$OUT"
 
 if [ -z "${RX_BIN:-}" ]; then
   (cd "$ROOT" && cargo nostd -q) || exit 1
-  RX_BIN="$ROOT/target/release/radixox-nostd"
+  RX_BIN="$ROOT/target/release/radixox"
 fi
 (cd "$ROOT/scripts/pubsubload" && cargo build --release -q) || exit 1
 LOAD="$ROOT/scripts/pubsubload/target/release/pubsubload"

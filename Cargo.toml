@@ -13,7 +13,7 @@ members = [
 default-members = ["radixox", "oxidart", "radixox-lib", "radixox-mem", "valart"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 authors = ["Joshua"]
 license = "MIT"
@@ -22,10 +22,10 @@ repository = "https://github.com/JoshuaBOUCHAT/radixox"
 [workspace.dependencies]
 bytes = "1"
 # Sans `std` par défaut (no_std) : chaque crate active `oxidart/std` elle-même.
-oxidart = { path = "oxidart", version = "0.6.0", default-features = false }
+oxidart = { path = "oxidart", version = "0.7.0", default-features = false }
 # Sans `std` par défaut (no_std) : chaque crate active `radixox-lib/std` elle-même.
-radixox-lib = { path = "radixox-lib", version = "0.6.0", default-features = false }
-valart = { path = "valart", version = "0.6.0", default-features = false }
+radixox-lib = { path = "radixox-lib", version = "0.7.0", default-features = false }
+valart = { path = "valart", version = "0.7.0", default-features = false }
 
 
 [profile.profiling]
@@ -37,6 +37,11 @@ debug = true
 inherits = "release"
 lto = true
 debug = false
+# Le binaire `radixox` sans libc ne peut pas dérouler un panic : abort en dev aussi
+# (cargo garde le déroulement pour les tests).
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

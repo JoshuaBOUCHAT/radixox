@@ -46,7 +46,7 @@ mkdir -p "$OUT"
 
 if [ -z "${RX_BIN:-}" ]; then
   (cd "$ROOT" && cargo nostd -q)
-  RX_BIN="$ROOT/target/release/radixox-nostd"
+  RX_BIN="$ROOT/target/release/radixox"
 fi
 
 pids=()

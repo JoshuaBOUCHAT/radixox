@@ -12,7 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 >   ZSet → [`ANALYSE_ART_UNIFIE.md`](ANALYSE_ART_UNIFIE.md) §13 ;
 > - AOF, réplication, journal des commandes → [`DURABILITY_DESIGN.md`](DURABILITY_DESIGN.md) ;
 > - allocation, GC, compactage des slabs, `maxmemory` → [`MEMORY_ARCH.md`](MEMORY_ARCH.md) ;
-> - binaire sans `std` ni libc (`radixox-nostd`, fait le 2026-10-29 ; serveur dans `radixox/src/server.rs`) →
+> - binaire sans `std` ni libc (fait le 2026-10-29, binaire par défaut depuis 0.7.0 ; serveur dans `radixox/src/server.rs`) →
 >   [`NOSTD_PLAN.md`](NOSTD_PLAN.md).
 > - commandes Redis manquantes (lots 1–3, puis MULTI/EXEC et commandes custom en Rust) →
 >   [`COMMANDS_PLAN.md`](COMMANDS_PLAN.md) ;
@@ -43,7 +43,8 @@ radixox-lib/    SharedByte, parseur RESP (cmd.rs) et encodeur, barrière de save
 radixox/        lib no_std : `exec` (commandes, encodage, jobs, BGSAVE), `uring` (cœur sans
                 I/O de la boucle + faux noyau), `ring` (anneau io_uring sur rustix),
                 `server` (couche io_uring, configuration, signaux) ; binaires `radixox`
-                (std, src/bin/uringloop.rs) et `radixox-nostd` (sans libc, src/bin/nostd.rs) ;
+                (src/bin/radixox.rs : sans libc par défaut, std si `std` est lié dans le
+                build — `cfg(radixox_std)` posé par build.rs d'après radixox-lib) ;
                 tests d'intégration
 radixox-mem/    memcpy & co. en Rust pour le binaire sans libc
 scripts/        bench_big.sh (chiffres du README, 15M clés, ~1 h), readme_bench.sh (petites sections du README), bench_vs_valkey.sh, bench_zipf.sh (accès Zipf, CPU par cœur), stress_save.sh,
@@ -56,7 +57,8 @@ le 2026-10-28 ; `~/rust/hislab` n'est plus utilisé par RadixOx).
 ## Commandes
 
 ```bash
-cargo build --release -p radixox          # binaire target/release/radixox
+cargo build --release -p radixox          # binaire target/release/radixox : SANS std ni libc par défaut (depuis 0.7.0), statique
+cargo build --release -p radixox --features std   # le même en processus std (glibc) ; alias `cargo glibc`
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --target x86_64-unknown-linux-musl --target-dir target/portable   # binaire statique portable (sans RUSTFLAGS : native, AVX-512 du 7600X → SIGILL ailleurs) ; README « Portable and static builds »
 cargo run --release --bin radixox         # écoute 127.0.0.1:6379 (RADIXOX_BIND / RADIXOX_PORT)
 
@@ -66,8 +68,8 @@ cargo test -p oxidart --features regex    # arbre (dont tests différentiels con
 cargo test -p radixox-lib                 # parseur, SharedByte, barrière
 cargo build -p radixox-lib -p valart -p oxidart --no-default-features --features oxidart/regex   # #![no_std] + alloc : ne doit pas casser
 cargo build -p radixox --lib --no-default-features   # lib radixox no_std
-cargo nostd                               # = build --release … --features nostd-bin --bin radixox-nostd (alias de .cargo/config.toml) ; binaire sans std ni libc (release seulement : panic = abort) ; README « Portable and static builds »
-RADIXOX_TEST_BIN=$PWD/target/release/radixox-nostd cargo test -p radixox --test '*'   # intégration contre ce binaire
+cargo nostd                               # = build --release -p radixox (alias) ; le binaire sans libc est le défaut
+RADIXOX_TEST_BIN=$PWD/target/release/radixox cargo test -p radixox --test '*'   # intégration contre le binaire sans libc (les tests lient std : sans la variable, ils lancent le binaire glibc de leur build)
 cargo test -p radixox                     # intégration : lance le binaire sur un port de test
 cargo test -p radixox --features eviction  # + LRU/LFU (tests sous cfg(feature = "eviction"))
 ```

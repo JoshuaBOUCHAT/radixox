@@ -5,7 +5,7 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(any(feature = "std", test))]
+#[cfg(any(radixox_std, test))]
 extern crate std;
 
 /// Ce que le prélude de `std` donnait, pour un module `no_std`.

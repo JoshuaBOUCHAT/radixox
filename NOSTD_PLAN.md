@@ -1,5 +1,12 @@
 # Binaire RadixOx sans `std` ni libc — plan de travail
 
+> **0.7.0 (2026-12-14) : le binaire sans libc est le défaut.** Un seul binaire, `radixox`
+> (`src/bin/radixox.rs`) : sans std ni libc, sauf si `std` est lié dans le build
+> (`--features std` → glibc ; tests, par leurs dev-dependencies). radixox-lib annonce
+> `std` (`links`, `DEP_RADIXOX_LIB_STD`) ; build.rs de radixox pose `cfg(radixox_std)` et
+> les arguments d'édition de liens. `panic = "abort"` aussi en dev. Les noms
+> `radixox-nostd`, `nostd-bin`, `uringloop.rs`, `nostd.rs` ci-dessous sont historiques.
+>
 > **ÉTAT (2026-10-29) : FAIT.** Les quatre étapes sont faites, les cinq critères du §0 sont
 > remplis (§8). Le binaire glibc `radixox` reste construit à côté ; le retirer est une
 > décision de l'utilisateur.

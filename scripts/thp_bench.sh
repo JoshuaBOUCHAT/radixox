@@ -118,7 +118,7 @@ phase() {  # nom pipeline pid [args memtier…]
 cmd_run() {
   command -v memtier_benchmark >/dev/null || die "memtier_benchmark absent"
   (cd "$ROOT" && cargo nostd -q)
-  local bin="$ROOT/target/release/radixox-nostd"
+  local bin="$ROOT/target/release/radixox"
   mkdir -p "$OUT"
   echo "résultats : $OUT ; rev $(git -C "$ROOT" rev-parse --short HEAD)"
   FRAG=

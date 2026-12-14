@@ -51,7 +51,7 @@ PIPELINES="${PIPELINES:-1 64}"
 CONFIGS="${CONFIGS:-rx-1c rx-2c vk-1t vk-2t}"
 MT_CONNS="${MT_CONNS:-80}"
 if [ -n "${NOSTD:-}" ]; then
-  RX_BIN="${RX_BIN:-$ROOT/target/release/radixox-nostd}"
+  RX_BIN="${RX_BIN:-$ROOT/target/release/radixox}"
 else
   RX_BIN="${RX_BIN:-$ROOT/target/release/radixox}"
 fi

@@ -1,6 +1,6 @@
 //! `malloc` & co. de tout le processus sur le tas de RadixOx (MEMORY_ARCH.md §18.13) :
 //! la libc elle-même (binaire `std`) et le C lié (zstd) n'allouent plus chez la libc.
-//! Inclus par les deux binaires (`#[path]`), pas sous `radixox_sysalloc`.
+//! Inclus par `radixox.rs` (`#[path]`), pas sous `radixox_sysalloc`.
 
 use radixox_lib::raw_alloc::heap::c;
 use core::ffi::c_void;

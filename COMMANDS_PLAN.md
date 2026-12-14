@@ -38,9 +38,10 @@ commande déjà présente ou un oubli ne doit pas surprendre.
   tranches (mémoire `project_bounded_commands`, jobs de `exec/jobs.rs`).
 - **`no_std`** : la lib `radixox` est `#![no_std]` + `alloc` (`crate::prelude`, `rustix`,
   `radixox_lib::sys`). Vérifier `cargo build -p radixox --lib --no-default-features`.
-- **Deux binaires** : la suite d'intégration doit passer contre `radixox` et contre
-  `radixox-nostd` (`cargo nostd` puis `RADIXOX_TEST_BIN=$PWD/target/release/radixox-nostd
-  cargo test -p radixox --test '*'`), et avec `--features eviction`.
+- **Deux builds** : la suite d'intégration doit passer contre le binaire glibc de son build
+  (`cargo test -p radixox`) et contre le binaire sans libc (`cargo nostd` puis
+  `RADIXOX_TEST_BIN=$PWD/target/release/radixox cargo test -p radixox --test '*'`), et avec
+  `--features eviction`.
 - Tests en mono-thread ; après une suite, tuer les serveurs restés sur les ports 16xxx.
 - **Commit + push sur `main` par groupe vert**, message en français avec ce qui a été
   vérifié. Mesure ABBA (NOSTD_PLAN.md §6) seulement si le chemin chaud est touché (parse

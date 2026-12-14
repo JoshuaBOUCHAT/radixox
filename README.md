@@ -9,12 +9,12 @@ walks the `user:` subtree, `KRANGE` returns the next N keys of a prefix, and
 `UNLINK user:*` drops a whole namespace in one command. `redis-cli` and the usual Redis
 client libraries work for the [supported commands](#commands).
 
-**No libc, one file.** `radixox-nostd` is the whole server built `#![no_std]`: its own
+**No libc, one file.** `radixox` is built `#![no_std]` by default: its own
 `_start`, system calls straight to the kernel (`rustix`), its own io_uring ring, its own
 allocator and `memcpy`. No glibc, no musl, no shared library: a 2.9 MB static file you copy
-to any Linux ≥ 6.12 x86-64 machine and run, even under `env -i`. It costs nothing (same
-throughput as the glibc build, 1 MB less private memory) and passes the whole test
-suite. [Download it](https://github.com/JoshuaBOUCHAT/radixox/releases/tag/v0.6.0-nostd)
+to any Linux ≥ 6.12 x86-64 machine and run, even under `env -i`; `cargo install radixox`
+builds it too. It costs nothing (same throughput as the glibc build, 1 MB less private
+memory) and passes the whole test suite. [Download it](https://github.com/JoshuaBOUCHAT/radixox/releases/tag/v0.6.0-nostd)
 or [build it](#portable-and-static-builds).
 
 ## At a glance
@@ -66,8 +66,10 @@ From source:
 
 ```bash
 git clone https://github.com/JoshuaBOUCHAT/radixox && cd radixox
-cargo build --release -p radixox                 # target/release/radixox
+cargo build --release -p radixox                 # target/release/radixox, static, no libc
 ./target/release/radixox                         # 127.0.0.1:6379
+# or: cargo install radixox                      # the same binary, from crates.io
+# glibc build: cargo build --release -p radixox --features std
 
 redis-cli SET user:10:msg:1 hello
 redis-cli SET user:10:msg:2 world
@@ -88,25 +90,31 @@ elsewhere, set the CPU level explicitly (`RUSTFLAGS` replaces the setting of
 `.cargo/config.toml`):
 
 ```bash
-# glibc, any x86-64 with AVX2 (Intel Haswell 2013+, AMD Zen 1+, current cloud VMs)
+# without any libc (the default: no glibc, no musl; static, non-PIE, ~2.9 MB),
+# any x86-64 with AVX2 (Intel Haswell 2013+, AMD Zen 1+, current cloud VMs)
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --target-dir target/portable
+# → target/portable/release/radixox
 
-# static (musl, static-pie, ~3.4 MB, no shared library), same CPU level
+# from crates.io: outside this repository `.cargo/config.toml` does not apply, so name
+# the CPU level (without it, plain x86-64: the SIMD paths fall back to scalar code)
+RUSTFLAGS="-C target-cpu=native" cargo install radixox
+
+# glibc (dynamic), same CPU level
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --features std --target-dir target/portable
+
+# static with musl (static-pie, ~3.4 MB), same CPU level
 rustup target add x86_64-unknown-linux-musl
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox \
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --features std \
   --target x86_64-unknown-linux-musl --target-dir target/portable
 # → target/portable/x86_64-unknown-linux-musl/release/radixox
-
-# static without any libc (no glibc, no musl; non-PIE, ~2.9 MB), same CPU level;
-# `cargo nostd` is an alias for the long command (.cargo/config.toml)
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo nostd --target-dir target/portable
-# → target/portable/release/radixox-nostd
 ```
 
-`radixox-nostd` is the same server built `#![no_std]`: its own `_start`, system calls
+The default `radixox` binary is built `#![no_std]`: its own `_start`, system calls
 through `rustix`, its own `io_uring` ring, `memcpy` & co. in Rust (`radixox-mem`), zstd
 linked as C on RadixOx's allocator. It passes the whole integration suite
-(`RADIXOX_TEST_BIN=…/radixox-nostd cargo test -p radixox`). Differences: replication
+(`RADIXOX_TEST_BIN=…/radixox cargo test -p radixox`; the tests themselves are `std`
+programs, and in their build the binary is the glibc one). Against the glibc build
+(`--features std`), the differences: replication
 targets must be IP addresses or `localhost` (no DNS resolver), a second SIGINT / SIGTERM
 during the shutdown save kills the process by the signal's default action (instead of
 `_exit(130)`), and the binary is not position independent (no ASLR of the executable).
@@ -123,7 +131,7 @@ the server, 3 alternated runs, 2026-10-29):
 | `native`, glibc | 277 k ops/s | 3.10 M ops/s |
 | `x86-64-v3`, glibc | 279 k ops/s | **3.17 M ops/s** |
 | `x86-64-v3`, musl static | 278 k ops/s | 2.74 M ops/s (−13 %) |
-| `x86-64-v3`, no libc (`radixox-nostd`) | 286 k ops/s | 3.20 M ops/s |
+| `x86-64-v3`, no libc (default since 0.7.0) | 286 k ops/s | 3.20 M ops/s |
 
 - `x86-64-v3` costs nothing here: the AVX-512 paths do not pay on these workloads.
 - musl costs 13 % under pipelining and nothing without: pipelining is where the server's

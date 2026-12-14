@@ -72,7 +72,7 @@ impl fmt::Debug for Error {
 
 impl core::error::Error for Error {}
 
-#[cfg(feature = "std")]
+#[cfg(radixox_std)]
 impl From<Error> for std::io::Error {
     fn from(e: Error) -> Self {
         match e.os {

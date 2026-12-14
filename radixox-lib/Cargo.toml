@@ -5,7 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "RESP2/RESP3 protocol types and frame parsing for Redis-compatible servers"
+description = "Runtime of RadixOx: RESP parsing and encoding, SharedByte, allocator, pool and GC, slabs, save barrier; no_std"
+# Annonce aux crates dépendantes si `std` est lié (`DEP_RADIXOX_LIB_STD`, build.rs).
+links = "radixox_lib"
 keywords = ["redis", "resp", "protocol", "bytes", "server"]
 categories = ["network-programming", "parser-implementations"]
 

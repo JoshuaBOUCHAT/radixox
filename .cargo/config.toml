@@ -9,5 +9,7 @@ RUST_TEST_THREADS = "1"
 CFLAGS_x86_64_unknown_linux_gnu = "-fno-stack-protector"
 
 [alias]
-# `cargo nostd` : binaire sans std ni libc → target/release/radixox-nostd (NOSTD_PLAN.md).
-nostd = "build --release -p radixox --no-default-features --features nostd-bin --bin radixox-nostd"
+# `cargo nostd` : le binaire sans std ni libc (le défaut de `cargo build -p radixox`) →
+# target/release/radixox. `cargo glibc` : le même en processus std.
+nostd = "build --release -p radixox"
+glibc = "build --release -p radixox --features std"
