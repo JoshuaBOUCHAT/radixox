@@ -30,7 +30,7 @@ CPU's cache**, so nearly every access goes to DRAM as in production. Values of 6
 | 1 core, pipeline 16 | **1.43 M ops/s**, p99 0.89 ms | 1.07 M ops/s, p99 1.52 ms |
 | 3 cores, no pipeline | **616 k ops/s**, p99 0.13 ms | 421 k ops/s, p99 0.18 ms |
 | 3 cores, pipeline 16 (another RadixOx setting) | **2.96 M ops/s**, p99 0.54 ms | 2.46 M ops/s, p99 0.44 ms |
-| `BGSAVE` under load: duration / extra memory | **30 s / +8 %** | 51 s / +31 % (fork) |
+| `BGSAVE` under load: duration / extra memory | **30 s** / +8 % | 51 s / +31 % (fork, default); 54 s / ~0 (forkless, opt-in) |
 | Restart from the dump | **14.5 s** | 21.3 s |
 | Memory after deleting 63 % of the keys | **3.2 GiB** (−59 %) | 8.9 GiB (−4 %) |
 | `SCAN MATCH user:1234*` (11,111 matches) | **4 ms** | 1,970 ms |
@@ -145,8 +145,9 @@ the server, 3 alternated runs, 2026-10-29):
   present during the whole scan is returned exactly once, even while the data changes.
 - **`UNLINK prefix*`**: the keys disappear at once, and the memory is freed in the
   background.
-- **Snapshots without `fork`**: a copy-on-write barrier inside the process, with no second
-  process and no doubled pages.
+- **Snapshots without `fork`, by default**: a copy-on-write barrier inside the process, with
+  no second process and no doubled pages (Valkey 9.2 has an opt-in equivalent, compared in
+  [Snapshots and restart](#snapshots-and-restart)).
 - **A strict `maxmemory`**: the limit covers the whole process (network buffers, AOF,
   replication backlog, allocator), and an `-OOM` comes before the memory is used, not after.
 - **Binary-safe ordered keys**, compared like `memcmp`.
@@ -162,7 +163,7 @@ the server, 3 alternated runs, 2026-10-29):
 
 Ryzen 5 7600X (6 cores, 12 threads, 32 MB of L3), 30 GB of RAM, Linux 7.3, power profile
 `performance`, loopback. RadixOx at `cd939e8`, Valkey 9.2.1 (distribution package, its
-defaults; `--save ""`). **One server at a time**, on CPU 0. Valkey's background threads and
+defaults; `--save ""`; CachyOS build for `x86-64-v4`). **One server at a time**, on CPU 0. Valkey's background threads and
 its `BGSAVE` child run on CPU 1, a core of their own. memtier 2.5.1 on 6 other CPUs, 60
 connections, `--distinct-client-seed --randomize`, 10 s per point, one run per point.
 Throughput is also counted by the server (`total_commands_processed`), and the two agree.
@@ -252,14 +253,19 @@ dump on a SATA SSD. RadixOx writes its files from an io_uring worker on CPU 1
 
 | | `BGSAVE` | Dump | ops/s during the save | Extra memory | p99.99 over 90 s around it | Restart |
 |---|---|---|---|---|---|---|
-| RadixOx | **30 s** | 7.7 GiB | **224,731** (−14 %) | **+0.65 GiB (+8 %)** | 1.21 ms | **14.5 s** |
-| Valkey | 51 s | 7.8 GiB | 167,692 (−6 %) | +2.9 GiB (+31 %) | **0.82 ms** | 21.3 s |
+| RadixOx | **30 s** | 7.7 GiB | **224,731** (−14 %) | +0.65 GiB (+8 %) | 1.21 ms | **14.5 s** |
+| Valkey, fork (default) | 51 s | 7.8 GiB | 167,692 (−6 %) | +2.9 GiB (+31 %) | **0.82 ms** | 21.3 s |
+| Valkey, forkless (opt-in) | 54 s | | 148,477 (−17 %) | **~0** | 2.32 ms | |
 
-- **No fork.** RadixOx saves from its serving thread, in slices, behind a copy-on-write
-  barrier inside the process: only the values written during the save are copied. Valkey's
-  child shares the parent's pages until they are written, and every write copies a whole
-  4 KB page. Under this load that is +2.9 GiB at the peak: the 9.2 GiB Valkey needed 12.1 GiB of
-  RAM to save.
+- **No fork, by default.** RadixOx saves from its serving thread, in slices, behind a
+  copy-on-write barrier inside the process: only the values written during the save are
+  copied. By default, Valkey's child shares the parent's pages until they are written, and
+  every write copies a whole 4 KB page. Under this load that is +2.9 GiB at the peak: the
+  9.2 GiB Valkey needed 12.1 GiB of RAM to save.
+- Valkey 9.2 added an opt-in forkless save (`forkless-infrastructure-enabled yes` at
+  startup, then `forkless-policy prefer-forkless`). It costs nothing at save time but
+  2 % more memory all the time (9.5 → 9.7 GiB loaded here), and under this load it was the
+  slowest variant, with the highest tail.
 - The save costs RadixOx's serving thread 14 % of its throughput and some tail latency.
   Valkey's child works on its own core.
 - RadixOx's extra memory comes from a save started right after the load. Started after
@@ -290,7 +296,10 @@ measured once the load has settled.
   most 255 bytes each; beyond that the hash becomes a radix tree, like Valkey's
   `hash-max-listpack-*` limits.
 - Ranks and ranges of a sorted set run on a counted B+tree: +35 % without pipelining,
-  +54 % with it, for 24 % more memory.
+  +54 % with it. Valkey 9.2 also moved its large sorted sets from a skiplist to a B+tree,
+  and needs 24 % less memory than RadixOx here (59 against 73 bytes per member). RadixOx
+  keeps four structures per member (the member, a handle, a B+tree entry and an index
+  entry); its member index is the largest share and the next thing to shrink.
 - Random keys share no prefix, which is the worst case of a radix tree: 6 % more memory
   than Valkey, and the speed advantage stays (+39 % without pipelining, +52 % with it,
   hot keys scattered in the key space).
@@ -417,8 +426,10 @@ default 5 s wait.
 - memtier's Zipf ranks are key numbers: the hottest keys (`user:1`, `user:2`…) are close
   together in the tree, which helps RadixOx's cache. The UUID runs scatter the hot keys
   and keep the same advantage.
-- Valkey is the distribution package, built with the system's jemalloc. Without the
-  jemalloc of Valkey's sources, `activedefrag` cannot be enabled.
+- Valkey is the distribution package, built for this CPU (`x86-64-v4`) with the system's
+  jemalloc. Without the jemalloc of Valkey's sources, `activedefrag` cannot be enabled.
+- Valkey moves fast: 9.2 (November 2026) brought the B+tree sorted sets and the forkless
+  save measured here. Older comparisons in this README are against older versions.
 
 ## Commands
 
