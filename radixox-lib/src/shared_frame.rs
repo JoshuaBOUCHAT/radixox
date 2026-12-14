@@ -166,13 +166,35 @@ pub fn encode_array_len(dst: &mut Vec<u8>, n: usize) {
     dst.extend_from_slice(b"\r\n");
 }
 
-/// `$len\r\n<bytes>\r\n`.
+/// `$len\r\n<bytes>\r\n` : une seule réservation, écritures directes (les réponses
+/// à plusieurs éléments en enchaînent beaucoup).
+#[inline]
 pub fn encode_bulk(dst: &mut Vec<u8>, bytes: &[u8]) {
-    dst.push(b'$');
-    write_usize(dst, bytes.len());
-    dst.extend_from_slice(b"\r\n");
-    dst.extend_from_slice(bytes);
-    dst.extend_from_slice(b"\r\n");
+    let n = bytes.len();
+    let digits = n.checked_ilog10().map_or(1, |l| l as usize + 1);
+    let total = 1 + digits + 2 + n + 2;
+    dst.reserve(total);
+    let at = dst.len();
+    // SAFETY: `total` octets réservés après `at`, tous écrits avant `set_len`.
+    unsafe {
+        let p = dst.as_mut_ptr().add(at);
+        *p = b'$';
+        let mut v = n;
+        let mut i = digits;
+        loop {
+            i -= 1;
+            *p.add(1 + i) = b'0' + (v % 10) as u8;
+            v /= 10;
+            if i == 0 {
+                break;
+            }
+        }
+        let q = p.add(1 + digits);
+        q.cast::<[u8; 2]>().write_unaligned(*b"\r\n");
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), q.add(2), n);
+        q.add(2 + n).cast::<[u8; 2]>().write_unaligned(*b"\r\n");
+        dst.set_len(at + total);
+    }
 }
 
 #[cfg(test)]

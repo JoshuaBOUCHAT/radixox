@@ -77,9 +77,19 @@ pub enum ZProbe {
     /// Puis la descente du B+tree vers l'entrée actuelle du membre (ZREM, ZINCRBY,
     /// ZRANK).
     Tree,
-    /// ZADD : vers l'entrée actuelle si le membre est là, sinon vers `(score, membre)`.
+    /// ZADD : vers l'entrée actuelle si le membre est là, sinon vers `(score, membre)`,
+    /// puis (membre présent, score changé) vers sa nouvelle place.
     Add(f64),
+    /// ZRANGE par rang (indices de Redis, négatifs depuis la fin) : descente par les
+    /// comptes jusqu'à la feuille du premier rang rendu, puis les cases des poignées de
+    /// la plage (au plus [`RANK_AHEAD`]) ; les octets des membres sont préchargés par
+    /// l'exécution en entrant dans la feuille (cases alors en cache : une étape de plus
+    /// ici ne gagnait rien, mesuré).
+    Rank { start: i64, stop: i64, rev: bool },
 }
+
+/// Membres d'une plage ZRANGE préchargés par la chaîne AMAC.
+pub const RANK_AHEAD: u32 = 16;
 
 #[inline]
 fn decode(x: u64) -> Loc {
@@ -120,6 +130,12 @@ pub(crate) enum FieldStep {
     ZObj { i: u8 },
     /// B+tree, nœud `idx` à `left` niveaux des feuilles préchargé.
     ZTree { left: u8 },
+    /// B+tree, descente par rang (`zscore` = rang restant) : nœud `idx` à `left`
+    /// niveaux des feuilles préchargé.
+    ZSel { left: u8 },
+    /// Feuille `idx` de la plage préchargée (`zscore` = position dans la feuille).
+    ZLeaf,
+
     Done,
 }
 

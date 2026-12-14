@@ -698,6 +698,22 @@ impl BTree {
         c
     }
 
+    /// Chaînes AMAC : enfant du nœud interne `i` qui contient le rang `*r` (rang ramené
+    /// à ce sous-arbre), préchargé. Borné au dernier enfant (lecture pure).
+    #[inline]
+    pub fn child_by_rank(i: u32, r: &mut u32) -> u32 {
+        let node = internal(i);
+        let last = node.n as usize - 1;
+        let mut ci = 0;
+        while ci < last && *r >= node.count[ci] {
+            *r -= node.count[ci];
+            ci += 1;
+        }
+        let c = node.child[ci];
+        prefetch(c);
+        c
+    }
+
     /// Feuilles voisines de `l` : `(prev, next)`, `u32::MAX` aux bouts.
     #[inline]
     pub fn leaf_links(l: u32) -> (u32, u32) {

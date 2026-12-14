@@ -296,7 +296,11 @@ impl Workload {
                             let a = rng.below(members.saturating_sub(*range).max(1));
                             let s = num_key(b"", a, &mut sb);
                             let e = num_key(b"", a + *range - 1, &mut eb);
-                            push_args(b, &[b"ZRANGE", z, s, e, b"WITHSCORES"]);
+                            if env("BENCH_ZSCORES", 1u8) != 0 {
+                                push_args(b, &[b"ZRANGE", z, s, e, b"WITHSCORES"]);
+                            } else {
+                                push_args(b, &[b"ZRANGE", z, s, e]);
+                            }
                         }
                     }
                 }
@@ -953,9 +957,16 @@ fn zset_core() {
     b.drain(&mut fill, pipeline.max(16));
     b.report(&format!("chargement ZADD : {keys} ZSet × {members} membres, pipeline {}", pipeline.max(16)), t.elapsed());
 
+    // BENCH_ZOPS=score,rank,add,range : phases à lancer (toutes par défaut)
+    let only: String = env("BENCH_ZOPS", String::from("score,rank,add,range"));
     for (i, op) in [ZOp::Score, ZOp::Rank, ZOp::Add, ZOp::Range].into_iter().enumerate() {
+        if !only.split(',').any(|o| o.eq_ignore_ascii_case(&format!("{op:?}"))) {
+            continue;
+        }
+        perf_ctl("enable");
         let mut w = Workload::Zset { op, keys, members, range, rng: Rng(0x2E7 + i as u64) };
         let wall = b.run_for(&mut w, pipeline, secs);
+        perf_ctl("disable");
         let what = if matches!(op, ZOp::Range) { format!("ZRANGE {range} WITHSCORES") } else { format!("{op:?}") };
         b.report(&format!("{what} : {clients} clients, pipeline {pipeline}"), wall);
     }

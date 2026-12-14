@@ -416,7 +416,7 @@ pub fn cmd_zscan(
             for (m, s) in items {
                 encode_bulk(out, &m);
                 if !noscores {
-                    oxidart::zset::with_score_text(s, |t| encode_bulk(out, t));
+                    oxidart::zset::push_score_bulk(out, s);
                 }
             }
         }

@@ -209,6 +209,23 @@ impl ZSet {
         }
     }
 
+    /// Comme [`iter_from`](Self::iter_from), au plus `n` entrées préchargées (l'appelant
+    /// borne aussi par `take(n)`).
+    pub fn iter_from_n(&self, r: usize, n: usize) -> ZIter<'_> {
+        match self {
+            Self::Small(z) => ZIter::Small(z.iter_from(r)),
+            Self::Large(z) => ZIter::Large(z.iter_from(r as u32).limit(n.min(u32::MAX as usize - 1) as u32)),
+        }
+    }
+
+    /// Comme [`iter_back_from`](Self::iter_back_from), au plus `n` entrées préchargées.
+    pub fn iter_back_from_n(&self, r: usize, n: usize) -> ZIterBack<'_> {
+        match self {
+            Self::Small(z) => ZIterBack::Small(z.iter_from(0).take(r + 1).rev()),
+            Self::Large(z) => ZIterBack::Large(z.iter_back_from(r as u32).limit(n.min(u32::MAX as usize - 1) as u32)),
+        }
+    }
+
     /// `(score, membre)` du rang `r` vers le début.
     pub fn iter_back_from(&self, r: usize) -> ZIterBack<'_> {
         match self {
@@ -347,6 +364,84 @@ pub fn format_score(f: f64) -> radixox_lib::shared_byte::SharedByte {
     with_score_text(f, |t| radixox_lib::shared_byte::SharedByte::from_slice(t))
 }
 
+/// Score en bulk RESP (`$len\r\n<texte>\r\n`) écrit directement dans `dst` : un entier
+/// n'est jamais formaté dans un tampon relu ensuite (chiffres écrits octet par octet puis
+/// relus par mots par `memcpy` : le transfert store → load échoue et le chargement attend
+/// que les écritures quittent le tampon, ce qui sérialisait ZRANGE WITHSCORES, mesuré).
+#[inline]
+pub fn push_score_bulk(dst: &mut Vec<u8>, f: f64) {
+    if f.abs() < 1e15 && (f as i64) as f64 == f {
+        let (neg, mut v) = (f < 0.0, f.abs() as u64);
+        let digits = v.checked_ilog10().map_or(1, |l| l as usize + 1);
+        let len = digits + neg as usize;
+        // len ≤ 16 : un ou deux chiffres de longueur
+        let hdr = if len < 10 { 4 } else { 5 };
+        let total = hdr + len + 2;
+        dst.reserve(total);
+        let at = dst.len();
+        // SAFETY: `total` octets réservés après `at`, tous écrits avant `set_len`.
+        unsafe {
+            let p = dst.as_mut_ptr().add(at);
+            *p = b'$';
+            if len < 10 {
+                *p.add(1) = b'0' + len as u8;
+            } else {
+                *p.add(1) = b'1';
+                *p.add(2) = b'0' + (len - 10) as u8;
+            }
+            p.add(hdr - 2).cast::<[u8; 2]>().write_unaligned(*b"\r\n");
+            let q = p.add(hdr);
+            if neg {
+                *q = b'-';
+            }
+            let mut i = len;
+            loop {
+                i -= 1;
+                *q.add(i) = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            q.add(len).cast::<[u8; 2]>().write_unaligned(*b"\r\n");
+            dst.set_len(at + total);
+        }
+        return;
+    }
+    float_text(f, |t| radixox_lib::shared_frame::encode_bulk(dst, t));
+}
+
+/// Sortie d'une lecture de ZSet par plage ([`crate::OxidArt::zrange_part`]) : membres, et
+/// scores bruts que la sortie encode elle-même (par défaut en texte, comme un membre).
+pub trait ZEmit {
+    fn member(&mut self, m: &[u8]);
+    #[inline]
+    fn score(&mut self, f: f64) {
+        with_score_text(f, |t| self.member(t));
+    }
+}
+
+impl<F: FnMut(&[u8])> ZEmit for F {
+    #[inline]
+    fn member(&mut self, m: &[u8]) {
+        self(m)
+    }
+}
+
+/// [`ZEmit`] qui encode en RESP dans un `Vec` (scores par [`push_score_bulk`]).
+pub struct RespEmit<'a>(pub &'a mut Vec<u8>);
+
+impl ZEmit for RespEmit<'_> {
+    #[inline]
+    fn member(&mut self, m: &[u8]) {
+        radixox_lib::shared_frame::encode_bulk(self.0, m);
+    }
+    #[inline]
+    fn score(&mut self, f: f64) {
+        push_score_bulk(self.0, f);
+    }
+}
+
 /// Texte d'un score, comme `f64::to_string` (même sortie), passé à `k` depuis un tampon
 /// sur la pile : ni `String` ni `SharedByte` sur le chemin des réponses encodées. Entiers
 /// (rangs, horodatages, compteurs, les plus fréquents) écrits à la main.
@@ -461,6 +556,31 @@ mod tests {
     use super::*;
     use crate::zcommand::InnerZCommand;
     use radixox_lib::shared_byte::SharedByte;
+
+    /// `push_score_bulk` = le texte de `with_score_text` encodé par `encode_bulk`.
+    #[test]
+    fn push_score_bulk_matches_text() {
+        let mut fs = vec![
+            0.0, -0.0, 1.0, -1.0, 9.0, 10.0, -10.0, 123456789.0, 999_999_999_999_999.0, -999_999_999_999_999.0,
+            1e15, -1e15, 1e16, 0.5, -2.25, 1e-7, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN_POSITIVE,
+        ];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let digits = x % 17;
+            let v = (x >> 8) % 10u64.pow(digits as u32).max(1);
+            fs.push(if x & 1 == 0 { v as f64 } else { -(v as f64) });
+            fs.push(f64::from_bits(x) );
+        }
+        for f in fs.into_iter().filter(|f| !f.is_nan()) {
+            let (mut a, mut b) = (b"x".to_vec(), b"x".to_vec());
+            push_score_bulk(&mut a, f);
+            with_score_text(f, |t| radixox_lib::shared_frame::encode_bulk(&mut b, t));
+            assert_eq!(a, b, "{f:?}");
+        }
+    }
 
     struct Rng(u64);
     impl Rng {

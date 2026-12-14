@@ -65,7 +65,7 @@ pub fn zrange_reply(
     with_scores: bool,
     out: &mut Vec<u8>,
 ) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk, extend_encode};
+    use radixox_lib::shared_frame::{encode_array_len, extend_encode};
     let (lo, hi) = match art.zrange_ranks(key, range, rev, limit) {
         Ok(Some(r)) => r,
         Ok(None) => return encode_array_len(out, 0),
@@ -77,7 +77,7 @@ pub fn zrange_reply(
     }
     encode_array_len(out, (hi - lo) * if with_scores { 2 } else { 1 });
     if hi > lo {
-        art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, |b| encode_bulk(out, b));
+        art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, oxidart::zset::RespEmit(out));
     }
 }
 
@@ -264,7 +264,7 @@ pub fn zsetop_reply(
         for &(s, m) in res {
             encode_bulk(out, m);
             if with_scores {
-                oxidart::zset::with_score_text(s, |t| encode_bulk(out, t));
+                oxidart::zset::push_score_bulk(out, s);
             }
         }
     });

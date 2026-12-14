@@ -369,7 +369,7 @@ impl Serve<'_> {
                             encode_array_len(out, 3);
                             encode_bulk(out, &k);
                             encode_bulk(out, &m);
-                            oxidart::zset::with_score_text(s, |t| encode_bulk(out, t));
+                            oxidart::zset::push_score_bulk(out, s);
                         });
                     }
                 }

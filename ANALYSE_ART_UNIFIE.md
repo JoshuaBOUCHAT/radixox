@@ -970,6 +970,32 @@ Leviers restants (mémoire) : petite forme directement dans la valeur oxidart
 BZPOP* : service direct par `ZADD` / `ZINCRBY` / `Z*STORE` (même mécanisme que les listes :
 §14.3).
 
+**ZRANGE et ZADD hors cache (2026-12-14).** Bench cœur seul sur faux noyau
+(`zset_core`, compteurs matériels par commande ; 200 clients, pipeline 1, 7600X) : à
+10 M membres (100 × 100 000, 651 Mo, 20 × la L3), ZRANGE 10 WITHSCORES 1 403 → 894 ns
+(IPC 1,33 → 2,16), ZADD de mise à jour 861 → 787 ns ; à 1 M membres, ZRANGE 761 → 687 ns,
+ZADD inchangé. Trois causes, trouvées au profil (cycles, puis IBS) :
+- **`Range` ne connaissait pas la longueur de la plage** (`take(n)` appliqué dehors) : en
+  entrant dans une feuille il préchargeait les cases des ~36 membres et la feuille suivante,
+  et l'avance `AHEAD` lisait les cases de membres au-delà de la plage. ~30 accès DRAM
+  inutiles par ZRANGE 10. `Range::limit(n)` (`iter_from_n`) : seulement la plage ; une
+  plage courte (≤ 16 dans la feuille) précharge tous ses membres en y entrant.
+- **Chaîne AMAC de ZRANGE par rang** (`ZProbe::Rank`) : en-tête → descente par les comptes
+  (`child_by_rank`) → feuille → cases des poignées de la plage. Une étape de plus pour les
+  octets des membres ne gagnait rien (elle s'arrêtait sur les cases, un tour de voies ne
+  couvre pas la DRAM ; l'exécution, plus tard, les trouve en cache).
+- **Scores formatés puis relus** : `with_score_text` écrivait les chiffres octet par octet
+  sur la pile, `memcpy` les relisait par mots ; le transfert store → load échoue et le
+  chargement attend que les écritures quittent le tampon (27 % des cycles de ZRANGE
+  WITHSCORES sur ce `memcpy`). `push_score_bulk` écrit le bulk directement dans la sortie
+  (trait `ZEmit` de `zrange_part`) ; `encode_bulk` en une réservation.
+- ZADD d'un membre présent : la chaîne AMAC enchaîne la descente vers la nouvelle place après
+  l'ancienne (`update` = retrait puis insertion, deux chemins froids). Reste (IBS) : plus
+  aucune lecture servie par la DRAM, mais beaucoup par la L2/L3 : une fenêtre de 64 ZADD
+  précharge ~250 Kio (nœuds de 512 o entiers, deux chemins) pour 32 Kio de L1. Pistes :
+  ne précharger que les lignes lues par la descente (séparateurs, enfants), fenêtre plus
+  courte pour les ZSet. ZRANK (546 ns à 10 M) a le même profil.
+
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
 8 octets + membre) : une entrée présente tout le long de l'itération sort au moins une fois,

@@ -19,7 +19,7 @@ use super::btree::{self, BTree};
 use super::index::{self, Index};
 use super::large::{member, member_hash};
 use super::{ZSet, encode_score};
-use crate::prefetch_batch::{FieldStep, ZProbe};
+use crate::prefetch_batch::{FieldStep, RANK_AHEAD, ZProbe};
 use crate::value::zset_ref;
 
 /// Un pas de la chaîne de la voie : `idx` = nœud courant (en-tête, index ou B+tree),
@@ -45,6 +45,9 @@ pub(crate) fn step(
                 FieldStep::Done
             }
             ZSet::Large(z) => {
+                if let ZProbe::Rank { start, stop, rev } = zp {
+                    return rank_start(z.tree, start, stop, rev, idx, zscore);
+                }
                 *zidx = *idx;
                 *fh = member_hash(field);
                 let root = z.index.root();
@@ -80,7 +83,7 @@ pub(crate) fn step(
             let (_, h, old) = Index::candidate(*idx, f, i as usize).expect("candidat");
             if member(h) == field {
                 return match zp {
-                    ZProbe::Index => FieldStep::Done,
+                    ZProbe::Index | ZProbe::Rank { .. } => FieldStep::Done,
                     ZProbe::Tree | ZProbe::Add(_) => tree(field, old, *zidx, idx, zscore),
                 };
             }
@@ -94,9 +97,60 @@ pub(crate) fn step(
         }
         FieldStep::ZTree { left } => {
             *idx = BTree::child_toward(*idx, *zscore, |h| field.cmp(member(h)));
-            if left == 1 { FieldStep::Done } else { FieldStep::ZTree { left: left - 1 } }
+            if left > 1 {
+                return FieldStep::ZTree { left: left - 1 };
+            }
+            // ZADD d'un membre présent : sa nouvelle place, après l'ancienne (le retrait
+            // puis l'insertion de `update` les lisent toutes les deux)
+            match zp {
+                ZProbe::Add(f) if !f.is_nan() && encode_score(f) != *zscore => tree(field, encode_score(f), *zidx, idx, zscore),
+                _ => FieldStep::Done,
+            }
+        }
+        FieldStep::ZSel { left } => {
+            let mut r = (*zscore & 0xFFFF_FFFF) as u32;
+            *idx = BTree::child_by_rank(*idx, &mut r);
+            *zscore = (*zscore & !0xFFFF_FFFF) | u64::from(r);
+            if left == 1 { FieldStep::ZLeaf } else { FieldStep::ZSel { left: left - 1 } }
+        }
+        FieldStep::ZLeaf => {
+            let (lo, hi) = rank_window(BTree::leaf_handles(*idx).len(), *zscore);
+            let hs = &BTree::leaf_handles(*idx)[lo..hi];
+            for &h in hs {
+                prefetch_l1(handle::slot_ptr(h) as *const u8);
+            }
+            FieldStep::Done
         }
         _ => FieldStep::Done,
+    }
+}
+
+/// `zscore` d'une plage par rang : position (32 bits bas), nombre de membres (16 bits),
+/// sens (bit 48).
+#[inline]
+fn rank_window(n: usize, z: u64) -> (usize, usize) {
+    let pos = ((z & 0xFFFF_FFFF) as usize).min(n.saturating_sub(1));
+    let cnt = ((z >> 32) & 0xFFFF) as usize;
+    if z >> 48 & 1 == 1 { (pos + 1 - cnt.min(pos + 1), pos + 1) } else { (pos, (pos + cnt).min(n)) }
+}
+
+/// ZRANGE par rang : premier rang rendu, puis descente par les comptes.
+#[inline]
+fn rank_start(tree: BTree, start: i64, stop: i64, rev: bool, idx: &mut u32, zscore: &mut u64) -> FieldStep {
+    let len = i64::from(tree.len());
+    let norm = |i: i64| if i < 0 { (len + i).max(0) } else { i };
+    let (a, b) = (norm(start), norm(stop).min(len - 1));
+    if tree.is_empty() || a > b || a >= len {
+        return FieldStep::Done;
+    }
+    let first = if rev { len - 1 - a } else { a } as u64;
+    let cnt = ((b - a + 1) as u64).min(u64::from(RANK_AHEAD));
+    *zscore = first | (cnt << 32) | (u64::from(rev) << 48);
+    *idx = tree.root();
+    btree::prefetch(*idx);
+    match tree.height() {
+        0 => FieldStep::ZLeaf,
+        h => FieldStep::ZSel { left: h },
     }
 }
 

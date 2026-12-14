@@ -313,6 +313,9 @@ pub fn hint_field<'c>(cmd: &'c Cmd<'_>) -> Option<(&'c [u8], oxidart::ZProbe)> {
         Cmd::ZIncrBy { member, .. } => Some((member, Tree)),
         Cmd::ZRem { members, .. } => members.first().map(|m| (m.as_slice(), Tree)),
         Cmd::ZAdd { members, .. } => members.first().map(|&(s, m)| (m, Add(s))),
+        Cmd::ZRange { range: radixox_lib::cmd::ZRangeBy::Rank(start, stop), rev, limit: None, .. } => {
+            Some((&[][..], oxidart::ZProbe::Rank { start: *start, stop: *stop, rev: *rev }))
+        }
         _ => None,
     }
 }

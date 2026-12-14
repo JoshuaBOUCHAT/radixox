@@ -198,9 +198,9 @@ fn zrange_out(zset: &ZSet, lo: usize, hi: usize, rev: bool, with_scores: bool) -
     };
     if n > 0 {
         if rev {
-            zset.iter_back_from(hi - 1).take(n).for_each(&mut push);
+            zset.iter_back_from_n(hi - 1, n).take(n).for_each(&mut push);
         } else {
-            zset.iter_from(lo).take(n).for_each(&mut push);
+            zset.iter_from_n(lo, n).take(n).for_each(&mut push);
         }
     }
     out
@@ -379,7 +379,7 @@ impl OxidArt {
     /// partir du rang `from` (vers le haut, ou vers le bas avec `rev`), passées à `emit`
     /// (membre, puis score). Rend le nombre d'entrées ; moins que `n` : la clé a disparu,
     /// changé de type, ou rétréci.
-    pub fn zrange_part(&mut self, key: &[u8], from: usize, n: usize, rev: bool, with_scores: bool, mut emit: impl FnMut(&[u8])) -> usize {
+    pub fn zrange_part(&mut self, key: &[u8], from: usize, n: usize, rev: bool, with_scores: bool, mut emit: impl crate::zset::ZEmit) -> usize {
         let Some(Ok(zset)) = self.get_ref(key).map(|v| v.as_zset()) else { return 0 };
         if from >= zset.len() {
             return 0;
@@ -387,16 +387,16 @@ impl OxidArt {
         let n = if rev { n.min(from + 1) } else { n };
         let mut k = 0;
         let mut push = |(s, m): (u64, &[u8])| {
-            emit(m);
+            emit.member(m);
             if with_scores {
-                crate::zset::with_score_text(decode_score(s), &mut emit);
+                emit.score(decode_score(s));
             }
             k += 1;
         };
         if rev {
-            zset.iter_back_from(from).take(n).for_each(&mut push);
+            zset.iter_back_from_n(from, n).take(n).for_each(&mut push);
         } else {
-            zset.iter_from(from).take(n).for_each(&mut push);
+            zset.iter_from_n(from, n).take(n).for_each(&mut push);
         }
         k
     }
@@ -547,7 +547,7 @@ impl OxidArt {
         }
         let n = (stop - start + 1) as usize;
         let mut result = Vec::with_capacity(if with_scores { 2 * n } else { n });
-        for (score, member) in zset.iter_from(start as usize).take(n) {
+        for (score, member) in zset.iter_from_n(start as usize, n).take(n) {
             result.push(SharedByte::from_slice(member));
             if with_scores {
                 result.push(SharedByte::from_slice(decode_score(score).to_string()));
@@ -890,7 +890,7 @@ impl OxidArt {
         };
         let mut out = Vec::with_capacity(count.min(zset.len().saturating_sub(start)));
         let mut last = None;
-        for (s, m) in zset.iter_from(start).take(count) {
+        for (s, m) in zset.iter_from_n(start, count).take(count) {
             out.push((SharedByte::from_slice(m), decode_score(s)));
             last = Some((s, m));
         }

@@ -36,6 +36,9 @@ pub(crate) fn rehash(h: u32) -> u64 {
 
 /// Membres lus d'avance dans une feuille (leur case est déjà préchargée).
 const AHEAD: u16 = 4;
+/// Plage restante dans la feuille jusqu'à laquelle tous ses membres sont préchargés en y
+/// entrant.
+const RANGE_WARM: usize = 16;
 
 /// Parcours d'une plage avec pipeline dans la commande (ANALYSE_ART_UNIFIE.md §13.6) : en
 /// entrant dans une feuille, la suivante est préchargée, puis les cases de toutes ses
@@ -45,11 +48,21 @@ pub struct Range {
     back: bool,
     /// Feuille dont les cases ont été préchargées.
     warmed: u32,
+    /// Entrées qui restent à rendre (`u32::MAX` : jusqu'au bout) : rien n'est préchargé
+    /// au-delà (une plage de 10 ne paie pas les cases de toute la feuille).
+    left: u32,
 }
 
 impl Range {
     fn new(c: Option<Cursor>, back: bool) -> Self {
-        Self { c, back, warmed: u32::MAX }
+        Self { c, back, warmed: u32::MAX, left: u32::MAX }
+    }
+
+    /// Au plus `n` entrées.
+    #[inline]
+    pub fn limit(mut self, n: u32) -> Self {
+        self.left = n;
+        self
     }
 
     #[inline]
@@ -58,25 +71,42 @@ impl Range {
             return;
         }
         self.warmed = c.leaf;
-        let (prev, next) = BTree::leaf_links(c.leaf);
-        let other = if self.back { prev } else { next };
-        if other != u32::MAX {
-            super::btree::prefetch(other);
-        }
         let hs = BTree::leaf_handles(c.leaf);
-        for &h in hs {
+        let pos = c.pos as usize;
+        // entrées de la plage dans cette feuille
+        let here = if self.back { pos + 1 } else { hs.len() - pos };
+        let need = (self.left as usize).min(here);
+        if (self.left as usize) > here {
+            let (prev, next) = BTree::leaf_links(c.leaf);
+            let other = if self.back { prev } else { next };
+            if other != u32::MAX {
+                super::btree::prefetch(other);
+            }
+        }
+        let span = if self.back { &hs[pos + 1 - need..=pos] } else { &hs[pos..pos + need] };
+        for &h in span {
             radixox_lib::prefetch::prefetch_l1(handle::slot_ptr(h) as *const u8);
         }
-        // les premiers membres tout de suite (ceux d'avant n'auront pas d'avance)
-        for k in 0..AHEAD {
-            if let Some(&h) = self.ahead(hs, c.pos, k) {
+        // plage bornée et courte : ses membres tout de suite (cases déjà en cache si la
+        // chaîne AMAC est passée) ; sinon les premiers, les suivants à `AHEAD` d'avance
+        if need <= RANGE_WARM {
+            for &h in span {
                 radixox_lib::prefetch::prefetch_l1(handle::addr(h) as *const u8);
+            }
+        } else {
+            for k in 0..AHEAD {
+                if let Some(&h) = self.ahead(hs, c.pos, k) {
+                    radixox_lib::prefetch::prefetch_l1(handle::addr(h) as *const u8);
+                }
             }
         }
     }
 
     #[inline]
     fn ahead<'a>(&self, hs: &'a [u32], pos: u16, k: u16) -> Option<&'a u32> {
+        if u32::from(k) >= self.left {
+            return None;
+        }
         if self.back { pos.checked_sub(k).and_then(|p| hs.get(p as usize)) } else { hs.get((pos + k) as usize) }
     }
 }
@@ -86,13 +116,20 @@ impl Iterator for Range {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
         let c = self.c?;
+        // `left` compte encore l'entrée courante pendant les préchargements
         self.warm(c);
         if let Some(&h) = self.ahead(BTree::leaf_handles(c.leaf), c.pos, AHEAD) {
             radixox_lib::prefetch::prefetch_l1(handle::addr(h) as *const u8);
         }
         let (s, h) = BTree::entry(c);
         self.c = if self.back { BTree::prev(c) } else { BTree::next(c) };
+        if self.left != u32::MAX {
+            self.left -= 1;
+        }
         Some((s, member(h)))
     }
 }
