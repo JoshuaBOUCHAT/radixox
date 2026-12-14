@@ -251,11 +251,11 @@ dump on a SATA SSD. RadixOx writes its files from an io_uring worker on CPU 1
 (`RADIXOX_SAVE_ZSTD=0`: memtier's values repeat from key to key, and zstd would shrink them
 30 times, which real data would not do).
 
-| | `BGSAVE` | Dump | ops/s during the save | Extra memory | p99.99 over 90 s around it | Restart |
+| | `BGSAVE` | Dump | ops/s during the save | Memory: before → peak | p99.99 over 90 s around it | Restart |
 |---|---|---|---|---|---|---|
-| RadixOx | **30 s** | 7.7 GiB | **224,731** (−14 %) | +0.65 GiB (+8 %) | 1.21 ms | **14.5 s** |
-| Valkey, fork (default) | 51 s | 7.8 GiB | 167,692 (−6 %) | +2.9 GiB (+31 %) | **0.82 ms** | 21.3 s |
-| Valkey, forkless (opt-in) | 54 s | 7.8 GiB | 148,477 (−17 %) | **~0** | 2.32 ms | 21.2 s |
+| RadixOx | **30 s** | 7.7 GiB | **224,731** (−14 %) | **7.9 → 8.6 GiB** (+8 %) | 1.21 ms | **14.5 s** |
+| Valkey, fork (default) | 51 s | 7.8 GiB | 167,692 (−6 %) | 9.2 → 12.1 GiB (+31 %) | **0.82 ms** | 21.3 s |
+| Valkey, forkless (opt-in) | 54 s | 7.8 GiB | 148,477 (−17 %) | 9.4 → 9.4 GiB (~0) | 2.32 ms | 21.2 s |
 
 - **No fork, by default.** RadixOx saves from its serving thread, in slices, behind a
   copy-on-write barrier inside the process: only the values written during the save are
@@ -268,7 +268,7 @@ dump on a SATA SSD. RadixOx writes its files from an io_uring worker on CPU 1
   slowest variant, with the highest tail.
 - The save costs RadixOx's serving thread 14 % of its throughput and some tail latency.
   Valkey's child works on its own core.
-- RadixOx's extra memory comes from a save started right after the load. Started after
+- RadixOx's row is a save started right after the load. Started after
   the throughput runs, its peak (9.0 GiB) stayed below its size before the save (10.3 GiB):
   the compaction pending from those writes ran during the save.
 
