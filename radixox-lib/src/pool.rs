@@ -567,6 +567,11 @@ impl Pool {
         self.block_of_addr(a).map(|b| unsafe { *self.live.add(b as usize) } as u64)
     }
 
+    /// Plage du pool : `(base, octets)`.
+    pub fn range(&self) -> (usize, usize) {
+        (self.base, self.nb_pages as usize * PAGE)
+    }
+
     /// `a` est dans la plage du pool.
     #[inline]
     pub fn owns(&self, a: usize) -> bool {

@@ -33,34 +33,128 @@ pub(crate) const fn obj_size(len: usize) -> usize {
     (HEADER + len + 1) & !1
 }
 
-/// Table poignée → adresse (§19.1) : plage `mmap` à elle, `u64` par poignée. Case libre :
-/// `(poignée suivante << 1) | 1` (une adresse d'objet est paire).
+/// Octets d'une case de la table.
+pub const SLOT: usize = 5;
+const MASK: u64 = (1 << (8 * SLOT)) - 1;
+/// Plus grand décalage dans le pool qu'une case encode (38 bits de granules de 2 o).
+const MAX_SPAN: usize = 1 << 39;
+
+/// Table poignée → adresse (§19.1) : plage `mmap` à elle, **5 o par poignée** (40 bits) :
+/// - `…0 0` : objet du pool, `(adresse − base) / 2` dans les 38 bits hauts ;
+/// - `…1 0` : objet externe (hors du pool), rang dans la table annexe `ext` (adresses
+///   complètes, `u64`) dans les 38 bits hauts ;
+/// - `…  1` : case libre, `poignée suivante` dans les bits hauts.
+///
+/// Lecture : 8 o non alignés (3 o de marge au bout de la plage), masqués.
 pub struct Handles {
-    slots: *mut u64,
+    slots: *mut u8,
     map_len: usize,
     cap: u32,
     /// Cases jamais servies au-delà.
     top: u32,
     free: u32,
     live: u32,
+    /// Plage du pool encodée en décalage : `[base, base + span)`.
+    base: usize,
+    span: usize,
+    /// Table annexe des objets externes (rares : plus de 2 Kio, ou pool plein ou absent) :
+    /// `u64` par case, libre = `(suivante << 1) | 1`.
+    ext: *mut u64,
+    ext_top: u32,
+    ext_free: u32,
     /// Part comptée dans le registre des pages (THP permis : tranches de 2 Mio).
     pages: crate::pages::Tranches,
+    ext_pages: crate::pages::Tranches,
 }
 
 impl Handles {
-    /// `cap` poignées au plus (`MAP_NORESERVE` : seules les cases touchées comptent).
-    pub fn new(cap: u32) -> Option<Self> {
+    /// `cap` poignées au plus (`MAP_NORESERVE` : seules les cases touchées comptent) ;
+    /// `(base, span)` : plage du pool (`(0, 0)` sans pool : tout est externe).
+    pub fn new(cap: u32, (base, span): (usize, usize)) -> Option<Self> {
         let cap = cap.clamp(1, NONE - 1);
-        let map_len = (cap as usize * 8).next_multiple_of(4096);
-        crate::sys::map_anon(map_len, true).ok().map(|p| Self {
-            slots: p as *mut u64,
+        let map_len = (cap as usize * SLOT + 8).next_multiple_of(4096);
+        let p = crate::sys::map_anon(map_len, true).ok()?;
+        let Ok(e) = crate::sys::map_anon(Self::ext_len(cap), true) else {
+            unsafe { crate::sys::unmap(p, map_len) };
+            return None;
+        };
+        Some(Self {
+            slots: p,
             map_len,
             cap,
             top: 0,
             free: NONE,
             live: 0,
+            base,
+            span: span.min(MAX_SPAN),
+            ext: e as *mut u64,
+            ext_top: 0,
+            ext_free: NONE,
             pages: crate::pages::Tranches::new(p as usize, crate::pages::TRANCHE),
+            ext_pages: crate::pages::Tranches::new(e as usize, crate::pages::TRANCHE),
         })
+    }
+
+    fn ext_len(cap: u32) -> usize {
+        (cap as usize * 8).next_multiple_of(4096)
+    }
+
+    #[inline(always)]
+    fn read(&self, h: u32) -> u64 {
+        unsafe { (self.slots.add(h as usize * SLOT) as *const u64).read_unaligned() & MASK }
+    }
+
+    #[inline(always)]
+    fn write(&mut self, h: u32, v: u64) {
+        debug_assert!(v <= MASK);
+        let p = unsafe { self.slots.add(h as usize * SLOT) };
+        let b = v.to_le_bytes();
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), p, SLOT) };
+    }
+
+    #[inline(always)]
+    fn decode(&self, v: u64) -> usize {
+        if v & 2 == 0 {
+            self.base + ((v >> 2) << 1) as usize
+        } else {
+            unsafe { *self.ext.add((v >> 2) as usize) as usize }
+        }
+    }
+
+    /// Valeur de case pour `addr` ; une case qui était externe (`old`) garde son rang.
+    fn encode(&mut self, addr: usize, old: Option<u64>) -> u64 {
+        let off = addr.wrapping_sub(self.base);
+        let old_ext = old.filter(|v| v & 2 != 0).map(|v| (v >> 2) as u32);
+        if off < self.span {
+            if let Some(i) = old_ext {
+                self.ext_release(i);
+            }
+            return ((off >> 1) as u64) << 2;
+        }
+        let i = match old_ext {
+            Some(i) => i,
+            None => self.ext_take(),
+        };
+        unsafe { *self.ext.add(i as usize) = addr as u64 };
+        (u64::from(i) << 2) | 2
+    }
+
+    fn ext_take(&mut self) -> u32 {
+        if self.ext_free != NONE {
+            let i = self.ext_free;
+            self.ext_free = (unsafe { *self.ext.add(i as usize) } >> 1) as u32;
+            return i;
+        }
+        // une case externe par poignée au plus : `cap` suffit
+        let i = self.ext_top;
+        self.ext_top += 1;
+        self.ext_pages.ensure(self.ext_top as usize * 8);
+        i
+    }
+
+    fn ext_release(&mut self, i: u32) {
+        unsafe { *self.ext.add(i as usize) = (u64::from(self.ext_free) << 1) | 1 };
+        self.ext_free = i;
     }
 
     /// Nouvelle poignée vers `addr` (paire). `None` : table pleine.
@@ -69,16 +163,17 @@ impl Handles {
         debug_assert!(addr % 2 == 0);
         let h = if self.free != NONE {
             let h = self.free;
-            self.free = (unsafe { *self.slots.add(h as usize) } >> 1) as u32;
+            self.free = (self.read(h) >> 1) as u32;
             h
         } else if self.top < self.cap {
             self.top += 1;
-            self.pages.ensure(self.top as usize * 8);
+            self.pages.ensure(self.top as usize * SLOT + 8);
             self.top - 1
         } else {
             return None;
         };
-        unsafe { *self.slots.add(h as usize) = addr as u64 };
+        let v = self.encode(addr, None);
+        self.write(h, v);
         self.live += 1;
         Some(h)
     }
@@ -88,7 +183,11 @@ impl Handles {
     #[inline]
     pub unsafe fn free(&mut self, h: u32) {
         debug_assert!(self.is_live(h));
-        unsafe { *self.slots.add(h as usize) = ((self.free as u64) << 1) | 1 };
+        let v = self.read(h);
+        if v & 2 != 0 {
+            self.ext_release((v >> 2) as u32);
+        }
+        self.write(h, (u64::from(self.free) << 1) | 1);
         self.free = h;
         self.live -= 1;
     }
@@ -96,45 +195,48 @@ impl Handles {
     #[inline]
     pub fn get(&self, h: u32) -> usize {
         debug_assert!(self.is_live(h));
-        unsafe { *self.slots.add(h as usize) as usize }
+        self.decode(self.read(h))
     }
 
     #[inline]
     pub fn set(&mut self, h: u32, addr: usize) {
         debug_assert!(self.is_live(h) && addr % 2 == 0);
-        unsafe { *self.slots.add(h as usize) = addr as u64 };
+        let old = self.read(h);
+        let v = self.encode(addr, Some(old));
+        self.write(h, v);
     }
 
     /// Adresse de la case (préchargement).
     #[inline]
-    pub fn slot_ptr(&self, h: u32) -> *const u64 {
-        unsafe { self.slots.add(h as usize) }
+    pub fn slot_ptr(&self, h: u32) -> *const u8 {
+        unsafe { self.slots.add(h as usize * SLOT) }
     }
 
     pub fn is_live(&self, h: u32) -> bool {
-        h < self.top && unsafe { *self.slots.add(h as usize) } & 1 == 0
+        h < self.top && self.read(h) & 1 == 0
     }
 
     pub fn live(&self) -> u32 {
         self.live
     }
 
-    /// Octets touchés de la table.
+    /// Octets touchés de la table (annexe comprise).
     pub fn table_bytes(&self) -> u64 {
-        self.top as u64 * 8
+        self.top as u64 * SLOT as u64 + self.ext_top as u64 * 8
     }
 
     /// Octets résidents de la table (pages qui couvrent les cases touchées).
     pub fn table_resident(&self) -> u64 {
-        crate::resident::region(self.slots as usize, self.top as usize * 8, self.map_len)
+        crate::resident::region(self.slots as usize, (self.top as usize * SLOT + 8).min(self.map_len), self.map_len)
+            + crate::resident::region(self.ext as usize, self.ext_top as usize * 8, Self::ext_len(self.cap))
     }
 
     /// Poignées vivantes et leur adresse.
     pub fn for_each_live(&self, mut f: impl FnMut(u32, usize)) {
         for h in 0..self.top {
-            let v = unsafe { *self.slots.add(h as usize) };
+            let v = self.read(h);
             if v & 1 == 0 {
-                f(h, v as usize);
+                f(h, self.decode(v));
             }
         }
     }
@@ -142,7 +244,10 @@ impl Handles {
 
 impl Drop for Handles {
     fn drop(&mut self) {
-        unsafe { crate::sys::unmap(self.slots as *mut u8, self.map_len) };
+        unsafe {
+            crate::sys::unmap(self.slots, self.map_len);
+            crate::sys::unmap(self.ext as *mut u8, Self::ext_len(self.cap));
+        }
     }
 }
 
@@ -328,7 +433,8 @@ static mut HANDLES: Option<Handles> = None;
 #[cold]
 fn init_table() -> &'static mut Handles {
     let cap: u32 = crate::sys::env_parse("RADIXOX_HANDLES_MAX", 1 << 28);
-    let t = Handles::new(cap).expect("radixox: mmap de la table des poignées refusé");
+    let range = global_pool().map_or((0, 0), |p| p.range());
+    let t = Handles::new(cap, range).expect("radixox: mmap de la table des poignées refusé");
     unsafe { (*&raw mut HANDLES).insert(t) }
 }
 
@@ -391,10 +497,21 @@ pub unsafe fn bytes(h: u32) -> &'static [u8] {
     unsafe { space().bytes(h) }
 }
 
-/// Adresse de la case de `h` (préchargement, chaînes AMAC).
+/// Adresse de la case de `h`.
 #[inline]
-pub fn slot_ptr(h: u32) -> *const u64 {
+pub fn slot_ptr(h: u32) -> *const u8 {
     table().slot_ptr(h)
+}
+
+/// Précharge la case de `h` (chaînes AMAC) : ses 5 o, et la ligne suivante quand ils la
+/// chevauchent (une case sur ~13).
+#[inline]
+pub fn prefetch_slot(h: u32) {
+    let p = table().slot_ptr(h);
+    crate::prefetch::prefetch_l1(p);
+    if (p as usize & 63) > 64 - SLOT {
+        crate::prefetch::prefetch_l1(unsafe { p.add(SLOT - 1) });
+    }
 }
 
 /// Adresse de l'objet `h` (préchargement après la case).
@@ -472,7 +589,7 @@ mod tests {
     #[test]
     fn handles_random_model() {
         let mut pool = Pool::new(64 * PAGE, Duration::ZERO, 16).unwrap();
-        let mut table = Handles::new(1 << 20).unwrap();
+        let mut table = Handles::new(1 << 20, pool.range()).unwrap();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         // (poignée, graine du contenu, longueur)
         let mut live: Vec<(u32, u64, usize)> = Vec::new();
@@ -538,7 +655,7 @@ mod tests {
     #[test]
     fn evacuation_compacts_and_rewrites_slots() {
         let mut pool = Pool::new(8 * PAGE, Duration::ZERO, 16).unwrap();
-        let mut table = Handles::new(1 << 16).unwrap();
+        let mut table = Handles::new(1 << 16, pool.range()).unwrap();
         let hs: Vec<u32>;
         let before: Vec<usize>;
         let held;
@@ -571,7 +688,7 @@ mod tests {
 
     #[test]
     fn table_free_list_reuses_and_bounds() {
-        let mut t = Handles::new(3).unwrap();
+        let mut t = Handles::new(3, (0, 0)).unwrap();
         let a = t.alloc(2).unwrap();
         let b = t.alloc(4).unwrap();
         let c = t.alloc(6).unwrap();

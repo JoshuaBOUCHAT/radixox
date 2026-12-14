@@ -67,7 +67,7 @@ pub(crate) fn step(
             }
             match Index::candidate(*idx, Index::fingerprint(*fh), 0) {
                 Some((i, h)) => {
-                    prefetch_l1(handle::slot_ptr(h) as *const u8);
+                    handle::prefetch_slot(h);
                     FieldStep::ZSlot { i: i as u8 }
                 }
                 None => absent(field, zp, *zidx, idx, zscore),
@@ -89,7 +89,7 @@ pub(crate) fn step(
             }
             match Index::candidate(*idx, f, i as usize + 1) {
                 Some((j, h)) => {
-                    prefetch_l1(handle::slot_ptr(h) as *const u8);
+                    handle::prefetch_slot(h);
                     FieldStep::ZSlot { i: j as u8 }
                 }
                 None => absent(field, zp, *zidx, idx, zscore),
@@ -117,7 +117,7 @@ pub(crate) fn step(
             let (lo, hi) = rank_window(BTree::leaf_handles(*idx).len(), *zscore);
             let hs = &BTree::leaf_handles(*idx)[lo..hi];
             for &h in hs {
-                prefetch_l1(handle::slot_ptr(h) as *const u8);
+                handle::prefetch_slot(h);
             }
             FieldStep::Done
         }

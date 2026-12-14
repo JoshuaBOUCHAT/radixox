@@ -1293,3 +1293,8 @@ Après : objets 28 + table 8 + B+tree 16 + index 10,2 (dont 2,2 de répertoires)
 membres de 11 / 19 o (Valkey 62 / 62). Débit du classement inchangé (243k p1, 986k p16).
 Pistes suivantes : répertoires de l'index (1 pour 3,7 seaux), table des poignées (8 o),
 en-tête d'objet (6 o).
+
+Suite (même jour) : **table des poignées sur 5 o** (MEMORY_ARCH §19.1) : 62,1 → 59,4 o/membre
+(`memory_breakdown`) ; mesuré : 59 o/membre au classement de 10M (Valkey 9.2.1 : 59, 564
+contre 563 Mio), 59 / 67 pour des membres de 11 / 19 o (Valkey 62 / 62). Débit : A/B
+alternée (2 × 2 passages, compté serveur), écart dans le bruit (±4 %).

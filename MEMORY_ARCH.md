@@ -2298,11 +2298,18 @@ un GC traçant : la propriété reste explicite (ZREM libère) ; c'est un reloca
 
 ### 19.1 Table
 
-- Plage `mmap` à elle, `MAP_NORESERVE`, `u64` par poignée (adresse de l'objet) ;
-  `RADIXOX_HANDLES_MAX` (défaut 2^28 poignées, 2 Gio virtuels).
-- Case libre : `(poignée suivante << 1) | 1` (liste libre intrusive ; une adresse d'objet
-  est paire, donc le bit 0 distingue les cases libres). Allocation : tête de liste, sinon
-  sommet. Libération : en tête de liste.
+- Plage `mmap` à elle, `MAP_NORESERVE`, **5 o par poignée** (depuis le 2026-12-14, 8
+  avant) ; `RADIXOX_HANDLES_MAX` (défaut 2^28 poignées, 1,25 Gio virtuels). Case de 40
+  bits, lue par 8 o non alignés masqués (3 o de marge au bout) :
+  - `…00` : objet du pool, `(adresse − base du pool) / 2` dans les 38 bits hauts (plage
+    encodable : 512 Gio ; au-delà, l'objet passe par la table annexe) ;
+  - `…10` : objet externe (plus de 2 Kio, pool plein ou absent), rang dans une **table
+    annexe** d'adresses complètes (`u64`, `mmap` à elle, liste libre intrusive) ;
+  - `…1` : case libre, `poignée suivante` dans les bits hauts.
+  Une case sur ~13 chevauche deux lignes de cache : `handle::prefetch_slot` précharge
+  alors les deux.
+- Allocation : tête de liste, sinon sommet. Libération : en tête de liste (et la case
+  annexe rendue si l'objet était externe).
 - Seuls l'allocation, la libération et le GC écrivent la table ; lire un objet = une
   lecture de case puis l'objet.
 

@@ -108,7 +108,7 @@ impl Range {
         }
         let span = if self.back { &hs[pos + 1 - need..=pos] } else { &hs[pos..pos + need] };
         for &h in span {
-            radixox_lib::prefetch::prefetch_l1(handle::slot_ptr(h) as *const u8);
+            handle::prefetch_slot(h);
         }
         // plage bornée et courte : ses membres tout de suite (cases déjà en cache si la
         // chaîne AMAC est passée) ; sinon les premiers, les suivants à `AHEAD` d'avance
