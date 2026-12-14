@@ -46,7 +46,7 @@ radixox/        lib no_std : `exec` (commandes, encodage, jobs, BGSAVE), `uring`
                 (std, src/bin/uringloop.rs) et `radixox-nostd` (sans libc, src/bin/nostd.rs) ;
                 tests d'intégration
 radixox-mem/    memcpy & co. en Rust pour le binaire sans libc
-scripts/        bench_vs_valkey.sh (référence du README), bench_zipf.sh (accès Zipf, CPU par cœur), stress_save.sh,
+scripts/        bench_big.sh (chiffres du README, 15M clés, ~1 h), readme_bench.sh (petites sections du README), bench_vs_valkey.sh, bench_zipf.sh (accès Zipf, CPU par cœur), stress_save.sh,
                 scan_vs_valkey.py (SSCAN/HSCAN, CPU serveur)
 ```
 

@@ -1,16 +1,15 @@
 #!/bin/bash
-# Chiffres du README : RadixOx contre Valkey, une section par sujet.
+# Chiffres du README à petite échelle (1M clés de 100 o) : ce qui dépend d'un réglage
+# plus que de la taille du jeu. Les chiffres à grande échelle (débit, mémoire, BGSAVE,
+# redémarrage, types, UUID) viennent de scripts/bench_big.sh.
 #
-#   DIR=~/aofbench scripts/readme_bench.sh                    # ~10 min, tout
-#   DIR=~/aofbench SECTIONS="speed aof" scripts/readme_bench.sh
+#   DIR=~/aofbench scripts/readme_bench.sh                    # ~8 min, tout
+#   DIR=~/aofbench SECTIONS="aof repl" scripts/readme_bench.sh
 #   DIR=~/aofbench KEYS=100000 TEST_TIME=3 scripts/readme_bench.sh   # essai rapide
 #
-# Sections : speed (1 cœur sans pipeline / pipeline 32, 3 cœurs sans pipeline, SCAN
-# par préfixe), persist (BGSAVE sous charge, redémarrage), aof (SET seul, everysec /
-# always), maxmemory (borne stricte, clés gardées sous la même limite), evict (taux
-# de succès en Zipf sous maxmemory), repl (synchro complète, débit avec un réplica),
-# types (Hash, Set, ZSet, List, BRPOP : RSS après chargement, débit sans pipeline /
-# pipeline 32).
+# Sections : aof (SET seul, everysec / always), maxmemory (borne stricte, clés gardées
+# sous la même limite), evict (taux de succès en Zipf sous maxmemory), repl (synchro
+# complète, débit avec un réplica), blocking (BRPOP servi directement).
 #
 # Placement (Ryzen 7600X, 6 cœurs, jumeau SMT de N = N+6) : serveur sur le CPU 0 ;
 # 2e cœur serveur = CPU 1 (fichiers de RadixOx, fils/bio de Valkey, réplica) ;
@@ -21,7 +20,7 @@ export RADIXOX_SAVE=""   # pas de save automatique (Valkey : --save "")
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${DIR:?DIR=<dossier sur disque>}"
-SECTIONS="${SECTIONS:-speed persist aof maxmemory evict repl types}"
+SECTIONS="${SECTIONS:-aof maxmemory evict repl blocking}"
 KEYS="${KEYS:-1000000}"
 TEST_TIME="${TEST_TIME:-8}"
 RX_BIN="${RX_BIN:-$ROOT/target/release/radixox}"
@@ -88,53 +87,6 @@ fill() {  # port nb_clés
     --key-maximum "$2" --requests allkeys >/dev/null
 }
 mixed() { mt "$1" "$2" --ratio 1:4 --key-pattern R:R --key-minimum 1 --key-maximum "$KEYS" --test-time "$TEST_TIME" "${@:3}"; }
-
-# ── speed ────────────────────────────────────────────────────────────────────
-sec_speed() {
-  say "== speed : $KEYS clés de 100 o, 1:4 SET:GET, 60 connexions"
-  for srv in rx vk; do
-    fresh $P1
-    if [ $srv = rx ]; then rx $P1; else vk $P1 0,1 "${VK1[@]}"; fi
-    local t0; t0=$(now_ms); fill $P1 "$KEYS"
-    say "$srv chargement $(( $(now_ms) - t0 )) ms, RSS $(rss $P1) Mo"
-    say "$srv 1 cœur pipeline 1  $(mixed $P1 1 | row Totals)"
-    say "$srv 1 cœur pipeline 32 $(mixed $P1 32 | row Totals)"
-    # SCAN par préfixe : key:1234* = 1 111 clés parmi 1M
-    t0=$(now_ms); local n; n=$(redis-cli -p $P1 --scan --pattern 'key:1234*' --count 1000 | wc -l)
-    say "$srv SCAN MATCH key:1234* COUNT 1000 : $n clés en $(( $(now_ms) - t0 )) ms (client compris)"
-    stop_all
-  done
-  say "-- 3 cœurs (CPU 0–2), sans pipeline"
-  fresh $P1; rx $P1 RADIXOX_SEND_ASYNC=1 RADIXOX_IOWQ_WORKERS=2 RADIXOX_IOWQ_CPUS=1,2; fill $P1 "$KEYS"
-  say "rx 3 cœurs pipeline 1 $(mixed $P1 1 | row Totals)"; stop_all
-  fresh $P1; vk $P1 0-2 --io-threads 3 --server-cpulist 0-2; fill $P1 "$KEYS"
-  say "vk 3 cœurs pipeline 1 $(mixed $P1 1 | row Totals)"; stop_all
-}
-
-# ── persist ──────────────────────────────────────────────────────────────────
-wait_save() { while [ "$(info "$1" rdb_bgsave_in_progress)" != 0 ]; do sleep 0.005; done; }
-sec_persist() {
-  say "== persist : BGSAVE à t = 3 s sous charge (1 cœur, sans pipeline), dump sur disque"
-  for srv in rx vk; do
-    fresh $P1
-    if [ $srv = rx ]; then rx $P1 RADIXOX_SAVE_ZSTD=0 RADIXOX_FILE_CPUS=1; else vk $P1 0,1 "${VK1[@]}"; fi
-    fill $P1 "$KEYS"
-    say "$srv sans save   $(mixed $P1 1 | row Totals)"
-    mixed $P1 1 >"$OUT/persist_$srv.txt" &
-    local m=$!; sleep 3
-    local t0; t0=$(now_ms); redis-cli -p $P1 BGSAVE >/dev/null; sleep 0.01; wait_save $P1
-    local ms=$(( $(now_ms) - t0 )); wait $m
-    say "$srv pendant save $(row Totals <"$OUT/persist_$srv.txt")  BGSAVE $ms ms, pic RSS $(hwm $P1) Mo"
-    redis-cli -p $P1 SAVE >/dev/null
-    local f; f=$(ls "$DIR/$srv$P1"/dump.* | head -1)
-    stop_all
-    sync; t0=$(now_ms)
-    if [ $srv = rx ]; then rx $P1; else vk $P1 0,1 "${VK1[@]}" --dbfilename "$(basename "$f")"; fi
-    while [ "$(redis-cli -p $P1 DBSIZE 2>/dev/null)" != "$KEYS" ]; do sleep 0.01; done
-    say "$srv redémarrage avec $KEYS clés : $(( $(now_ms) - t0 )) ms (dump $(( $(stat -c %s "$f") / 1048576 )) Mo)"
-    stop_all
-  done
-}
 
 # ── aof ──────────────────────────────────────────────────────────────────────
 sec_aof() {
@@ -213,62 +165,16 @@ sec_repl() {
   done
 }
 
-# ── types ────────────────────────────────────────────────────────────────────
-# cmd « commande » ratio motif → arguments memtier d'une commande arbitraire
-cmd() { echo "--command=$1" "--command-ratio=$2" "--command-key-pattern=$3"; }
-sec_types() {
-  say "== types : 1 cœur, 60 connexions ; RSS = après chargement − avant, tous les types chargés avant les runs"
+# ── blocking ─────────────────────────────────────────────────────────────────
+# 60 consommateurs BRPOP en attente sur une file vide, 20 producteurs LPUSH : moins de
+# producteurs que de consommateurs, donc chaque élément part droit à un client bloqué (la
+# file restante doit rester près de 0)
+sec_blocking() {
+  say "== blocking : 60 consommateurs BRPOP, 20 producteurs LPUSH de 100 o, 1 cœur"
   local pre=(--key-prefix '' --key-minimum 1)
-  local load=(--threads 1 --clients 1 "${pre[@]}")
   for srv in rx vk; do
     fresh $P1
     if [ $srv = rx ]; then rx $P1; else vk $P1 0,1 "${VK1[@]}"; fi
-    # Chargements d'abord, chacun mesuré seul : les runs font grossir les Set et ZSet
-    # (membres aléatoires) et laissent au GC des pages vides rendues après 10 s, qui se
-    # comptaient dans le type suivant.
-    local r0 r1 r2 r3 r4
-    r0=$(rss $P1)
-    # Hash : 1M clés à un champ de 100 o
-    mt $P1 64 "${load[@]}" --key-maximum "$KEYS" --requests allkeys "--command=HSET h:__key__ f __data__" --command-key-pattern=P >/dev/null
-    r1=$(rss $P1)
-    # Set : un Set de 1M membres
-    mt $P1 64 "${load[@]}" --key-maximum "$KEYS" --requests allkeys "--command=SADD s __key__" --command-key-pattern=P >/dev/null
-    r2=$(rss $P1)
-    # ZSet : un ZSet de 1M membres (score = membre − 1). Chaque __key__ prend la clé
-    # suivante du motif P : 2 clés par commande, KEYS commandes sur 2 × KEYS clés.
-    mt $P1 64 "${load[@]}" --key-maximum $((KEYS * 2)) --requests "$KEYS" "--command=ZADD z __key__ __key__" --command-key-pattern=P >/dev/null
-    r3=$(rss $P1)
-    # List : 1 000 listes, 1M éléments de 100 o au total
-    mt $P1 64 --threads 1 --clients 1 "${pre[@]}" --key-maximum 1000 --requests "$KEYS" \
-      "--command=LPUSH l:__key__ __data__" --command-key-pattern=R >/dev/null
-    r4=$(rss $P1)
-    say "$srv chargés : Hash +$((r1 - r0)) Mo, Set +$((r2 - r1)) Mo, ZSet +$((r3 - r2)) Mo ($(redis-cli -p $P1 ZCARD z) membres), List +$((r4 - r3)) Mo"
-    local h=("${pre[@]}" --key-maximum "$KEYS" --test-time "$TEST_TIME"
-      "--command=HSET h:__key__ f __data__" --command-ratio=1 --command-key-pattern=R
-      "--command=HGET h:__key__ f" --command-ratio=4 --command-key-pattern=R)
-    say "$srv Hash ($KEYS × 1 champ, +$((r1 - r0)) Mo) HSET:HGET 1:4 p1  $(mt $P1 1 "${h[@]}" | row Totals)"
-    say "$srv Hash HSET:HGET 1:4 p32 $(mt $P1 32 "${h[@]}" | row Totals)"
-    local st=("${pre[@]}" --key-maximum $((KEYS * 2)) --test-time "$TEST_TIME"
-      "--command=SADD s __key__" --command-ratio=1 --command-key-pattern=R
-      "--command=SISMEMBER s __key__" --command-ratio=4 --command-key-pattern=R)
-    say "$srv Set (1 × $KEYS membres, +$((r2 - r1)) Mo) SADD:SISMEMBER 1:4 p1  $(mt $P1 1 "${st[@]}" | row Totals)"
-    say "$srv Set SADD:SISMEMBER 1:4 p32 $(mt $P1 32 "${st[@]}" | row Totals)"
-    local z=("${pre[@]}" --key-maximum $((KEYS * 2)) --test-time "$TEST_TIME"
-      "--command=ZADD z __key__ __key__" --command-ratio=1 --command-key-pattern=R
-      "--command=ZSCORE z __key__" --command-ratio=2 --command-key-pattern=R
-      "--command=ZRANK z __key__" --command-ratio=1 --command-key-pattern=R
-      "--command=ZRANGEBYSCORE z __key__ +inf LIMIT 0 10" --command-ratio=1 --command-key-pattern=R)
-    say "$srv ZSet (1 × $KEYS membres, +$((r3 - r2)) Mo) ZADD/ZSCORE/ZRANK/ZRANGEBYSCORE 1/2/1/1 p1  $(mt $P1 1 "${z[@]}" | row Totals)"
-    say "$srv ZSet p32 $(mt $P1 32 "${z[@]}" | row Totals)"
-    local l=("${pre[@]}" --key-maximum 1000 --test-time "$TEST_TIME"
-      "--command=LPUSH l:__key__ __data__" --command-ratio=2 --command-key-pattern=R
-      "--command=RPOP l:__key__" --command-ratio=2 --command-key-pattern=R
-      "--command=LRANGE l:__key__ 0 9" --command-ratio=1 --command-key-pattern=R)
-    say "$srv List (1000 × 1000 éléments, +$((r4 - r3)) Mo) LPUSH/RPOP/LRANGE 0 9 2/2/1 p1  $(mt $P1 1 "${l[@]}" | row Totals)"
-    say "$srv List p32 $(mt $P1 32 "${l[@]}" | row Totals)"
-    # Bloquantes : 60 consommateurs BRPOP en attente sur une file vide, 20 producteurs
-    # LPUSH : moins de producteurs que de consommateurs, donc chaque élément part droit à
-    # un client bloqué (la file restante doit rester près de 0)
     local q=("${pre[@]}" --key-maximum 1 --pipeline 1 -d 100
       --protocol=redis -s 127.0.0.1 -p $P1 --distinct-client-seed --randomize --hide-histogram
       --print-percentiles 50,99,99.9,99.99)
