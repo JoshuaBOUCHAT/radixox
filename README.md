@@ -11,9 +11,9 @@ client libraries work for the [supported commands](#commands).
 
 **No libc, one file.** `radixox-nostd` is the whole server built `#![no_std]`: its own
 `_start`, system calls straight to the kernel (`rustix`), its own io_uring ring, its own
-allocator and `memcpy`. No glibc, no musl, no shared library: a 2.3 MB static file you copy
+allocator and `memcpy`. No glibc, no musl, no shared library: a 2.9 MB static file you copy
 to any Linux ≥ 6.12 x86-64 machine and run, even under `env -i`. It costs nothing (same
-throughput as the glibc build, 2.3 MB less resident memory) and passes the whole test
+throughput as the glibc build, 1 MB less private memory) and passes the whole test
 suite. [Download it](https://github.com/JoshuaBOUCHAT/radixox/releases/tag/v0.6.0-nostd)
 or [build it](#portable-and-static-builds).
 
@@ -91,13 +91,13 @@ elsewhere, set the CPU level explicitly (`RUSTFLAGS` replaces the setting of
 # glibc, any x86-64 with AVX2 (Intel Haswell 2013+, AMD Zen 1+, current cloud VMs)
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --target-dir target/portable
 
-# static (musl, static-pie, ~2.8 MB, no shared library), same CPU level
+# static (musl, static-pie, ~3.4 MB, no shared library), same CPU level
 rustup target add x86_64-unknown-linux-musl
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox \
   --target x86_64-unknown-linux-musl --target-dir target/portable
 # → target/portable/x86_64-unknown-linux-musl/release/radixox
 
-# static without any libc (no glibc, no musl; non-PIE, ~2.3 MB), same CPU level;
+# static without any libc (no glibc, no musl; non-PIE, ~2.9 MB), same CPU level;
 # `cargo nostd` is an alias for the long command (.cargo/config.toml)
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo nostd --target-dir target/portable
 # → target/portable/release/radixox-nostd
@@ -131,8 +131,11 @@ the server, 3 alternated runs, 2026-10-29):
   The likely cause is musl's slower `memcpy` / `memcmp` (the allocator is ours in both
   builds); not profiled yet.
 - Without any libc, nothing is lost (against `x86-64-v3` glibc measured the same day:
-  282 k / 3.25 M, within noise), and the resident memory is 2.3 MB lower (7.4 MB idle
-  instead of 9.7 MB).
+  282 k / 3.25 M, within noise).
+- Memory of an idle server (2026-12-14, `x86-64-v3` builds): 4.1 MB resident without
+  libc, 7.3 MB with glibc. Most of that gap is glibc's code, shared with every other
+  process of the machine; the private memory, which nothing shares, is 4.1 MB against
+  5.1 MB. Binary files: 2.9 MB without libc, 3.3 MB glibc (dynamic), 3.4 MB musl.
 
 ## What Redis doesn't have
 
