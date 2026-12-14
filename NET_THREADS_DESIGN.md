@@ -2,9 +2,11 @@
 
 > **Statut : conception arrêtée pour la v1, rien d'implémenté.** Première version notée le
 > 2026-10-24 (branche `net-threads-design`, ec34993) ; refondue le 2026-12-12 avec
-> l'utilisateur (modèle « io_uring en espace utilisateur », pointeurs sans copie,
-> mémoire des workers prêtée par le métier). Le **métier reste mono-thread** : une seule
-> base, atomicité totale ; tout le réseau, le parse et l'encodage sortent de son thread.
+> l'utilisateur (modèle « io_uring en espace utilisateur », mémoire des workers prêtée
+> par le métier) ; protocole arrêté le 2026-12-14 (§4 : anneau de pointeurs larges, le
+> métier encode dans son tampon et ne transmet que des pointeurs, arguments sans copie,
+> valeurs écrites par les workers). Le **métier reste mono-thread** : une seule base,
+> atomicité totale ; le réseau, le parse et l'assemblage des envois sortent de son thread.
 
 Liens : RUNTIME_ARCH §6.2 quinquies (modèle d'envoi actuel, mesures Pub/Sub, plafond à
 3 cœurs), CUSTOM_CMDS_DESIGN (commandes Rust), DURABILITY_DESIGN §3 (journal),
@@ -16,20 +18,24 @@ MEMORY_ARCH (allocateur, GC).
 
 | sujet | décision |
 |---|---|
-| modèle | « notre io_uring en espace utilisateur » : un SPSC par worker et par sens ; le worker envoie `Req{…, user_data}` déjà parsée, le métier rend `Resp{…, user_data}` ; le métier ne voit ni socket ni RESP |
-| données | zéro copie **vu du métier** : les réponses portent des pointeurs (`SharedByte` de l'arbre) ; le worker encode et choisit copie ou iovec |
-| vie des pointeurs | tout pointeur qui traverse est gardé côté métier dans un anneau des envois en cours (`rc` > 0, jamais libéré) ; le worker acquitte, le métier relâche |
-| acquittement | **cumulé par numéro de séquence de connexion** (comme TCP), pas global : un client lent n'épingle que son flux |
-| encodage | RESP construit par le worker (« tiens, prends ça et démerde-toi ») |
+| modèle | « notre io_uring en espace utilisateur » : par worker, un anneau de requêtes et un de contrôle (W → M), un anneau de sortie `Out` et un d'iovec (M → W) ; le métier ne voit ni socket ni parse |
+| requêtes | `Req` de 64 o déjà parsée ; arguments = pointeurs dans les tampons de réception du worker (**zéro copie, zéro allocation** pour les clés) ; l'entrée `Out` qui couvre la Req les libère (§4.3) |
+| valeurs stockées | écrites par le worker en `SharedByte` dans 4 blocs de 64 Kio prêtés, stockées telles quelles (option B, **v1**, §5.1) |
+| réponses | **encodées par le métier** dans son tampon de sortie (blocs de 64 Kio, pages dédiées) ; transmises en pointeurs larges `{ptr, len, conn}` de 16 o, iovec au format du noyau si une ZC coupe le groupe ; le worker ne fait qu'assembler et `sendmsg` (§4.2, §4.4) |
+| ZC | grosse valeur désignée par un iovec (`SharedByte`, `rc` + 1) ; seuil mesuré sur le coût du métier, sans doute plus bas qu'aujourd'hui |
+| acquittement | **`Ack{conn, n}` cumulé par connexion** (comme TCP), après chaque complétion d'envoi ; libère blocs et ZC via la chaîne de jalons ; les iovec se libèrent à la lecture, sans message (§4.5) |
+| débordement | entrées `Out` ≤ Req : les réponses ne débordent jamais ; pushs : file de débordement par worker + frein global sur la lecture des requêtes (§4.6) |
 | routage | **table slot → worker côté métier seul** ; listes d'abonnés et bloquées gardent des slots |
 | mémoire des workers | **toute** prêtée par le métier par blocs ; le worker alloue lui-même dedans |
 | accept | **un seul socket d'écoute** ; le métier choisit le worker de chaque connexion, le descripteur lui est transmis |
 | migration | connexions entières (jamais de vol de messages) ; demande du worker, ordonnée par la réponse du métier ; **v2** |
 | journal | contenu produit par le métier seul (effets, jamais les conditions : DURABILITY §3.1) |
-| limites par connexion | **gérées par le worker**, propriétaire de ses tampons (sortie, entrée, contre-pression) ; budget global au métier (mémoire prêtée + pointeurs en vol) |
+| limites | entrée et contre-pression : le worker ; sortie : le métier (il connaît les octets en vol de chaque connexion) ; budget global au métier |
+| ce que fait le worker seul | tout ce qui ne dépend pas de la base : `PING`, `ECHO`, `QUIT`, `HELLO`, `AUTH`, erreurs d'arité / syntaxe, `+QUEUED`, inactivité |
 | cohabitation | **deux binaires** : `radixox-nostd` actuel inchangé, nouveau modèle dans un binaire à part (la v1 est un essai), **sans std dès le départ** (mémoire, anneaux, SPSC, futex, threads par `clone3`) |
 | entrées/sorties | ni SQPOLL ni io-wq : chaque thread fait ses I/O lui-même, d'où la possibilité de beaucoup de workers |
-| `Req` | une structure simple avec tous les champs de la commande ; variadiques en `SmallArray` (en ligne si petit) ; `CompactBytes` réservé aux réponses simples |
+| workers | `RADIXOX_IO_THREADS`, **1 par défaut** |
+| réplication | **hors v1** (piste : le worker 1 écrit l'AOF, plus tard) |
 
 ---
 
@@ -108,6 +114,10 @@ sur fanout-1000, workers à 52 % ; il y coûte 40 ns user par livraison contre 1
 | worker Pub/Sub dédié | le mapping existe toujours (déplacé), et l'ordre devient dur : deux émetteurs pour une connexion (l'accusé de `SUBSCRIBE` doit précéder le premier message) ; bloquantes non couvertes |
 | listes d'abonnés par worker | gardée en réserve : si l'écriture des slots dans les anneaux coûte trop au métier sur les très gros fan-out (§6) |
 | copie des réponses dans une zone (version du 2026-10-24) | remplacée par les pointeurs + acquittement (§4) |
+| encodage RESP par le worker, réponses en vocabulaire fermé (version du 2026-12-12) | réponses composées impossibles à désigner (valart déplace ses champs), `rc` + acquittement pour chaque petite valeur ; le métier encode (6 % de son temps en pipeline, §1.2) et ne transmet que des pointeurs larges |
+| réponse écrite dans l'emplacement de la requête (anneau unique) | une bloquée coinçait l'index cumulé ; l'anneau `Out` séparé avec « entrées ≤ Req » donne la même garantie |
+| « c'est libre » par iovec | iovec déjà libérés à la lecture ; un Ack cumulé par connexion dit tout (flux ordonné) |
+| copie chez le worker du reste d'un client lent | RAM et CPU à chaque envoi pour un cas rare ; l'épingle est bornée par la limite de sortie et le GC recopie les `SharedByte` partagés |
 | acquittement cumulé global | un client lent épinglerait tout ce qui suit |
 | sonnette en XOR | deux envois sans lecture remettraient le bit à 0 : OU obligatoire (§7) |
 
@@ -119,174 +129,192 @@ sur fanout-1000, workers à 52 % ; il y coûte 40 ns user par livraison contre 1
 socket d'écoute (worker 0)            thread métier (1)                 workers (N)
 ──────────────────────────            ─────────────────                 ───────────
 accept → Open{fd, addr, cpu} ───────► choisit le worker, slot + epoch
-                                      Adopt{fd, slot, epoch} ─────────► arme recv multishot
+                                      Adopt{fd, slot} (anneau Out) ───► arme recv multishot
                                                                         recv → assemble → parse
-                                      ◄─────── Req{slot, seq, cmd} ──── (tranches dans SES tampons)
-                                      exécute (copie ce qu'il stocke)
-                                      garde les pointeurs en vol
-                                      Resp{slot, seq, réponse} ───────► encode RESP (copie / iovec)
-                                                                        send, sendmsg
-                                      ◄──── Ack{slot, jusqu'à seq, octets} ─ rend ses tampons de réception
-                                      relâche les pointeurs ≤ seq
+                                                                        valeurs → SharedByte (blocs prêtés)
+                                      ◄──── Req{slot, epoch, cmd, ptrs} (arguments dans SES tampons)
+                                      exécute, encode dans son tampon
+                                      Out{ptr, len, conn | n req} ────► rend les tampons des n Req
+                                        (iovec si ZC)                   recopie les iovec, sendmsg
+                                      ◄───────── Ack{conn, jusqu'à n} ─ (voie contrôle)
+                                      jalons : drop des ZC, blocs rendus
 ```
 
 - Chaque worker : son anneau io_uring (`DEFER_TASKRUN`, recv multishot, tampons fournis),
   ses connexions, sa mémoire (prêtée, §5). Il ne décide rien : il exécute les ordres du
   métier (adopter, fermer, envoyer) et lui rapporte les faits (connexion ouverte, coupée,
-  octets envoyés, inactivité).
+  entrées envoyées) ; il répond seul à ce qui ne dépend pas de la base (§4.3).
 - Métier : un seul point d'attente (son anneau : AOF, fichiers, timers, plus un futex
-  pour la sonnette, §7). Aucune I/O réseau, sauf les liens de réplication en v1 (§9).
+  pour la sonnette, §7). Aucune I/O réseau (réplication hors v1, §9).
 - Rien n'est partagé en écriture entre threads hors les SPSC et les sonnettes ; les
-  octets des `SharedByte` sont lus par les workers sans être modifiés (le `rc` n'est
-  touché que par le métier).
+  octets du tampon de sortie et des `SharedByte` sont lus par les workers sans être
+  modifiés (le `rc` n'est touché que par le métier, sauf à la création d'une valeur par
+  un worker, §5.1).
 
 ---
 
-## 4. Protocole
+## 4. Protocole (modèle arrêté le 2026-12-14)
 
-### 4.1 Messages
+Principe : le métier est la **source des données**, rien de plus. Il ne reçoit que ce
+dont il a besoin (une commande parsée, des pointeurs sur ses arguments), il écrit ses
+réponses en octets RESP dans **son** tampon de sortie, et ne transmet au worker que des
+pointeurs larges vers ces octets. Le worker fait les entrées/sorties, le parse,
+l'assemblage des iovec ; il répond seul à tout ce qui ne dépend pas de la base.
 
-Entrées de 64 o (une ligne de cache), requête courante en ligne, arguments longs par
-pointeur dans les tampons du worker.
+### 4.1 Anneaux par worker
 
-| sens | message | rôle |
-|---|---|---|
-| W → M | `Open{fd, addr, incoming_cpu}` | nouvelle connexion (worker 0) |
-| M → W | `Adopt{fd, slot, epoch}` | le worker choisi prend la connexion |
-| W → M | `Req{slot, seq, cmd}` | commande parsée ; `cmd` emprunte les tampons du worker |
-| W → M | `Exec{slot, seq, [cmd…]}` | bloc `MULTI … EXEC` complet (§4.5) |
-| M → W | `Resp{slot, seq, réponse}` | réponse ou push, vocabulaire fermé (§4.4) |
-| M → W | `Fanout{trame, n}` + n slots | Pub/Sub : une trame pour plusieurs connexions du worker (§6) |
-| W → M | `Ack{slot, seq, octets_envoyés}` | cumulé : tout jusqu'à `seq` est envoyé (ou jeté) ; voie contrôle (§4.9) |
-| W → M | `Closed{slot, epoch, raison}` | le client a coupé, erreur de protocole, ou limite par connexion dépassée (§4.8) |
-| M → W | `Close{slot, epoch}` | le serveur coupe (`CLIENT KILL`, limite, `QUIT`, arrêt) |
-| W → M | `Idle{slot}` | délai d'inactivité atteint (la décision suit la configuration) |
-| W ↔ M | `Mem` (§5) | prêt et retour de blocs mémoire |
+| anneau | sens | entrée | contenu |
+|---|---|---|---|
+| requêtes | W → M | 64 o | `Req` (§4.3) ; le métier peut cesser de le lire (frein) |
+| contrôle | W → M | 16 o | `Ack`, `Closed`, `Open`, `Mem`, `SetName` ; le métier le vide **toujours**, en premier |
+| sortie `Out` | M → W | 16 o | réponses, pushs, et contrôle (`Adopt`, `Close`, configuration, `Mem`) |
+| iovec | M → W | 16 o | tableaux d'iovec désignés par les entrées `Out` (bump) |
 
-### 4.2 Numéro de séquence par connexion
+Deux voies W → M, car une seule interbloquerait : métier qui freine → voie pleine de
+requêtes → le worker ne peut plus acquitter → le métier ne libère plus rien.
+Tailles de départ : 4 096 entrées par anneau (requêtes 256 Kio, contrôle, `Out` et iovec
+64 Kio chacun), à revoir à la mesure.
 
-- Chaque connexion est un flux ordonné : réponses **et** pushs (Pub/Sub, réveil d'une
-  bloquée) portent un numéro de séquence attribué par le métier, l'unique émetteur.
-- `Ack` cumulé par connexion : le métier relâche tous les pointeurs ≤ `seq` de cette
-  connexion. C'est la généralisation de `out_at` et des positions absolues d'aujourd'hui.
-- Le worker vérifie la continuité (trou ou doublon = bug, détecté tout de suite).
+### 4.2 Entrée de sortie `Out`
 
-### 4.3 Anneau des envois en cours (métier)
+```rust
+#[repr(C)]
+struct Out {     // 16 o : 4 par ligne de cache
+    ptr: u64,
+    len: u32,    // < 0xFFFF_0000       : segment contigu (ptr, len) du tampon de sortie
+                 // 0xFFFF_0000 | n     : ptr → n iovec dans l'anneau d'iovec
+                 // autres valeurs hautes : contrôle (Adopt, Close, Config, Mem…), argument dans ptr
+    conn: u32,   // slot (24 bits) | nombre de Req couvertes (8 bits ; une fenêtre ≤ 64)
+}
+```
 
-Par connexion : les pointeurs émis (`SharedByte` clonés, tampons alloués par le métier
-pour `INFO` & co) et leur `seq`. Le `rc` reste > 0 tant qu'un pointeur est en vol, donc
-rien n'est libéré sous les pieds du worker ; le GC recopie déjà une valeur partagée au
-lieu de la déplacer (`rc` > 1). Ces pointeurs comptent dans le budget global du métier
-(§4.8). Pub/Sub : une entrée par worker, pas par abonné (§6).
+- **Une entrée par groupe de réponses d'une connexion** : le métier exécute les frames
+  d'une connexion à la suite et écrit leurs réponses à la suite ; le groupe est un seul
+  segment contigu. Seules les ZC le coupent : `[réponses + en-tête $len][ZC][\r\n + suite]`,
+  2 × ZC + 1 iovec — c'est la structure de la réponse, pas un défaut de contiguïté.
+- **iovec au format du noyau** (`{base, len}`) : écrits tels quels par le métier ; le
+  worker les **recopie** dans son tableau d'envoi (il regroupe de toute façon plusieurs
+  entrées d'une connexion dans un `sendmsg`, et avance son tableau sur un envoi partiel).
+- **Libération de l'anneau d'iovec sans message** : il est alloué dans l'ordre des
+  entrées `Out`. Le métier tient, dans sa mémoire, `iov_end[k]` (fin des iovec de
+  l'entrée k) et une copie de l'index de lecture `Out` du worker ; il ne relit l'index
+  publié (`load(Acquire)`, une ligne chez le worker) que quand sa copie dit « plein » :
+  une fois par tour d'anneau. Cas courant : écritures locales seulement, aucun atomique.
+- Ordre FIFO par worker : un `Close` passe avant toute réutilisation du slot ; ce sens n'a
+  pas besoin d'`epoch`. Une plage en ligne à cheval sur deux blocs du tampon passe en forme
+  iovec (deux segments).
 
-### 4.4 Requêtes et réponses
+### 4.3 Requêtes : zéro copie des arguments
 
-- **Requête** : le worker parse ; `cmd` ne contient que des tranches de ses tampons de
-  réception (**le parse n'alloue plus** : aujourd'hui `sb(args[1])` alloue la valeur dans
-  le pool, à changer à l'étape 1). Une frame à cheval sur plusieurs tampons fournis est
-  réassemblée par le worker dans sa mémoire. Le métier copie dans un `SharedByte` ce qu'il
-  stocke, au moment de l'écrire (la copie d'aujourd'hui, pas une de plus).
-- La **réponse vaut acquittement** des tampons de la requête : le worker les rend à son
-  anneau. Connexion coupée entre-temps : le worker garde les tampons jusqu'à la réponse,
-  qu'il jette.
-- **Erreurs de protocole et d'arguments** : répondues par le worker lui-même, sans
-  déranger le métier.
-- **Réponse en vocabulaire fermé** : `Ok`, `Int`, `Nil`, `Err(statique | pointeur)`,
-  `Bulk(SharedByte)`, en-tête de tableau, octets déjà encodés (`INFO`, `CLIENT LIST`…).
-  Le worker encode avec la règle hybride de RUNTIME_ARCH §6.2 quinquies : petite valeur
-  copiée dans son tampon d'envoi et acquittée tout de suite ; grosse en iovec (plus tard
-  `SEND_ZC` sur vraie carte). Un iovec de 128 o coûte ~5× plus au noyau qu'un tampon
-  contigu : le zéro copie s'arrête au worker pour les petites valeurs.
-- **v1 (décidé le 2026-12-12) : en ligne ou par pointeur.** Entrées de 64 o (une ligne de
-  cache : pas de faux partage), mais la place libre dépend du message. Un seul type,
-  **`CompactBytes<const N: usize>`**, codage de `CompactPath` (oxidart/src/compact_path.rs)
-  généralisé : en ligne, octet de tête `(len << 1) | 1` puis jusqu'à `N − 1` octets ;
-  sinon pointeur `SharedByte` (adresse alignée : bit 0 à 0), avec acquittement. `N ≥ 8` ;
-  stockage `[u8; N]`, capacité en constante associée (pas de `[u8; N - 1]` en Rust
-  stable). Chaque message prend le `N` qui lui reste ; `assert!(size_of::<Entry>() == 64)`
-  à la compilation. Une valeur en ligne n'a ni `rc` ni acquittement. Codage partagé avec
-  `CompactPath`, propriété propre à chacun (`CompactPath` : propriétaire unique sans `rc`). `Ok`, `Int`, `Nil`,
-  erreurs statiques et en-têtes de tableau sont la réponse elle-même. Pas d'arène en v1.
-- **Après la v1, si la mesure le justifie** : chaînes de ~47 o à quelques Kio copiées
-  dans une **arène circulaire par worker** (jusqu'à ~1–4 Kio), libérée
-  par le seul index de lecture du worker, sans acquittement ni `rc` ; règle : le worker
-  recopie dans ses tampons d'envoi et ne garde jamais d'octets de l'arène (sinon un client
-  lent la bloquerait) ; arène pleine ou pression mémoire → pointeur. Pub/Sub : trame
-  copiée une fois par worker, sans compteur.
-- Mode embarqué (§11) : la même réponse, lue directement par l'application.
+- `Req` (64 o) : `{slot, epoch, commande, arguments}` ; les arguments sont des **pointeurs
+  dans les tampons de réception du worker** (clé d'un GET, d'un SET, champ, membre,
+  bornes) : le métier les lit sur place, **aucune allocation**. Arguments nombreux : la Req
+  pointe un objet dans la mémoire du worker (`SmallArray` en ligne si peu nombreux).
+- **L'entrée `Out` qui couvre une Req vaut acquittement** de ses tampons (champ « Req
+  couvertes ») : compteur par tampon fourni chez le worker (mode incrémental : un tampon
+  mêle plusieurs connexions), rendu au noyau quand toutes ses Req sont couvertes.
+- `epoch` nécessaire dans ce sens seulement : une Req peut arriver pour un slot que le
+  métier vient de fermer ; il la jette.
+- **Copies, toutes chez le worker** : frame à cheval sur deux tampons (réassemblage) ;
+  arguments d'une commande bloquante (parquée, elle garderait son tampon indéfiniment) ;
+  file `MULTI`. Valeurs stockées : écrites par le worker en `SharedByte` dans ses blocs
+  prêtés (§5.1), stockées telles quelles par le métier.
+- Le worker répond seul : `PING`, `ECHO`, `QUIT`, `HELLO`, `AUTH`, erreurs d'arité et de
+  syntaxe, `+QUEUED`. Inactivité : le worker ferme et envoie `Closed{Idle}`.
+- Copie des lignes des clés : arrivées dans le cache du cœur du worker (copie du noyau),
+  lues par le métier d'un autre cœur. À précharger au début de la fenêtre AMAC.
 
-### 4.5 MULTI / EXEC
+### 4.4 Réponses : le métier encode, le worker envoie
 
-Le worker met en file les commandes parsées et répond `+QUEUED` lui-même ; une erreur
-de syntaxe marque la transaction (`EXECABORT` au `EXEC`). `EXEC` → un seul message
-`Exec` ; le métier exécute le lot d'un tenant et rend un tableau. `WATCH` va au métier
-(versions des clés). Mémoire de la file bornée par connexion (§5).
+- Le métier encode comme aujourd'hui (`out`, réponses composées comprises : `HGETALL`,
+  `ZRANGE`, `INFO`…) dans son **tampon de sortie** : blocs de 64 Kio, pages dédiées de
+  `RxAlloc` (octets à vie courte qui ne bougent pas : pas de mitage des pages
+  déplaçables ; une page dont tous les blocs sont rendus part d'un coup).
+- **ZC** au-delà d'un seuil : la valeur (`SharedByte`, `rc` + 1) est désignée par un
+  iovec au lieu d'être copiée. Seuil **mesuré sur le coût du métier** (copie contre
+  clone + jalon + `drop` à l'Ack, qui retouche un en-tête souvent froid), probablement
+  plus bas qu'aujourd'hui : le métier est le goulot, les workers et le noyau peuvent payer.
+- Worker : regroupe par connexion, recopie les iovec, un `sendmsg` par connexion et par
+  tour. Aucun tampon d'écriture.
 
-### 4.6 Bloquées, pushs, grosses réponses
+### 4.5 Libération : Ack cumulé par connexion, jalons
 
-- Bloquée servie, message Pub/Sub : une `Resp` sans requête en face, dans le flux de la
-  connexion, ordonnée par la séquence. Aucun cas particulier côté worker.
-- Grosses réponses (`KEYS`, plages, jobs par tranches) : par morceaux, avec un **crédit** :
-  le métier produit la tranche suivante quand le worker a acquitté la précédente ; la
-  mémoire en vol est bornée.
+- Le worker publie sur la voie contrôle `Ack{conn, n}` après chaque complétion d'envoi :
+  toutes les entrées `Out` ≤ n de cette connexion sont envoyées (flux TCP ordonné ; une
+  entrée envoyée en partie ne compte pas ; une connexion fermée acquitte tout).
+- Métier, par connexion : une **chaîne de jalons écrite dans le tampon de sortie** (pas de
+  `Vec` : règle « tout octet à vie indéterminée est déplaçable »), ~24 o :
+  `{suivant, n° d'entrée, SharedByte (ZC) | bloc quitté}`. Un jalon n'est écrit que pour
+  une ZC ou un changement de bloc ; une réponse ordinaire n'en écrit pas.
+- Compteur par bloc de sortie : connexions qui y ont des octets non acquittés + jalons
+  qu'il contient. À l'Ack : parcours depuis la tête tant que `n° ≤ n` (`drop` des ZC,
+  en préchargeant les en-têtes des jalons suivants ; décrément des blocs quittés).
+  O(ZC + changements de bloc), sans atomique.
+- Client lent : épingle ses blocs et ses ZC, **borné par la limite de sortie** ; le GC
+  recopie déjà un `SharedByte` à `rc` > 1 au lieu de le déplacer (ancienne copie rendue au
+  dernier `drop`). Pas de copie « au cas où » chez le worker.
+- Le métier connaît les octets en vol par connexion : c'est son `output_full`, et la
+  limite de sortie (`client-output-buffer-limit`) reste chez lui → `Close`.
 
-### 4.7 Fermetures
+### 4.6 Anneaux pleins : le métier ne bloque jamais
 
-- Client qui coupe : `Closed{slot, epoch}` → le métier nettoie (abonnements, bloquées,
-  `WATCH`), relâche les pointeurs en vol de ce slot ; le worker attend ses réponses en
-  vol (tampons) puis libère.
-- Serveur qui coupe : `Close` du métier, après la dernière réponse à envoyer.
-- Un message qui vise un slot fermé puis réutilisé porte un ancien `epoch` : le worker le
-  jette et l'acquitte.
+- **Réponses : nb d'entrées `Out` ≤ nb de Req** (une entrée couvre ≥ 1 Req) : l'anneau de
+  sortie ne peut pas déborder du fait des réponses. Une bloquée n'est pas couverte avant
+  son réveil : la règle tient.
+- **Pushs** (message Pub/Sub, contrôle) : hors de la règle. Anneau `Out` d'un worker plein
+  → file de débordement de ce worker côté métier (FIFO ; dès qu'elle n'est pas vide, tout
+  ce qui va à ce worker y passe, pour l'ordre), comptée dans le budget. Au-delà d'un
+  seuil : **frein global**, le métier cesse de lire les requêtes de **tous** les workers
+  (les publieurs d'un worker remplissent l'anneau d'un autre), continue de vider la voie
+  contrôle et de reverser le débordement. Pas d'interblocage : un worker vide son anneau
+  sans attendre le métier, et coupe un abonné lent à sa limite de sortie.
+- Voie contrôle pleine : le worker garde l'Ack dans l'état de la connexion (cumulé : seul
+  le dernier compte, O(1)) et l'envoie plus tard. Requêtes pleines : il cesse de parser
+  puis de lire ses sockets (TCP freine).
 
-### 4.8 Limites (décidé le 2026-12-12)
+### 4.7 MULTI / EXEC
 
-- **Par connexion : le worker**, propriétaire de ses tampons, voit exactement ce qu'il
-  garde (octets encodés + pointeurs en attente d'envoi).
-  - Sortie (`client-output-buffer-limit`, abonnés lents compris) : il coupe et envoie
-    `Closed{slot, epoch, OutputLimit}` ; le métier nettoie et relâche les pointeurs.
-  - Contre-pression : file d'envoi au-delà du seuil → le worker cesse de transmettre les
-    requêtes de la connexion, puis de lire son socket (TCP freine le client). Le métier
-    n'a plus d'équivalent d'`output_full` : il ne reçoit simplement plus rien de ce client.
-  - Entrée (taille de requête, budget d'entrée) : le worker, qui parse.
-- **Global : le métier**, sans mécanisme de plus : la mémoire des workers est prêtée par
-  lui (§5), donc bornée et comptée ; les pointeurs en vol sont dans son anneau (§4.3).
-  Mêmes valeurs de configuration qu'aujourd'hui, transmises aux workers.
+Le worker met en file les commandes parsées (arguments recopiés dans sa mémoire, file
+bornée par connexion) et répond `+QUEUED` ; une erreur de syntaxe marque la transaction
+(`EXECABORT` au `EXEC`). `EXEC` → une seule Req qui pointe la file ; le métier exécute le
+lot d'un tenant et rend un tableau. `WATCH` va au métier (versions des clés).
 
-### 4.9 Anneaux pleins (le métier ne bloque jamais)
+### 4.8 Grosses réponses, bloquées
 
-- **Deux voies W → M** : **requêtes** (`Req`, `Exec`), que le métier peut freiner, et
-  **contrôle** (`Ack`, `Closed`, `Open`, `Idle`, `Mem`), qu'il vide **toujours**. Une seule
-  voie interbloquerait : métier qui freine → voie pleine de requêtes → le worker ne peut
-  plus acquitter → le métier ne libère rien, son débordement ne se vide pas.
-- Contrôle plein : le worker retient l'acquittement dans l'état de la connexion (cumulé :
-  seul le dernier `seq` compte, O(1), sans file) et l'envoie plus tard.
-- Requêtes pleines : le worker cesse de parser puis de lire ses sockets (TCP freine).
-- **M → W plein** : file de débordement par worker côté métier (FIFO ; dès qu'elle n'est
-  pas vide, tout message pour ce worker y passe, pour l'ordre), vidée quand le worker sonne
-  « place libérée ». Réponses : le métier cesse de lire les requêtes de ce worker (frein à
-  la source, débordement borné au lot en cours). Pushs (Pub/Sub, bloquées réveillées,
-  venus d'autres workers) : comptés dans le budget du métier ; au-delà d'un plafond,
-  **frein global** (lecture des requêtes de tous les workers ralentie jusqu'à résorption :
-  système saturé, publieurs ralentis, mémoire bornée).
-- Taille : 4 096 à 16 384 entrées par anneau (256 Kio – 1 Mio) ; plein = rare.
+- Grosses réponses (`KEYS`, plages, jobs par tranches) : **comme aujourd'hui** ; le métier
+  parque la connexion sur les octets en vol (§4.5) au lieu de `output_full`.
+- Bloquée servie : ses réponses partent dans le flux de la connexion comme les autres,
+  et couvrent sa Req.
 
-### 4.10 État de connexion
+### 4.9 Fermetures
+
+- Client qui coupe : `Closed{slot, epoch, raison}` → le métier nettoie (abonnements,
+  bloquées, `WATCH`), relâche les jalons de ce slot ; le worker attend ses envois en
+  cours puis libère.
+- Serveur qui coupe (`CLIENT KILL`, limite de sortie, `QUIT`, arrêt) : `Close` dans
+  l'anneau `Out`, après la dernière réponse.
+- Arrêt (`SHUTDOWN`) : plus d'accept, plus de lecture de requêtes nouvelles ; tout ce qui
+  est reçu est exécuté et envoyé, anneaux vidés, `Close` partout, `join` des workers,
+  piles et blocs rendus.
+
+### 4.10 État de connexion et configuration
 
 | métier | worker |
 |---|---|
-| authentification, nom, `SELECT`, abonnements, `WATCH`, bloquée, séquence, pointeurs en vol, worker propriétaire | socket, tampons, parse en cours, file `MULTI`, file d'envoi et limites, adresse, dernière lecture |
+| nom (`CLIENT SETNAME` lui est transmis : le registre de `CLIENT LIST`/`KILL` voit tous les workers), adresse (reçue à `Open`), abonnements, `WATCH`, bloquée, octets en vol et jalons, worker propriétaire | authentification, socket, tampons de réception, parse en cours, file `MULTI`, dernière lecture (inactivité) |
 
-`CLIENT LIST` se construit côté métier (adresse reçue à `Open`, activité dans les `Ack`).
+Configuration utile aux workers (`requirepass`, limites d'entrée, délai d'inactivité) :
+message de contrôle dans l'anneau `Out` à chaque `CONFIG SET` concerné.
 
 ---
 
 ## 5. Mémoire des workers
 
-- **Toute** la mémoire d'un worker est prêtée par le métier, par blocs (tampons de
-  réception fournis à l'anneau, réassemblage, tampons d'envoi, file `MULTI`, structures
-  des connexions). Le worker alloue lui-même dedans (bump + classes de taille locales) ;
-  il rend un bloc vide au métier, ou sur demande (rognage, comme `RADIXOX_MEMORY_DECAY`).
+- **Toute** la mémoire d'un worker est prêtée par le métier, par blocs de 2 Mio (tampons
+  de réception fournis à l'anneau, réassemblage, tableaux d'iovec d'envoi, file `MULTI`,
+  structures des connexions). Le worker alloue lui-même dedans (bump + classes de taille
+  locales) ; il rend un bloc vide au métier, ou sur demande (rognage, comme
+  `RADIXOX_MEMORY_DECAY`).
 - Pourquoi : `RxAlloc` n'a qu'un thread propriétaire. Tout autre thread qui alloue passe
   par `direct::alloc` (un mmap par allocation : inutilisable) ; libérer de la mémoire du
   propriétaire depuis un autre thread fait avorter (`foreign_free`). Le code des workers
@@ -296,37 +324,39 @@ de syntaxe marque la transaction (`EXECABORT` au `EXEC`). `EXEC` → un seul mes
   `INFO`). Réserve : le worker redemande un bloc sous un seuil bas, pour ne pas attendre.
   Refus (budget épuisé) → le worker cesse de lire (contre-pression TCP).
 - Règle générale : **on ne libère que ce qu'on possède** ; tout ce qui traverse revient à
-  son propriétaire par acquittement (pointeurs du métier) ou n'est jamais libéré par
+  son propriétaire par acquittement (octets du métier) ou n'est jamais libéré par
   l'autre (tampons du worker).
 
-### 5.1 Plus tard : blocs de `SharedByte` remplis par les workers (option B)
+### 5.1 Valeurs stockées : `SharedByte` écrits par les workers (option B, dans la v1)
 
-Le métier prête des blocs du pool ; le worker y copie les valeurs (bump) et envoie des
-`SharedByte` prêts ; le métier ne fait plus que relier un pointeur dans l'arbre. Le
-worker cède le bloc plein et en reçoit un autre dans le même message.
+Décidé le 2026-12-14 : le métier n'alloue ni ne copie les valeurs qu'il stocke.
+- Le métier prête à chaque worker **K = 4 blocs de 64 Kio** du pool (recharge quand il en
+  reste moins d'un). Le worker y écrit les valeurs (`val` d'un SET, champs d'un HSET…)
+  au format `SharedByte` (bump) et envoie des `SharedByte` prêts ; le métier ne fait plus
+  que relier un pointeur dans l'arbre. Le worker cède un bloc plein et en reçoit un autre
+  dans le même message.
 - **Compteur coupé en deux** : le worker compte ses allocations (+n) chez lui ; le métier
   compte ses libérations (−m) dans **sa** table indexée par bloc (hors du bloc : pas de
   faux partage), négatif tant que le bloc n'est pas cédé. À la cession : vivants = n − m.
   Un seul écrivain par compteur, sans atomique.
 - `rc` écrit une fois par le worker à la création, puis par le métier seul (publication
-  SPSC `Release`/`Acquire`).
-- Un bloc non cédé n'est jamais recyclé ni compacté par le GC.
-- Grosses valeurs (> bloc) : par tranche à copier (option A). Les deux formes cohabitent.
-- Quand : si le profil montre le `memcpy` des valeurs côté métier (écritures de grosses
-  valeurs).
+  SPSC `Release`/`Acquire`). Le worker ne retouche jamais une valeur envoyée.
+- Un bloc prêté n'est ni recyclé ni compacté par le GC (comme une nursery) ; cédé, c'est
+  un bloc ordinaire du pool (valeurs mortes rendues par les `drop` normaux, GC).
+- Valeur plus grande qu'un bloc : reste dans le tampon de réception, le métier la copie
+  (rare).
 
 ---
 
 ## 6. Pub/Sub et routage
 
-- Table `slot → worker` côté métier, écrite par lui seul. Publish : pour chaque abonné,
-  lecture d'un octet (ce que coûte déjà `outs[slot]`) ; le métier écrit dans l'anneau de
-  chaque worker concerné `Fanout{trame, n}` suivi des slots de sa part, sans liste
-  temporaire. La trame est construite une fois ; un incrément de `rc` par worker.
-- Le worker acquitte la trame une fois tous ses sockets servis.
-- Abonné lent : coupé par son worker à la limite de sortie (§4.8).
-- Réserve (§2) : listes d'abonnés par worker (le métier n'envoie qu'un message par
-  worker) si le très gros fan-out coûte trop au métier.
+- Table `slot → worker` côté métier, écrite par lui seul.
+- Publish : la trame est encodée **une fois** dans le tampon de sortie ; chaque abonné
+  reçoit une entrée `Out` qui la désigne, avec un jalon par abonné et un compteur sur la
+  trame (rendue au dernier Ack). Débordement et frein global : §4.6.
+- Abonné lent : coupé à sa limite de sortie (§4.5).
+- Réserve (§2) : listes d'abonnés par worker (une entrée par worker et non par abonné) si
+  le très gros fan-out coûte trop au métier.
 
 ---
 
@@ -381,8 +411,8 @@ worker cède le bloc plein et en reçoit un autre dans le même message.
   des fichiers enregistrés).
 - **v2, migration** d'une connexion entière, demandée par le worker, orchestrée par le
   métier (seul écrivain de la table) :
-  1. sortie : le métier bascule la table et pose `Handoff{slot → B, jusqu'à seq S}` dans
-     l'anneau de A ; tout message de seq > S part directement chez B, qui le garde
+  1. sortie : le métier bascule la table et pose `Handoff{slot → B, jusqu'à l'entrée S}` dans
+     l'anneau de A ; toute entrée au-delà de S part directement chez B, qui le garde
      jusqu'à recevoir le socket ; A annule son recv, passe socket, restes non envoyés
      (≤ S) et parse en cours à B (`MSG_RING`) ; B recolle par séquence ;
   2. entrée : le métier ne traite les requêtes de B pour ce slot qu'après le
@@ -396,7 +426,8 @@ worker cède le bloc plein et en reçoit un autre dans le même message.
 
 ## 9. Ce qui reste au métier
 
-- Liens de réplication (v1) : volume faible, protocole très lié au métier.
+- Liens de réplication : **hors du binaire v1** (décidé le 2026-12-14) ; piste pour plus
+  tard : le worker 1 écrit l'AOF.
 - AOF et fichiers, sur son anneau. Le **contenu** du journal est produit par le métier
   seul (`journal_finish` ; `Ctx` des commandes custom) ; `appendfsync always` : le métier
   retient la réponse jusqu'au fsync (les `holds` en positions absolues disparaissent).
@@ -411,7 +442,7 @@ Trois fonctions, le type de chacune dit où elle tourne :
   les tampons du worker ; erreur d'argument répondue par le worker ; peut calculer les
   clés du `plan` AMAC (§3bis), ce qui ouvre les séries AMAC aux customs sans coût métier ;
 - `run` (métier) : `Req::Custom{id, parsed}`, l'id indexe la table statique ;
-- réponse : `cx.reply()` produit le vocabulaire fermé (§4.4), encodé par le worker.
+- réponse : `cx.reply()` encode dans le tampon de sortie du métier (§4.4), comme toute commande.
 
 Journal : effets seuls (CUSTOM_CMDS_DESIGN §4) ; `parse` n'est jamais rejoué.
 
@@ -442,9 +473,9 @@ bloqué en conteneur (seccomp de Docker récent, hébergeurs). Après la v1.
 
 ### 13.1 Périmètre
 
-Tout passe par les workers sauf §9 : Pub/Sub, bloquées, grosses réponses, `MULTI`,
-`AUTH`, `CLIENT LIST`/`KILL`, délais d'inactivité, limites, `SHUTDOWN`. io_uring
-seulement, placement à l'accept, pas de migration. Binaire à part ; `radixox-nostd` reste
+Tout passe par les workers : Pub/Sub, bloquées, grosses réponses, `MULTI`,
+`AUTH`, `CLIENT LIST`/`KILL`, délais d'inactivité, limites, `SHUTDOWN`. Sans
+réplication. io_uring seulement, placement à l'accept, pas de migration. Binaire à part ; `radixox-nostd` reste
 tel quel : A/B direct entre les deux binaires.
 
 ### 13.2 Critères de réussite (fixés avant de coder)
@@ -463,9 +494,11 @@ tel quel : A/B direct entre les deux binaires.
 1. **Parse sans allocation** : `Cmd` ne porte que des tranches ; le métier alloue les
    valeurs à l'écriture. A/B, aucun thread.
 2. Briques seules : SPSC, sonnette, attente adaptative, sommeil sur futex dans l'anneau,
-   allocateur des workers dans des blocs prêtés ; tests déterministes d'entrelacement.
-3. Un worker, GET/SET : accept, `Open`/`Adopt`, recv, parse, encodage, envoi, `Ack`.
-   Premières mesures.
+   allocateur des workers dans des blocs prêtés, tampon de sortie par blocs (pages
+   dédiées de `RxAlloc`) et chaîne de jalons ; tests déterministes d'entrelacement.
+3. Un worker, GET/SET : accept, `Open`/`Adopt`, recv, parse, `Req` à pointeurs, valeurs
+   en `SharedByte` dans les blocs prêtés (§5.1), entrées `Out` et iovec, `sendmsg`, `Ack`.
+   Premières mesures ; seuil ZC (§16).
 4. Fonction par fonction, la suite d'intégration tournant contre les deux binaires : Pub/Sub,
    bloquées, grosses réponses, `MULTI`, limites, `CLIENT`, inactivité, arrêt.
 5. N workers, attente adaptative réglée, mesures contre §13.2.
@@ -528,25 +561,26 @@ clés indépendantes, un système entièrement découpé passe devant.
   ses I/O lui-même, ce qui permet beaucoup de workers. Anneaux en `SINGLE_ISSUER +
   DEFER_TASKRUN + TASKRUN_FLAG` comme aujourd'hui (ring.rs) : le noyau n'interrompt
   jamais le thread, le travail des complétions se fait à son `enter`.
-- **`Req`.** Une structure simple qui porte tous les champs de la commande (tranches des
-  tampons du worker) ; arguments variadiques en `SmallArray` (en ligne s'ils sont peu
-  nombreux). `CompactBytes<N>` ne sert qu'aux réponses simples (§4.4).
+- **`Req`.** 64 o, tous les champs de la commande (pointeurs dans les tampons du
+  worker) ; arguments variadiques en `SmallArray` (en ligne s'ils sont peu nombreux)
+  dans la mémoire du worker (§4.3).
 - **Mémoire des workers.** Blocs demandés à `RxAlloc` par le métier et prêtés (§5) : la
   RAM reste comptée exactement par le code actuel ; le worker alloue dans ses blocs.
-- **Réponses composées** (`HGETALL`, `HMGET`, `SMEMBERS`, `LRANGE`, `ZRANGE`, `SCAN`,
-  `INFO`…). Leurs éléments ne sont pas des `SharedByte` autonomes : champs de Hash, Set
-  et ZSet rangés dans les nœuds valart, que le GC déplace. Pas de pointeur possible vers
-  eux : en v1 le métier encode la réponse RESP dans un tampon à lui, envoyé par pointeur
-  avec acquittement. La sérialisation de ces commandes reste au métier en v1.
-  Piste après la v1 (utilisateur) : chaque connexion prête au métier son tampon
-  d'écriture et le métier y écrit directement ces réponses.
+- **Réponses** : encodées par le métier dans son tampon de sortie, réponses composées
+  comprises (§4.4) ; le worker n'encode rien.
 - **Questions ouvertes** : §16.
 
 ## 16. Questions ouvertes
 
-1. Réplication : reste au métier (§9), donc garder du code socket dans le nouveau
-   binaire ; ou nouveau binaire sans réplication en v1.
-2. Nombre de workers par défaut et placement des cœurs (métier seul sur son cœur
-   physique, pas de worker sur son frère SMT).
-3. Taille des blocs prêtés (pages de 2 Mio jamais compactées ?) et prêt de taille exacte
-   pour une valeur plus grosse qu'un bloc.
+Tranché le 2026-12-14 (ancienne liste) : réplication hors v1 ; 1 worker par défaut
+(`RADIXOX_IO_THREADS`) ; blocs de 2 Mio pour la mémoire propre des workers, 4 × 64 Kio de
+pool pour les valeurs (§5.1), valeur plus grosse qu'un bloc copiée par le métier.
+
+Reste, à mesurer plutôt qu'à décider :
+1. Seuil ZC : coût métier de la copie contre clone + jalon + `drop` à l'Ack.
+2. Tailles des anneaux (4 096 entrées au départ) et des blocs de sortie (64 Kio).
+3. `MWAITX` / `UMWAIT` en espace utilisateur sous Linux sur le 7600X (§7.3), repli `pause`.
+4. Banc des entrelacements déterministes (§13.4) : étendre le faux noyau de `uring`
+   plutôt qu'écrire un banc à part.
+5. Placement des cœurs : métier seul sur son cœur physique (aucun worker sur son frère
+   SMT) ; à valider à la mesure.
