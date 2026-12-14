@@ -92,6 +92,42 @@ pub fn cmd_zscore(art: &mut OxidArt, key: &[u8], member: SharedByte) -> Frame {
     }
 }
 
+/// Réponses à un score encodées directement dans `out` (`push_score_bulk`) : ni
+/// `SharedByte` alloué pour le texte du score, ni `Frame`.
+pub fn zscore_reply(art: &mut OxidArt, key: &[u8], member: &[u8], out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::extend_encode;
+    match art.cmd_zscore(key, member) {
+        Ok(Some(s)) => oxidart::zset::push_score_bulk(out, s),
+        Ok(None) => out.extend_from_slice(b"$-1\r\n"),
+        Err(t) => extend_encode(out, &wrongtype(t)),
+    }
+}
+
+pub fn zincrby_reply(art: &mut OxidArt, key: &[u8], delta: f64, member: &[u8], out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::extend_encode;
+    match art.cmd_zincrby(SharedByte::from_slice(key), delta, member) {
+        Ok(s) => oxidart::zset::push_score_bulk(out, s),
+        Err(TypeError::NotAFloat) => extend_encode(out, &Frame::Error("ERR resulting score is not a number (NaN)".into())),
+        Err(e) => extend_encode(out, &type_error(e)),
+    }
+}
+
+pub fn zmscore_reply(art: &mut OxidArt, key: &[u8], members: &[&[u8]], out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::{encode_array_len, extend_encode};
+    match art.cmd_zmscore(key, members) {
+        Ok(v) => {
+            encode_array_len(out, v.len());
+            for s in v {
+                match s {
+                    Some(s) => oxidart::zset::push_score_bulk(out, s),
+                    None => out.extend_from_slice(b"$-1\r\n"),
+                }
+            }
+        }
+        Err(t) => extend_encode(out, &wrongtype(t)),
+    }
+}
+
 pub fn cmd_zrem(art: &mut OxidArt, key: &[u8], members: &[SharedByte]) -> Frame {
     match art.cmd_zrem(key, members) {
         Ok(removed) => Frame::Integer(removed as i64),

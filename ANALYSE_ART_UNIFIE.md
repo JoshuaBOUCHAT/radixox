@@ -995,6 +995,14 @@ ZADD inchangé. Trois causes, trouvées au profil (cycles, puis IBS) :
   précharge ~250 Kio (nœuds de 512 o entiers, deux chemins) pour 32 Kio de L1. Pistes :
   ne précharger que les lignes lues par la descente (séparateurs, enfants), fenêtre plus
   courte pour les ZSet. ZRANK (546 ns à 10 M) a le même profil.
+- Suite (même jour) : **les deux pistes ne tiennent pas.** Un nœud interne fait 504 o et la
+  descente en lit 7 à 8 lignes sur 8 (séparateurs 0–3, enfants 4–6, comptes 6–7) : rien à
+  retirer du préchargement. Séries AMAC à champs bornées à 32 puis 16 frames : ZADD, ZRANK,
+  ZSCORE, ZRANGE à ±3 % (bruit) ; essai retiré. Ce qui reste est leur coût propre
+  (6 000–7 300 instructions) et des retours L2/L3.
+- ZPOPMIN/MAX et `members_in` passent aussi par la plage bornée. ZSCORE, ZMSCORE, ZINCRBY
+  écrivent leur score par `push_score_bulk` au lieu d'allouer un `SharedByte` pour son texte :
+  ZSCORE 330 → 315 ns (−300 instructions) à 10 M membres.
 
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur

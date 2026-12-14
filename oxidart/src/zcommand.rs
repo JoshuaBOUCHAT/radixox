@@ -431,9 +431,9 @@ impl OxidArt {
             let zset = zset_mut(val.zset_idx()?);
             let n = (count as usize).min(zset.len());
             let picked: Vec<(SharedByte, f64)> = if max {
-                zset.iter_back_from(zset.len().wrapping_sub(1)).take(n).map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect()
+                zset.iter_back_from_n(zset.len().wrapping_sub(1), n).take(n).map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect()
             } else {
-                zset.iter().take(n).map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect()
+                zset.iter_from_n(0, n).take(n).map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect()
             };
             for (m, _) in &picked {
                 zset.remove(m);
@@ -557,11 +557,11 @@ impl OxidArt {
     }
 
     /// ZSCORE.
-    pub fn cmd_zscore(&mut self, key: &[u8], member: SharedByte) -> Result<Option<f64>, RedisType> {
+    pub fn cmd_zscore(&mut self, key: &[u8], member: impl AsRef<[u8]>) -> Result<Option<f64>, RedisType> {
         let Some(val) = self.get_ref(key) else {
             return Ok(None);
         };
-        Ok(val.as_zset()?.score(&member).map(decode_score))
+        Ok(val.as_zset()?.score(member.as_ref()).map(decode_score))
     }
 
     /// ZREM : nombre de membres retirés ; un ZSet vidé disparaît.

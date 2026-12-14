@@ -198,7 +198,7 @@ impl ZSet {
 
     /// Membres des rangs `[lo, hi)`, copiés (avant de les retirer).
     pub fn members_in(&self, lo: usize, hi: usize) -> Vec<Vec<u8>> {
-        self.iter_from(lo).take(hi.saturating_sub(lo)).map(|(_, m)| m.to_vec()).collect()
+        self.iter_from_n(lo, hi.saturating_sub(lo)).take(hi.saturating_sub(lo)).map(|(_, m)| m.to_vec()).collect()
     }
 
     /// `(score, membre)` à partir du rang `r`, croissants.

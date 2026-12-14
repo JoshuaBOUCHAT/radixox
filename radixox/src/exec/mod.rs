@@ -208,6 +208,18 @@ pub fn execute_into<'a>(
             zset::zrange_reply(art, key, range, rev, limit, with_scores, out);
             return Executed::Done;
         }
+        Cmd::ZScore { key, member } => {
+            zset::zscore_reply(art, key, &member, out);
+            return Executed::Done;
+        }
+        Cmd::ZMScore { key, members } => {
+            zset::zmscore_reply(art, key, &members, out);
+            return Executed::Done;
+        }
+        Cmd::ZIncrBy { key, delta, member } => {
+            zset::zincrby_reply(art, key, delta, member, out);
+            return Executed::Done;
+        }
         Cmd::ZScan { key, cursor, pattern, count, noscores } => {
             scan::cmd_zscan(art, client.id, key, cursor, pattern, count, noscores, out);
             return Executed::Done;
@@ -378,6 +390,18 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
         }
         Cmd::ZRange { key, range, rev, limit, with_scores } => {
             art.with_hint(key, h, |art| zset::zrange_reply(art, key, range, rev, limit, with_scores, out));
+            return;
+        }
+        Cmd::ZScore { key, member } => {
+            art.with_hint(key, h, |art| zset::zscore_reply(art, key, &member, out));
+            return;
+        }
+        Cmd::ZMScore { key, members } => {
+            art.with_hint(key, h, |art| zset::zmscore_reply(art, key, &members, out));
+            return;
+        }
+        Cmd::ZIncrBy { key, delta, member } => {
+            art.with_hint(key, h, |art| zset::zincrby_reply(art, key, delta, member, out));
             return;
         }
         cmd => execute_with_hint(cmd, art, keys[0], h),
