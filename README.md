@@ -284,7 +284,7 @@ measured once the load has settled.
 | Valkey | 0.64 GiB (228 B/hash) | 19.0 s | 194,667 | 0.59 ms | 1,170,532 | 1.37 ms |
 | **Leaderboard**: one ZSet of 10M members `player:N`; `ZINCRBY` / `ZREVRANK` / `ZSCORE` / `ZREVRANGE 0 9 WITHSCORES` / `ZRANGEBYSCORE … LIMIT 0 10`, 4/3/1/1/1 | | | | | | |
 | RadixOx | 0.55 GiB (59 B/member) | **19.0 s** | **235,648** | **0.33 ms** | **942,381** | **1.49 ms** |
-| Valkey | **0.55 GiB** (59 B/member) | 26.0 s | 178,307 | 0.65 ms | 639,348 | 2.66 ms |
+| Valkey | 0.55 GiB (59 B/member) | 26.0 s | 178,307 | 0.65 ms | 639,348 | 2.66 ms |
 | **Random keys**: 15M UUID keys of 36 B, 36 B values; `GET`:`SET` 4:1 (`scripts/uuidload`, throughput only) | | | | | | |
 | RadixOx | 1.85 GiB (132 B/key) | **6.1 s** | **282 k** (Zipf: 283 k) | | **3.54 M** (pipeline 64; Zipf: 3.79 M) | |
 | Valkey | **1.74 GiB** (124 B/key) | 8.8 s | 203 k (Zipf: 220 k) | | 2.33 M (pipeline 64; Zipf: 2.51 M) | |
