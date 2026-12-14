@@ -163,10 +163,10 @@ fn visit_val(tag: Tag, val: &mut ValUnion, v: &mut impl GcVisitor) {
     unsafe {
         match tag {
             Tag::Bytes => v.bytes(&mut *val.bytes),
+            // bloc compact : un seul objet, sans pointeur
             Tag::HashSmall => {
-                let size = small::block_bytes::<2>(val.ptr);
+                let size = crate::packed::block_bytes(val.ptr);
                 v.page(&mut val.ptr, size);
-                small::entries_mut::<2>(val.ptr).iter_mut().flatten().for_each(|sb| v.bytes(sb));
             }
             Tag::SetSmall => {
                 let size = small::block_bytes::<1>(val.ptr);

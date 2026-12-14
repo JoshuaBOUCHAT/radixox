@@ -196,28 +196,11 @@ fn hash_from_pairs(pairs: Vec<(SharedByte, SharedByte)>) -> Cont {
 /// Hash neuf : petit bloc jusqu'à `SMALL_MAX` champs distincts, valart au-delà.
 /// Un champ répété garde sa dernière valeur.
 pub(crate) fn hash_into_raw(pairs: Vec<(SharedByte, SharedByte)>) -> (Tag, ValUnion) {
-    let mut p = small::alloc::<2>(1);
-    let mut rest = pairs.into_iter();
-    for (f, v) in rest.by_ref() {
-        unsafe {
-            if let Some(i) = small::find::<2>(p, &f) {
-                drop(small::remove_at::<2>(p, i));
-            }
-            if let Err([f, v]) = small::push::<2>(&mut p, [f, v]) {
-                // trop de champs : tout part en valart
-                let cont = hash_from_pairs(
-                    small::into_entries::<2>(p)
-                        .into_iter()
-                        .map(|[f, v]| (f, v))
-                        .chain(core::iter::once((f, v)))
-                        .chain(rest)
-                        .collect(),
-                );
-                return (Tag::Hash, ValUnion { cont });
-            }
-        }
+    match crate::packed::from_pairs(&pairs) {
+        Some(p) => (Tag::HashSmall, ValUnion { ptr: p }),
+        // hors des seuils du bloc compact : tout part en valart
+        None => (Tag::Hash, ValUnion { cont: hash_from_pairs(pairs) }),
     }
-    (Tag::HashSmall, ValUnion { ptr: p })
 }
 
 /// Set neuf : petit bloc jusqu'à `SMALL_MAX` membres distincts, valart au-delà.
@@ -407,9 +390,8 @@ pub(crate) unsafe fn value_from_raw_ref(tag: Tag, val: &ValUnion) -> Value {
             Tag::Hash => Value::Hash(hash_to_pairs(val.idx, val.cont.card)),
             Tag::Set => Value::Set(set_to_members(val.idx, val.cont.card)),
             Tag::HashSmall => Value::Hash(
-                small::entries::<2>(val.ptr)
-                    .iter()
-                    .map(|[f, v]| (f.clone(), v.clone()))
+                crate::packed::iter(val.ptr)
+                    .map(|(f, v)| (SharedByte::from_slice(f), SharedByte::from_slice(v)))
                     .collect(),
             ),
             Tag::SetSmall => Value::Set(small::entries::<1>(val.ptr).iter().map(|[m]| m.clone()).collect()),
@@ -441,7 +423,13 @@ pub(crate) unsafe fn value_take_raw(tag: Tag, val: ValUnion) -> Value {
                 valart().set_drop(val.idx);
                 Value::Set(members)
             }
-            Tag::HashSmall => Value::Hash(small::into_entries::<2>(val.ptr).into_iter().map(|[f, v]| (f, v)).collect()),
+            Tag::HashSmall => {
+                let pairs = crate::packed::iter(val.ptr)
+                    .map(|(f, v)| (SharedByte::from_slice(f), SharedByte::from_slice(v)))
+                    .collect();
+                crate::packed::free(val.ptr);
+                Value::Hash(pairs)
+            }
             Tag::SetSmall => Value::Set(small::into_entries::<1>(val.ptr).into_iter().map(|[m]| m).collect()),
             Tag::ZSet => {
                 // pendant une save, le ZSet reste pour la vue T0 : copie
@@ -479,7 +467,7 @@ pub(crate) unsafe fn drop_raw(tag: Tag, val: &mut ValUnion) {
             Tag::Bytes => ManuallyDrop::drop(&mut val.bytes),
             Tag::Hash => valart().hash_drop(val.idx),
             Tag::Set => valart().set_drop(val.idx),
-            Tag::HashSmall => small::free::<2>(val.ptr),
+            Tag::HashSmall => crate::packed::free(val.ptr),
             Tag::SetSmall => small::free::<1>(val.ptr),
             Tag::ZSet => free_zset(val.idx),
             Tag::List => free_list(val.idx),

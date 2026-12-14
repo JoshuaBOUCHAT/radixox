@@ -610,13 +610,16 @@ fn diff_vs_legacy() {
 }
 
 /// Conteneurs : 5 clés, surtout des opérations Hash et Set, pour traverser
-/// souvent la frontière petit bloc ↔ valart (> 8 entrées), avec une save sous
-/// mutations et des reloads croisés.
+/// souvent la frontière petit bloc ↔ valart (Set : > 8 entrées ; Hash : une valeur
+/// de plus de 255 o), avec une save sous mutations et des reloads croisés.
 fn fuzz_containers(seed: u64, ops: usize, seen: &mut [usize; 4]) {
     use crate::value::Tag;
     let mut rng = StdRng::seed_from_u64(seed);
     let names: Vec<SharedByte> = (0..14).map(|i| SharedByte::from_slice(format!("x{i}"))).collect();
-    let vals: Vec<SharedByte> = (0..5).map(|i| SharedByte::from_slice(format!("val-{i}"))).collect();
+    // une valeur de 300 o sur 12 : au-delà du bloc compact des Hash (255 o), qui passe
+    // alors en valart
+    let mut vals: Vec<SharedByte> = (0..11).map(|i| SharedByte::from_slice(format!("val-{i}"))).collect();
+    vals.push(SharedByte::from_slice("L".repeat(300)));
     let keys: [&[u8]; 5] = [b"h", b"h:1", b"s", b"s:1", b"x"];
     let mut new = OxidArt::new();
     let mut old = Old::new();

@@ -88,6 +88,7 @@ pub(crate) mod node;
 pub mod save;
 pub mod scommand;
 pub mod space;
+pub(crate) mod packed;
 pub(crate) mod small;
 pub mod value;
 pub mod zcommand;

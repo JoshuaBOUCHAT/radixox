@@ -1379,7 +1379,8 @@ courant : `top` recule, §16.4).
   : visite les slots occupés de `map` à partir de `from`, au plus `budget` slots, rend le
   slot suivant (ou `None` à la fin). Par nœud : la valeur propre si `tag == Bytes` ; chaque
   feuille `Bytes` (`node.iter()` puis `leaf_val_mut(radix)`) ; les entrées des blocs
-  `HashSmall` / `SetSmall` (`small.rs`, `n` entrées de `W` `SharedByte`). Accès au nœud par
+  `SetSmall` (`small.rs`, `n` entrées de `SharedByte`) ; un bloc `HashSmall` (`packed.rs`,
+  depuis le 2026-12-14) ne contient aucun `SharedByte` et se déplace d'un bloc. Accès au nœud par
   `map.get_unchecked_mut`, **pas par `node_mut`** : réécrire un pointeur vers les mêmes
   octets n'est pas une mutation et ne doit pas passer par la barrière (§8.5). C'est la
   seule exception au point de passage ; un commentaire le dit à cet endroit.
@@ -2480,3 +2481,17 @@ derniers blocs de 2 Mio pris en huge pages ; reste 10 Mio en blocs de 2 Mio libr
   retire ce coût du thread métier ; à mesurer avec le même script quand `Region` existera.
 - Sans sudo, `defrag` n'a pas été varié (`thp_bench.sh defrag never|always` à lancer par
   l'utilisateur) ; `thp_bench.sh compact` (sudo) remet la mémoire en état.
+
+
+## Petit Hash compact (2026-12-14)
+
+`Tag::HashSmall` n'est plus un bloc de `SharedByte` mais un seul objet de structure
+(`oxidart/src/packed.rs`) : en-tête de 8 o, puis une empreinte d'un octet, la longueur du
+champ et celle de la valeur pour chaque entrée (tableaux de `cap` places, paliers 4 à 32),
+puis les champs et valeurs bout à bout dans l'ordre d'insertion. Recherche : empreintes
+comparées huit par huit (SWAR), un candidat vérifié par longueur et `memcmp`. Seuils : 32
+champs, 255 o par champ ou valeur, 4 Kio de données ; au-delà, valart (sans retour). Les
+lectures prêtent des `&[u8]` (`OxidArt::hash_ref`) et la réponse s'écrit depuis le bloc ;
+HSET emprunte ses arguments au parse. Mesuré (`scripts/bench_big.sh`, section `types`, 3M
+hashes de 5 champs) : 357 → 192 o par hash (Valkey 228), 1,52 → 2,05 M ops/s en pipeline 16.
+Le Set (`SetSmall`, `small.rs`) garde l'ancien format.

@@ -6,7 +6,66 @@ use oxidart::error::TypeError;
 use radixox_lib::shared_byte::SharedByte;
 use radixox_lib::shared_frame::SharedFrame as Frame;
 
-pub fn cmd_hset(art: &mut OxidArt, key: &[u8], fields: &[(SharedByte, SharedByte)]) -> Frame {
+// ── Lectures encodées directement depuis le Hash (bloc compact ou valart) ────────────
+// Ni `SharedByte` ni `Frame` : les champs et valeurs sont prêtés par l'arbre le temps
+// d'écrire la réponse.
+
+const WRONGTYPE: &[u8] = b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+
+pub fn hget_reply(art: &mut OxidArt, key: &[u8], field: &[u8], out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::encode_bulk;
+    match art.hash_ref(key) {
+        Err(_) => out.extend_from_slice(WRONGTYPE),
+        Ok(None) => out.extend_from_slice(b"$-1\r\n"),
+        Ok(Some(h)) => match h.get(field) {
+            None => out.extend_from_slice(b"$-1\r\n"),
+            // grande valeur (valart) : déposée pour l'envoi sans copie
+            Some(v) if v.len() >= super::BIG_REPLY => {
+                let v = h.get_owned(field).expect("champ présent");
+                super::encode_reply(out, Frame::BulkString(v));
+            }
+            Some(v) => encode_bulk(out, v),
+        },
+    }
+}
+
+pub fn hmget_reply(art: &mut OxidArt, key: &[u8], fields: &[&[u8]], out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
+    match art.hash_ref(key) {
+        Err(_) => out.extend_from_slice(WRONGTYPE),
+        Ok(h) => {
+            encode_array_len(out, fields.len());
+            for f in fields {
+                match h.as_ref().and_then(|h| h.get(f)) {
+                    Some(v) => encode_bulk(out, v),
+                    None => out.extend_from_slice(b"$-1\r\n"),
+                }
+            }
+        }
+    }
+}
+
+/// HGETALL (`keys` et `vals`), HKEYS (`keys`), HVALS (`vals`).
+pub fn hgetall_reply(art: &mut OxidArt, key: &[u8], keys: bool, vals: bool, out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
+    match art.hash_ref(key) {
+        Err(_) => out.extend_from_slice(WRONGTYPE),
+        Ok(None) => out.extend_from_slice(b"*0\r\n"),
+        Ok(Some(h)) => {
+            encode_array_len(out, h.len() as usize * (keys as usize + vals as usize));
+            h.for_each(|k, v| {
+                if keys {
+                    encode_bulk(out, k);
+                }
+                if vals {
+                    encode_bulk(out, v);
+                }
+            });
+        }
+    }
+}
+
+pub fn cmd_hset(art: &mut OxidArt, key: &[u8], fields: &[(&[u8], &[u8])]) -> Frame {
     match art.cmd_hset(key, fields, None) {
         Ok(added) => Frame::Integer(added as i64),
         Err(TypeError::ValueNotSet) => {
@@ -114,7 +173,7 @@ fn wrongtype() -> Frame {
     Frame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
 }
 
-pub fn cmd_hsetnx(art: &mut OxidArt, key: &[u8], field: SharedByte, val: SharedByte) -> Frame {
+pub fn cmd_hsetnx(art: &mut OxidArt, key: &[u8], field: &[u8], val: &[u8]) -> Frame {
     match art.cmd_hsetnx(key, field, val) {
         Ok(set) => Frame::Integer(set as i64),
         Err(_) => wrongtype(),

@@ -208,6 +208,26 @@ pub fn execute_into<'a>(
             zset::zrange_reply(art, key, range, rev, limit, with_scores, out);
             return Executed::Done;
         }
+        Cmd::HGet { key, field } => {
+            hash::hget_reply(art, key, field, out);
+            return Executed::Done;
+        }
+        Cmd::HMGet { key, fields } => {
+            hash::hmget_reply(art, key, &fields, out);
+            return Executed::Done;
+        }
+        Cmd::HGetAll(key) => {
+            hash::hgetall_reply(art, key, true, true, out);
+            return Executed::Done;
+        }
+        Cmd::HKeys(key) => {
+            hash::hgetall_reply(art, key, true, false, out);
+            return Executed::Done;
+        }
+        Cmd::HVals(key) => {
+            hash::hgetall_reply(art, key, false, true, out);
+            return Executed::Done;
+        }
         Cmd::ZScore { key, member } => {
             zset::zscore_reply(art, key, &member, out);
             return Executed::Done;
@@ -316,7 +336,7 @@ pub fn hint_field<'c>(cmd: &'c Cmd<'_>) -> Option<(&'c [u8], oxidart::ZProbe)> {
     match cmd {
         Cmd::HGet { field, .. } | Cmd::HExists { field, .. } => Some((field, Index)),
         Cmd::HIncrBy { field, .. } | Cmd::SIsMember { member: field, .. } => Some((field, Index)),
-        Cmd::HSet { fields, .. } => fields.first().map(|(f, _)| (f.as_slice(), Index)),
+        Cmd::HSet { fields, .. } => fields.first().map(|(f, _)| (*f, Index)),
         Cmd::HDel { fields, .. } | Cmd::HMGet { fields, .. } => fields.first().map(|f| (*f, Index)),
         Cmd::SAdd { members, .. } => members.first().map(|m| (m.as_slice(), Index)),
         Cmd::SRem { members, .. } => members.first().map(|m| (*m, Index)),
@@ -391,6 +411,26 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
         }
         Cmd::ZRange { key, range, rev, limit, with_scores } => {
             art.with_hint(key, h, |art| zset::zrange_reply(art, key, range, rev, limit, with_scores, out));
+            return;
+        }
+        Cmd::HGet { key, field } => {
+            art.with_hint(key, h, |art| hash::hget_reply(art, key, field, out));
+            return;
+        }
+        Cmd::HMGet { key, fields } => {
+            art.with_hint(key, h, |art| hash::hmget_reply(art, key, &fields, out));
+            return;
+        }
+        Cmd::HGetAll(key) => {
+            art.with_hint(key, h, |art| hash::hgetall_reply(art, key, true, true, out));
+            return;
+        }
+        Cmd::HKeys(key) => {
+            art.with_hint(key, h, |art| hash::hgetall_reply(art, key, true, false, out));
+            return;
+        }
+        Cmd::HVals(key) => {
+            art.with_hint(key, h, |art| hash::hgetall_reply(art, key, false, true, out));
             return;
         }
         Cmd::ZScore { key, member } => {

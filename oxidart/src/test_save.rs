@@ -901,7 +901,7 @@ fn gc_census_matches_tree_bytes() {
     }
     art.set(sb("s:"), Value::String(sb("self-val"))); // self-val du nœud "s:"
     art.set(sb("big"), Value::String(sb(&"y".repeat(20_000)))); // externe
-    for (k, n) in [("h:small", 3), ("h:big", 30)] {
+    for (k, n) in [("h:small", 3), ("h:big", 40)] {
         let fv: Vec<_> = (0..n).map(|i| (sb(&format!("f{i}")), sb(&format!("v{i}")))).collect();
         art.cmd_hset(k.as_bytes(), &fv, None).unwrap();
     }
@@ -915,12 +915,13 @@ fn gc_census_matches_tree_bytes() {
     let total = radixox_lib::pool::verify_census(&census).unwrap();
     assert_eq!(total, radixox_lib::pool::live_bytes() - before);
     if cfg!(not(any(radixox_nopool, radixox_sysalloc))) {
-        // 201 chaînes + 2 × (3 + 30) champs et valeurs + 33 membres + 10 éléments, plus les
-        // pages des nœuds, les 2 petits blocs Hash / Set et les débordements valart (§17) ;
-        // l'égalité stricte porte sur les octets (ci-dessus)
+        // 201 chaînes + 2 × 40 champs et valeurs du Hash valart + 33 membres + 10 éléments,
+        // plus les pages des nœuds, le bloc compact du petit Hash (sans objet par champ), le
+        // petit bloc Set et les débordements valart (§17) ; l'égalité stricte porte sur les
+        // octets (ci-dessus)
         let mut pages = 0;
         art.map.for_each_occupied(|_, n| pages += (n.page_block() > 0) as usize);
-        assert!(census.len() > 201 + 66 + 33 + 10 + pages + 2, "{}", census.len());
+        assert!(census.len() > 201 + 80 + 33 + 10 + pages + 2, "{}", census.len());
     }
     drop(art);
     assert_eq!(radixox_lib::pool::live_bytes(), before);
@@ -936,7 +937,8 @@ fn gc_full_pass_moves_values_and_copies_shared() {
     for i in 0..300 {
         art.set(sb(&format!("k:{i}")), Value::String(sb(&format!("valeur-{i}-{}", "z".repeat(i % 50)))));
     }
-    let fv: Vec<_> = (0..20).map(|i| (sb(&format!("f{i}")), sb(&format!("v{i}")))).collect();
+    // 40 champs : au-delà du bloc compact (32), en valart (un objet par champ et valeur)
+    let fv: Vec<_> = (0..40).map(|i| (sb(&format!("f{i}")), sb(&format!("v{i}")))).collect();
     art.cmd_hset(b"h", &fv, None).unwrap();
     drop(fv);
     let before: Vec<_> = (0..300).map(|i| str_ptr(&mut art, &format!("k:{i}"))).collect();
@@ -966,7 +968,7 @@ fn gc_full_pass_moves_values_and_copies_shared() {
         assert_eq!(old9.rc(), 200);
         assert!(art.gc_audit_unique().is_empty(), "les copies de l'arbre sont à rc == 1");
         assert_ne!(hash_ptr(&mut art, "h", "f7").0, hp, "valart aussi");
-        assert!(stats1.evacuated_objects - stats0.evacuated_objects >= 300 + 40);
+        assert!(stats1.evacuated_objects - stats0.evacuated_objects >= 300 + 80);
         assert_eq!(stats1.copied_shared - stats0.copied_shared, 2);
         assert_eq!(stats1.pinned, stats0.pinned);
         assert_eq!(radixox_lib::pool::gc_stats().unwrap().marked_blocks, 0);

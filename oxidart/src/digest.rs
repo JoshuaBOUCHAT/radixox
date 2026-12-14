@@ -201,7 +201,7 @@ unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val:
                     n += 1;
                 };
                 if tag == Tag::HashSmall {
-                    for [f, v] in crate::small::entries::<2>(val.ptr) {
+                    for (f, v) in crate::packed::iter(val.ptr) {
                         field(f, v);
                     }
                 } else {

@@ -356,13 +356,13 @@ pub enum Cmd<'a> {
     /// HSET key field value [field value ...]
     HSet {
         key: &'a [u8],
-        fields: SmallVec<2, (SharedByte, SharedByte)>,
+        fields: SmallVec<2, (&'a [u8], &'a [u8])>,
     },
 
     /// HMSET key field value [field value ...] — alias déprécié de HSET, doit répondre +OK
     HMSet {
         key: &'a [u8],
-        fields: SmallVec<2, (SharedByte, SharedByte)>,
+        fields: SmallVec<2, (&'a [u8], &'a [u8])>,
     },
 
     /// HGET key field
@@ -402,7 +402,7 @@ pub enum Cmd<'a> {
         delta: i64,
     },
     /// HSETNX key field value
-    HSetNx { key: &'a [u8], field: SharedByte, val: SharedByte },
+    HSetNx { key: &'a [u8], field: &'a [u8], val: &'a [u8] },
     /// HSTRLEN key field
     HStrLen { key: &'a [u8], field: &'a [u8] },
     /// HINCRBYFLOAT key field increment (incrément validé à l'exécution)
@@ -1211,10 +1211,12 @@ fn rand_count(s: &[u8], pairs: bool) -> Result<i64, CmdError> {
 pub const MAX_RAND_REPEAT: i64 = 1 << 24;
 
 /// Paires `champ valeur …` (HSET, HMSET).
-fn field_pairs(args: &[&[u8]]) -> SmallVec<2, (SharedByte, SharedByte)> {
+/// Paires empruntées : un petit Hash les recopie dans son bloc compact, valart en fait
+/// des `SharedByte` (oxidart `cmd_hset`).
+fn field_pairs<'a>(args: &[&'a [u8]]) -> SmallVec<2, (&'a [u8], &'a [u8])> {
     let mut fields = SmallVec::new();
     for pair in args.chunks_exact(2) {
-        fields.push((sb(pair[0]), sb(pair[1])));
+        fields.push((pair[0], pair[1]));
     }
     fields
 }
@@ -1438,7 +1440,7 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         b"hvals" => { exact!(1); Cmd::HVals(args[0]) }
         b"hmget" => { at_least!(2); Cmd::HMGet { key: args[0], fields: borrowed!(1) } }
         b"hincrby" => { exact!(3); Cmd::HIncrBy { key: args[0], field: args[1], delta: int(args[2])? } }
-        b"hsetnx" => { exact!(3); Cmd::HSetNx { key: args[0], field: sb(args[1]), val: sb(args[2]) } }
+        b"hsetnx" => { exact!(3); Cmd::HSetNx { key: args[0], field: args[1], val: args[2] } }
         b"hstrlen" => { exact!(2); Cmd::HStrLen { key: args[0], field: args[1] } }
         b"hincrbyfloat" => { exact!(3); Cmd::HIncrByFloat { key: args[0], field: args[1], incr: args[2] } }
         b"hrandfield" => {

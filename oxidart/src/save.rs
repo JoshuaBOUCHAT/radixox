@@ -46,7 +46,7 @@ fn image_val(tag: Tag, val: &ValUnion) -> ValUnion {
         },
         // petit conteneur : le bloc appartient au nœud, copie profonde
         Tag::HashSmall => ValUnion {
-            ptr: unsafe { crate::small::deep_clone::<2>(val.ptr) },
+            ptr: unsafe { crate::packed::deep_clone(val.ptr) },
         },
         Tag::SetSmall => ValUnion {
             ptr: unsafe { crate::small::deep_clone::<1>(val.ptr) },
@@ -60,7 +60,7 @@ fn drop_image_val(tag: Tag, val: &mut ValUnion) {
     unsafe {
         match tag {
             Tag::Bytes => ManuallyDrop::drop(&mut val.bytes),
-            Tag::HashSmall => crate::small::free::<2>(val.ptr),
+            Tag::HashSmall => crate::packed::free(val.ptr),
             Tag::SetSmall => crate::small::free::<1>(val.ptr),
             _ => {}
         }
@@ -771,15 +771,14 @@ impl SaveCursor {
                     self.digest.add(h);
                 }
                 Tag::HashSmall => {
-                    let pairs = crate::small::entries::<2>(val.ptr);
                     let pre = p();
-                    for [f, v] in pairs {
+                    for (f, v) in crate::packed::iter(val.ptr) {
                         let mut h = pre.clone();
                         digest::part(&mut h, f);
                         digest::part(&mut h, v);
                         self.digest.add(h);
                     }
-                    self.digest.add(digest::head_term(&self.path, ty, exp, pairs.len() as u64));
+                    self.digest.add(digest::head_term(&self.path, ty, exp, crate::packed::len(val.ptr) as u64));
                 }
                 Tag::SetSmall => {
                     let members = crate::small::entries::<1>(val.ptr);
@@ -812,10 +811,9 @@ impl SaveCursor {
                 Tag::Hash => PVal::Hash(val.idx, val.cont.card),
                 Tag::Set => PVal::Set(val.idx, val.cont.card),
                 Tag::HashSmall => {
-                    let pairs = crate::small::entries::<2>(val.ptr);
                     let mut buf = Vec::new();
-                    put_varint(&mut buf, pairs.len() as u64);
-                    for [f, v] in pairs {
+                    put_varint(&mut buf, crate::packed::len(val.ptr) as u64);
+                    for (f, v) in crate::packed::iter(val.ptr) {
                         put_bytes(&mut buf, f);
                         put_bytes(&mut buf, v);
                     }

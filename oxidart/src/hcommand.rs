@@ -5,43 +5,103 @@ use radixox_lib::shared_byte::SharedByte;
 use crate::{
     OxidArt,
     error::TypeError,
-    small,
+    packed,
     value::{RawVal, RedisType, Tag, ValUnion, hash_into_raw, valart},
 };
 
-/// Hash vivant, en lecture : petit bloc ou arbre valart.
-enum HashView<'a> {
-    Small(&'a [small::Pair]),
+/// Hash vivant, en lecture : bloc compact ([`packed`]) ou arbre valart. Les champs et
+/// valeurs sont prêtés (`&[u8]`) : une réponse s'écrit directement depuis le Hash, sans
+/// `SharedByte` ; les méthodes `*_owned` en fabriquent quand il en faut un.
+#[derive(Clone, Copy)]
+pub enum HashRef<'a> {
+    Small(*const u8, core::marker::PhantomData<&'a [u8]>),
     /// Racine, cardinal.
     Tree(u32, u32),
 }
 
-impl<'a> HashView<'a> {
-    fn get(&self, field: &[u8]) -> Option<&'a SharedByte> {
+impl<'a> HashRef<'a> {
+    pub fn get(&self, field: &[u8]) -> Option<&'a [u8]> {
         match *self {
-            HashView::Small(e) => e.iter().find(|[f, _]| f.as_slice() == field).map(|[_, v]| v),
-            HashView::Tree(root, _) => valart().hash_get(root, field),
+            // SAFETY: le bloc vit autant que l'emprunt de l'arbre qui a donné la vue.
+            HashRef::Small(p, _) => unsafe { packed::get(p, field) },
+            HashRef::Tree(root, _) => valart().hash_get(root, field).map(|v| v.as_slice()),
         }
     }
 
-    fn len(&self) -> u32 {
+    /// Valeur possédée : copiée du bloc, clonée (rc + 1) dans valart.
+    pub fn get_owned(&self, field: &[u8]) -> Option<SharedByte> {
         match *self {
-            HashView::Small(e) => e.len() as u32,
-            HashView::Tree(_, card) => card,
+            HashRef::Small(..) => self.get(field).map(SharedByte::from_slice),
+            HashRef::Tree(root, _) => valart().hash_get(root, field).cloned(),
         }
     }
 
-    fn for_each(&self, mut f: impl FnMut(&SharedByte, &SharedByte)) {
+    pub fn len(&self) -> u32 {
         match *self {
-            HashView::Small(e) => e.iter().for_each(|[k, v]| f(k, v)),
-            HashView::Tree(root, _) => valart().hash_for_each(root, f),
+            HashRef::Small(p, _) => unsafe { packed::len(p) as u32 },
+            HashRef::Tree(_, card) => card,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn for_each(&self, mut f: impl FnMut(&'a [u8], &'a [u8])) {
+        match *self {
+            HashRef::Small(p, _) => unsafe { packed::iter(p) }.for_each(|(k, v)| f(k, v)),
+            // SAFETY: les SharedByte de valart vivent autant que la vue.
+            HashRef::Tree(root, _) => valart().hash_for_each(root, |k, v| unsafe {
+                f(&*(k.as_slice() as *const [u8]), &*(v.as_slice() as *const [u8]))
+            }),
+        }
+    }
+
+    /// Paires possédées (copiées du bloc, clonées dans valart).
+    pub fn for_each_owned(&self, mut f: impl FnMut(SharedByte, SharedByte)) {
+        match *self {
+            HashRef::Small(p, _) => unsafe { packed::iter(p) }
+                .for_each(|(k, v)| f(SharedByte::from_slice(k), SharedByte::from_slice(v))),
+            HashRef::Tree(root, _) => valart().hash_for_each(root, |k, v| f(k.clone(), v.clone())),
+        }
+    }
+
+    /// Une paire tirée par `rnd` (Hash non vide).
+    fn random(&self, rnd: u64) -> (&'a [u8], &'a [u8]) {
+        match *self {
+            HashRef::Small(p, _) => unsafe { packed::entry(p, (rnd % packed::len(p) as u64) as usize) },
+            HashRef::Tree(root, _) => {
+                let (k, v) = valart().hash_random(root, rnd).expect("Hash non vide");
+                // SAFETY: comme `for_each`.
+                unsafe { (&*(k.as_slice() as *const [u8]), &*(v.as_slice() as *const [u8])) }
+            }
         }
     }
 }
 
+/// Octets posés dans un Hash : prêtés au bloc compact, ou `SharedByte` pour valart
+/// (déplacée ou clonée sans copie quand l'appelant en a une).
+pub trait HashBytes: AsRef<[u8]> {
+    fn into_shared(self) -> SharedByte;
+}
+impl HashBytes for SharedByte {
+    fn into_shared(self) -> SharedByte {
+        self
+    }
+}
+impl HashBytes for &SharedByte {
+    fn into_shared(self) -> SharedByte {
+        self.clone()
+    }
+}
+impl HashBytes for &[u8] {
+    fn into_shared(self) -> SharedByte {
+        SharedByte::from_slice(self)
+    }
+}
+
 /// Hash vivant, en écriture (obtenu par `value_mut` : le nœud est passé par
-/// la barrière de save). Le petit bloc passe en valart au-delà de
-/// `SMALL_MAX` champs.
+/// la barrière de save). Le bloc compact passe en valart au-delà de ses seuils.
 struct HashMut<'a> {
     tag: &'a mut Tag,
     val: &'a mut ValUnion,
@@ -51,28 +111,16 @@ struct HashMut<'a> {
 
 impl HashMut<'_> {
     /// `true` si le champ est nouveau.
-    fn set(&mut self, field: SharedByte, value: SharedByte) -> bool {
+    fn set(&mut self, field: impl HashBytes, value: impl HashBytes) -> bool {
         unsafe {
-            match *self.tag {
-                Tag::Hash => self.tree_set(field, value),
-                Tag::HashSmall => {
-                    if let Some(i) = small::find::<2>(self.val.ptr, &field) {
-                        // Écrasement sur place (MEMORY_ARCH.md §16.5) : l'image de save du
-                        // bloc clone ses entrées (rc == 2), l'écrasement se refuse seul.
-                        let cur = &mut small::entries_mut::<2>(self.val.ptr)[i][1];
-                        if !cur.overwrite_from(&value) {
-                            *cur = value;
-                        }
-                        return false;
-                    }
-                    if let Err([field, value]) = small::push::<2>(&mut self.val.ptr, [field, value]) {
-                        self.to_tree();
-                        return self.tree_set(field, value);
-                    }
-                    true
+            if *self.tag == Tag::HashSmall {
+                match packed::set(&mut self.val.ptr, field.as_ref(), value.as_ref()) {
+                    packed::Set::Added => return true,
+                    packed::Set::Updated => return false,
+                    packed::Set::TooBig => self.to_tree(),
                 }
-                _ => unreachable!("HashMut sur un autre type"),
             }
+            self.tree_set(field.into_shared(), value.into_shared())
         }
     }
 
@@ -84,13 +132,7 @@ impl HashMut<'_> {
                     self.val.cont.card -= removed as u32;
                     removed
                 }
-                Tag::HashSmall => match small::find::<2>(self.val.ptr, field) {
-                    Some(i) => {
-                        drop(small::remove_at::<2>(self.val.ptr, i));
-                        true
-                    }
-                    None => false,
-                },
+                Tag::HashSmall => packed::remove(self.val.ptr, field),
                 _ => unreachable!("HashMut sur un autre type"),
             }
         }
@@ -100,19 +142,16 @@ impl HashMut<'_> {
         unsafe {
             match *self.tag {
                 Tag::Hash => self.val.cont.card,
-                _ => small::len(self.val.ptr) as u32,
+                _ => packed::len(self.val.ptr) as u32,
             }
         }
     }
 
-    fn get(&self, field: &[u8]) -> Option<&SharedByte> {
+    fn get(&self, field: &[u8]) -> Option<&[u8]> {
         unsafe {
             match *self.tag {
-                Tag::Hash => valart().hash_get(self.val.idx, field),
-                _ => small::entries::<2>(self.val.ptr)
-                    .iter()
-                    .find(|[f, _]| f.as_slice() == field)
-                    .map(|[_, v]| v),
+                Tag::Hash => valart().hash_get(self.val.idx, field).map(|v| v.as_slice()),
+                _ => packed::get(self.val.ptr, field),
             }
         }
     }
@@ -127,12 +166,16 @@ impl HashMut<'_> {
         }
     }
 
-    /// Petit bloc → arbre valart (sans retour).
+    /// Bloc compact → arbre valart (sans retour).
     fn to_tree(&mut self) {
         let root = valart().hash_create();
         let mut card = 0;
-        for [f, v] in unsafe { small::into_entries::<2>(self.val.ptr) } {
-            card += valart().hash_set(root, f, v) as u32;
+        unsafe {
+            let p = self.val.ptr;
+            for (f, v) in packed::iter(p) {
+                card += valart().hash_set(root, SharedByte::from_slice(f), SharedByte::from_slice(v)) as u32;
+            }
+            packed::free(p);
         }
         valart().set_hash_root_hint(root, self.node);
         *self.tag = Tag::Hash;
@@ -142,15 +185,15 @@ impl HashMut<'_> {
 
 impl OxidArt {
     /// Hash vivant à `key`, `None` si la clé n'existe pas.
-    fn hash_view(&mut self, key: &[u8]) -> Result<Option<HashView<'_>>, RedisType> {
+    fn hash_view(&mut self, key: &[u8]) -> Result<Option<HashRef<'_>>, RedisType> {
         let Some(v) = self.get_ref(key) else {
             return Ok(None);
         };
         // SAFETY: le tag indique le champ actif de l'union.
         unsafe {
             match v.tag {
-                Tag::Hash => Ok(Some(HashView::Tree(v.val.idx, v.val.cont.card))),
-                Tag::HashSmall => Ok(Some(HashView::Small(small::entries::<2>(v.val.ptr)))),
+                Tag::Hash => Ok(Some(HashRef::Tree(v.val.idx, v.val.cont.card))),
+                Tag::HashSmall => Ok(Some(HashRef::Small(v.val.ptr, core::marker::PhantomData))),
                 t => Err(t.redis_type()),
             }
         }
@@ -163,7 +206,7 @@ impl OxidArt {
             Some(Tag::Hash | Tag::HashSmall) => {}
             Some(_) => return Err(TypeError::ValueNotSet),
             None => {
-                let empty = RawVal::new(Tag::HashSmall, ValUnion { ptr: small::alloc::<2>(1) });
+                let empty = RawVal::new(Tag::HashSmall, ValUnion { ptr: packed::empty() });
                 self.set_raw(key, empty, ttl, None);
             }
         }
@@ -173,10 +216,10 @@ impl OxidArt {
 
     /// HSET - set one or more field-value pairs in a hash.
     /// Returns the number of fields that were added (not updated).
-    pub fn cmd_hset(
+    pub fn cmd_hset<F: AsRef<[u8]>, V: AsRef<[u8]>>(
         &mut self,
         key: &[u8],
-        field_values: &[(SharedByte, SharedByte)],
+        field_values: &[(F, V)],
         ttl: Option<u64>,
     ) -> Result<u32, TypeError> {
         debug_assert!(!field_values.is_empty());
@@ -185,9 +228,17 @@ impl OxidArt {
             Some(_) => return Err(TypeError::ValueNotSet),
             None => {
                 // Hash neuf construit d'un coup : une seule descente d'écriture
-                let (tag, val) = hash_into_raw(field_values.to_vec());
+                let (tag, val) = match packed::from_pairs(field_values) {
+                    Some(p) => (Tag::HashSmall, ValUnion { ptr: p }),
+                    None => hash_into_raw(
+                        field_values
+                            .iter()
+                            .map(|(f, v)| (SharedByte::from_slice(f.as_ref()), SharedByte::from_slice(v.as_ref())))
+                            .collect(),
+                    ),
+                };
                 let added = match tag {
-                    Tag::HashSmall => unsafe { small::len(val.ptr) as u32 },
+                    Tag::HashSmall => unsafe { packed::len(val.ptr) as u32 },
                     _ => unsafe { val.cont.card },
                 };
                 let root = (tag == Tag::Hash).then(|| unsafe { val.idx });
@@ -204,13 +255,18 @@ impl OxidArt {
         let mut h = HashMut { tag: v.tag, val: v.val, node: v.node };
         Ok(field_values
             .iter()
-            .filter(|(f, v)| h.set(f.clone(), v.clone()))
+            .filter(|(f, v)| h.set(f.as_ref(), v.as_ref()))
             .count() as u32)
     }
 
     /// HGET - get the value of a hash field.
     pub fn cmd_hget(&mut self, key: &[u8], field: &[u8]) -> Result<Option<SharedByte>, RedisType> {
-        Ok(self.hash_view(key)?.and_then(|h| h.get(field).cloned()))
+        Ok(self.hash_view(key)?.and_then(|h| h.get_owned(field)))
+    }
+
+    /// Hash vivant à `key`, prêté (`None` : absent) : pour écrire une réponse sans copie.
+    pub fn hash_ref(&mut self, key: &[u8]) -> Result<Option<HashRef<'_>>, RedisType> {
+        self.hash_view(key)
     }
 
     /// HGETALL - get all field-value pairs in a hash.
@@ -220,9 +276,9 @@ impl OxidArt {
             return Ok(Vec::new());
         };
         let mut result = Vec::with_capacity(2 * h.len() as usize);
-        h.for_each(|k, v| {
-            result.push(k.clone());
-            result.push(v.clone());
+        h.for_each_owned(|k, v| {
+            result.push(k);
+            result.push(v);
         });
         Ok(result)
     }
@@ -262,7 +318,7 @@ impl OxidArt {
             return Ok(Vec::new());
         };
         let mut result = Vec::with_capacity(h.len() as usize);
-        h.for_each(|k, _| result.push(k.clone()));
+        h.for_each(|k, _| result.push(SharedByte::from_slice(k)));
         Ok(result)
     }
 
@@ -272,7 +328,7 @@ impl OxidArt {
             return Ok(Vec::new());
         };
         let mut result = Vec::with_capacity(h.len() as usize);
-        h.for_each(|_, v| result.push(v.clone()));
+        h.for_each(|_, v| result.push(SharedByte::from_slice(v)));
         Ok(result)
     }
 
@@ -286,7 +342,7 @@ impl OxidArt {
         let Some(h) = self.hash_view(key)? else {
             return Ok(vec![None; fields.len()]);
         };
-        Ok(fields.iter().map(|f| h.get(f.as_ref()).cloned()).collect())
+        Ok(fields.iter().map(|f| h.get_owned(f.as_ref())).collect())
     }
 
     /// HINCRBY - increment a hash field by an integer value.
@@ -308,15 +364,17 @@ impl OxidArt {
             None => 0,
         };
         let new_val = current.checked_add(increment).ok_or(TypeError::NotAInt)?;
-        h.set(SharedByte::from_slice(field), SharedByte::from_slice(new_val.to_string()));
+        let mut buf = itoa_buf(new_val);
+        h.set(field, buf.as_slice());
         Ok(new_val)
     }
 }
 
 impl OxidArt {
     /// HSETNX : pose le champ s'il n'existe pas. `Ok(true)` : posé.
-    pub fn cmd_hsetnx(&mut self, key: &[u8], field: SharedByte, value: SharedByte) -> Result<bool, TypeError> {
-        if self.hash_view(key).map_err(|_| TypeError::ValueNotSet)?.is_some_and(|h| h.get(&field).is_some()) {
+    pub fn cmd_hsetnx(&mut self, key: &[u8], field: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<bool, TypeError> {
+        let (field, value) = (field.as_ref(), value.as_ref());
+        if self.hash_view(key).map_err(|_| TypeError::ValueNotSet)?.is_some_and(|h| h.get(field).is_some()) {
             return Ok(false);
         }
         self.cmd_hset(key, &[(field, value)], None).map(|_| true)
@@ -337,25 +395,14 @@ impl OxidArt {
         if len == 0 || count == Some(0) {
             return Ok(Vec::new());
         }
-        let one = |rnd: u64| -> (&SharedByte, &SharedByte) {
-            match h {
-                HashView::Small(e) => {
-                    let [k, v] = &e[(rnd % e.len() as u64) as usize];
-                    (k, v)
-                }
-                HashView::Tree(root, _) => valart().hash_random(root, rnd).expect("Hash non vide"),
-            }
-        };
         let picked = crate::kcommand::sample(
             len,
             count.unwrap_or(1),
-            one,
-            // SAFETY: `for_each` prête des entrées du bloc ou de valart, qui vivent autant
-            // que la vue (rien n'est modifié avant le clone de la fin).
-            |v| h.for_each(|k, x| v.push((unsafe { &*(k as *const SharedByte) }, unsafe { &*(x as *const SharedByte) }))),
-            |&(k, _)| k.as_slice(),
+            |rnd| h.random(rnd),
+            |v| h.for_each(|k, x| v.push((k, x))),
+            |&(k, _)| k,
         );
-        Ok(picked.into_iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        Ok(picked.into_iter().map(|(k, v)| (SharedByte::from_slice(k), SharedByte::from_slice(v))).collect())
     }
 }
 
@@ -374,14 +421,14 @@ impl OxidArt {
         };
         let after = |m: &[u8]| from.is_none_or(|(fk, fm)| (valart().scan_order_key(m), m) > (fk, fm));
         match h {
-            HashView::Small(e) => Ok((
-                e.iter()
-                    .filter(|[f, _]| after(f) && keep(f))
-                    .map(|[f, v]| (f.clone(), v.clone()))
+            HashRef::Small(p, _) => Ok((
+                unsafe { packed::iter(p) }
+                    .filter(|(f, _)| after(f) && keep(f))
+                    .map(|(f, v)| (SharedByte::from_slice(f), SharedByte::from_slice(v)))
                     .collect(),
                 None,
             )),
-            HashView::Tree(root, _) => {
+            HashRef::Tree(root, _) => {
                 let (mut out, mut seen, mut last) = (Vec::new(), 0usize, None);
                 let (count, budget) = (count.max(1), budget.max(1));
                 valart().hash_scan(root, from, |f, v| {
@@ -399,4 +446,32 @@ impl OxidArt {
             }
         }
     }
+}
+
+/// Chiffres de `v` en décimal, sans allocation.
+struct ItoaBuf {
+    buf: [u8; 20],
+    start: usize,
+}
+impl ItoaBuf {
+    fn as_slice(&mut self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
+fn itoa_buf(v: i64) -> ItoaBuf {
+    let mut b = ItoaBuf { buf: [0; 20], start: 20 };
+    let mut u = v.unsigned_abs();
+    loop {
+        b.start -= 1;
+        b.buf[b.start] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        b.start -= 1;
+        b.buf[b.start] = b'-';
+    }
+    b
 }

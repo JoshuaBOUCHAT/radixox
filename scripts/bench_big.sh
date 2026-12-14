@@ -29,6 +29,7 @@ export RADIXOX_SAVE=""
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${DIR:?DIR=<dossier sur disque>}"
 SECTIONS="${SECTIONS:-kv churn cores types uuid}"
+SERVERS="${SERVERS:-rx vk}"
 KEYS="${KEYS:-15000000}"
 HASHES="${HASHES:-3000000}"
 ZMEMBERS="${ZMEMBERS:-10000000}"
@@ -125,7 +126,7 @@ kv_runs() {  # titre pipelines…
 wait_save() { while [ "$(info rdb_bgsave_in_progress)" != 0 ]; do sleep 0.02; done; }
 sec_kv() {
   say "== kv : $KEYS clés user:N, valeurs aléatoires 64–1 024 o, GET:SET 9:1, 60 connexions, 1 cœur"
-  for srv in rx vk; do
+  for srv in $SERVERS; do
     fresh
     if [ $srv = rx ]; then rx "${RX_SAVE[@]}"; else vk 0,1 "${VK1[@]}"; fi
     kv_fill $srv
@@ -182,7 +183,7 @@ sec_kv() {
 # valeur aléatoires, donc chaque SET réalloue), puis 3 min de repos.
 sec_churn() {
   say "== churn : mémoire pendant 3 min de GET:SET 9:1 (p1) puis 3 min de repos, $KEYS clés"
-  for srv in rx vk; do
+  for srv in $SERVERS; do
     fresh
     if [ $srv = rx ]; then rx; else vk 0,1 "${VK1[@]}"; fi
     kv_fill $srv
@@ -215,7 +216,7 @@ sec_cores() {
 sec_types() {
   say "== types : $HASHES profils (hash de 5 champs de 8–64 o) + classement ZSet de $ZMEMBERS membres, 1 cœur"
   local pre=(--key-prefix '' --key-minimum 1)
-  for srv in rx vk; do
+  for srv in $SERVERS; do
     fresh
     if [ $srv = rx ]; then rx; else vk 0,1 "${VK1[@]}"; fi
     local a0 a1 a2 t0
@@ -224,18 +225,23 @@ sec_types() {
       "--command=HSET user:__key__ name __data__ email __data__ plan free visits 0 country __data__" --command-key-pattern=P >/dev/null
     sleep 12; a1=$(anon)
     say "$srv Hash : $(redis-cli -p $PORT DBSIZE) hashes en $(( $(now_ms) - t0 )) ms, +$((a1 - a0)) Mio ($(( (a1 - a0) * 1048576 / HASHES )) o/hash)"
-    # ZSet : chaque __key__ prend la clé suivante du motif P (score k, membre player:k+1)
-    t0=$(now_ms)
-    mt 64 "${pre[@]}" --threads 1 --clients 1 --key-maximum $((ZMEMBERS * 2)) --requests "$ZMEMBERS" \
-      "--command=ZADD lb __key__ player:__key__" --command-key-pattern=P >/dev/null
-    sleep 12; a2=$(anon)
-    say "$srv ZSet : $(redis-cli -p $PORT ZCARD lb) membres en $(( $(now_ms) - t0 )) ms, +$((a2 - a1)) Mio ($(( (a2 - a1) * 1048576 / ZMEMBERS )) o/membre)"
     local h=("${pre[@]}" --key-maximum "$HASHES" --data-size-range=8-64 --random-data
       "--command=HGETALL user:__key__" --command-ratio=5 --command-key-pattern=R
       "--command=HGET user:__key__ email" --command-ratio=3 --command-key-pattern=R
       "--command=HINCRBY user:__key__ visits 1" --command-ratio=1 --command-key-pattern=R
       "--command=HSET user:__key__ plan __data__" --command-ratio=1 --command-key-pattern=R)
     for p in 1 16; do run "$srv Hash HGETALL/HGET/HINCRBY/HSET 5/3/1/1" $p "${h[@]}"; done
+    # chaque type dans un serveur neuf : mesurer le second par différence lui comptait
+    # des pages laissées par le premier (±10 %)
+    stop; fresh
+    if [ $srv = rx ]; then rx; else vk 0,1 "${VK1[@]}"; fi
+    a1=$(anon)
+    # ZSet : chaque __key__ prend la clé suivante du motif P (score k, membre player:k+1)
+    t0=$(now_ms)
+    mt 64 "${pre[@]}" --threads 1 --clients 1 --key-maximum $((ZMEMBERS * 2)) --requests "$ZMEMBERS" \
+      "--command=ZADD lb __key__ player:__key__" --command-key-pattern=P >/dev/null
+    sleep 12; a2=$(anon)
+    say "$srv ZSet : $(redis-cli -p $PORT ZCARD lb) membres en $(( $(now_ms) - t0 )) ms, +$((a2 - a1)) Mio ($(( (a2 - a1) * 1048576 / ZMEMBERS )) o/membre)"
     local z=("${pre[@]}" --key-maximum $((ZMEMBERS * 2))
       "--command=ZINCRBY lb 7 player:__key__" --command-ratio=4 --command-key-pattern=R
       "--command=ZREVRANK lb player:__key__" --command-ratio=3 --command-key-pattern=R
@@ -250,7 +256,7 @@ sec_types() {
 # ── uuid ─────────────────────────────────────────────────────────────────────
 sec_uuid() {
   say "== uuid : $KEYS clés UUID (36 o), valeurs 36 o, 1 cœur, 84 connexions (uuidload, débit seulement)"
-  for srv in rx vk; do
+  for srv in $SERVERS; do
     fresh
     if [ $srv = rx ]; then rx; else vk 0,1 "${VK1[@]}"; fi
     local t0; t0=$(now_ms)

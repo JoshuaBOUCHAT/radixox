@@ -34,13 +34,13 @@ CPU's cache**, so nearly every access goes to DRAM as in production. Values of 6
 | Restart from the dump | **14.5 s** | 21.3 s |
 | Memory after deleting 63 % of the keys | **3.2 GiB** (−59 %) | 8.9 GiB (−4 %) |
 | `SCAN MATCH user:1234*` (11,111 matches) | **4 ms** | 1,970 ms |
-| 3M user profiles (hashes of 5 fields): memory / ops/s | 1.0 GiB / **259 k** | **0.64 GiB** / 197 k |
-| Leaderboard ZSet of 10M members: memory / ops/s | 0.62 GiB / **244 k** | **0.55 GiB** / 181 k |
+| 3M user profiles (hashes of 5 fields): memory / ops/s, pipeline 16 | **0.54 GiB** / **2.05 M** | 0.64 GiB / 1.17 M |
+| Leaderboard ZSet of 10M members: memory / ops/s | 0.68 GiB / **241 k** | **0.55 GiB** / 178 k |
 | 15M UUID keys (worst case of a radix tree): memory / ops/s | 1.85 GiB / **282 k** | **1.74 GiB** / 203 k |
 
 Higher throughput in every test here, and a lower p99 in nearly all of them. Less memory
-for plain keys and values, and memory given back after deletions. **More memory than Valkey for multi-field hashes (+57 %), large sorted sets
-(+12 %) and random keys (+6 %).** Every weak point is listed in
+for plain keys and values and for small hashes, and memory given back after deletions.
+**More memory than Valkey for large sorted sets (+24 %) and random keys (+6 %).** Every weak point is listed in
 [Where Valkey is better](#where-valkey-is-better). AOF, `maxmemory`, eviction, replication
 and blocking commands are in [Smaller measurements](#smaller-measurements).
 
@@ -268,26 +268,29 @@ dump on a SATA SSD. RadixOx writes its files from an io_uring worker on CPU 1
 
 ### Data types at scale
 
-One core, 60 connections. Memory is measured once the load has settled.
+One core, 60 connections. Each type is loaded into a fresh server, and its memory is
+measured once the load has settled.
 
 | Workload | Memory | Load | ops/s, no pipeline | p99 | ops/s, pipeline 16 | p99 |
 |---|---|---|---|---|---|---|
 | **User profiles**: 3M hashes of 5 fields (8–64 B values); `HGETALL` / `HGET` / `HINCRBY` / `HSET`, 5/3/1/1 | | | | | | |
-| RadixOx | 1.0 GiB (357 B/hash) | **15.0 s** | **258,727** | **0.26 ms** | **1,558,239** | **0.78 ms** |
-| Valkey | **0.64 GiB** (228 B/hash) | 19.0 s | 196,847 | 0.59 ms | 1,184,073 | 1.35 ms |
+| RadixOx | **0.54 GiB** (192 B/hash) | **15.0 s** | **267,404** | **0.30 ms** | **2,051,878** | **0.66 ms** |
+| Valkey | 0.64 GiB (228 B/hash) | 19.0 s | 194,667 | 0.59 ms | 1,170,532 | 1.37 ms |
 | **Leaderboard**: one ZSet of 10M members `player:N`; `ZINCRBY` / `ZREVRANK` / `ZSCORE` / `ZREVRANGE 0 9 WITHSCORES` / `ZRANGEBYSCORE … LIMIT 0 10`, 4/3/1/1/1 | | | | | | |
-| RadixOx | 0.62 GiB (66 B/member) | **19.0 s** | **243,776** | **0.29 ms** | **992,667** | **1.34 ms** |
-| Valkey | **0.55 GiB** (59 B/member) | 27.0 s | 181,204 | 0.64 ms | 671,492 | 2.34 ms |
+| RadixOx | 0.68 GiB (73 B/member) | **19.0 s** | **240,781** | **0.31 ms** | **984,756** | **1.41 ms** |
+| Valkey | **0.55 GiB** (59 B/member) | 26.0 s | 178,307 | 0.65 ms | 639,348 | 2.66 ms |
 | **Random keys**: 15M UUID keys of 36 B, 36 B values; `GET`:`SET` 4:1 (`scripts/uuidload`, throughput only) | | | | | | |
 | RadixOx | 1.85 GiB (132 B/key) | **6.1 s** | **282 k** (Zipf: 283 k) | | **3.54 M** (pipeline 64; Zipf: 3.79 M) | |
 | Valkey | **1.74 GiB** (124 B/key) | 8.8 s | 203 k (Zipf: 220 k) | | 2.33 M (pipeline 64; Zipf: 2.51 M) | |
 
-- **A small hash is a block of `(field, value)` references**, each field and value a
-  separate buffer. Valkey packs a small hash into one `listpack`, more compact at 5 fields
-  (RadixOx +57 %). With a single field it is the other way round: RadixOx took half of
-  Valkey's memory for 1M one-field hashes (measured 2026-10-29).
+- **A small hash is one contiguous block**: a byte of hash per field, the lengths, then
+  the fields and values. A lookup compares the field hashes eight at a time and checks
+  one candidate. Readers answer straight from the block, without copying a value out.
+  16 % less memory than Valkey's `listpack`, and +75 % pipelined. Up to 32 fields of at
+  most 255 bytes each; beyond that the hash becomes a radix tree, like Valkey's
+  `hash-max-listpack-*` limits.
 - Ranks and ranges of a sorted set run on a counted B+tree: +35 % without pipelining,
-  +48 % with it, for 12 % more memory.
+  +54 % with it, for 24 % more memory.
 - Random keys share no prefix, which is the worst case of a radix tree: 6 % more memory
   than Valkey, and the speed advantage stays (+39 % without pipelining, +52 % with it,
   hot keys scattered in the key space).
@@ -301,7 +304,7 @@ the size of the database.
 
 ### Where Valkey is better
 
-- **Multi-field hashes take more memory** (+57 % at 5 fields), and large sorted sets +12 %.
+- **Large sorted sets take 24 % more memory** (73 against 59 bytes per member).
 - **Random keys** (UUIDs, hashes) take 6 % more memory: a radix tree saves nothing on
   keys without a common prefix.
 - **Under sustained writes of changing sizes**, RadixOx grows up to 22 % above its loaded

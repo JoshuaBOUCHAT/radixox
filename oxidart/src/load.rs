@@ -570,12 +570,13 @@ impl<R: Source> DumpReader<R> {
             format::T_INT => RawVal::new(Tag::Int, ValUnion { integer: unzigzag(self.varint()?) }),
             format::T_HASH => {
                 let n = self.varint()?;
-                if n as usize <= SMALL_MAX {
+                if n as usize <= crate::packed::MAX_ENTRIES {
                     let mut pairs = Vec::with_capacity(n as usize);
                     for _ in 0..n {
-                        pairs.push([self.bytes()?, self.bytes()?]);
+                        pairs.push((self.bytes()?, self.bytes()?));
                     }
-                    RawVal::new(Tag::HashSmall, ValUnion { ptr: small::from_entries::<2>(pairs.into_iter()) })
+                    let (tag, val) = crate::value::hash_into_raw(pairs);
+                    RawVal::new(tag, val)
                 } else {
                     let root = valart().hash_create();
                     // Possédée dès maintenant : libérée si la suite est illisible.
