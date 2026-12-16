@@ -109,7 +109,8 @@ pub(crate) fn step(
         FieldStep::ZTree { left } => {
             let (lt, le) = BTree::sep_score_counts(*idx, *zscore);
             if lt != le {
-                return tie_start(*idx, false, lt, le, left);
+                btree::prefetch_sep_h(*idx, lt, le);
+                return FieldStep::ZTieSep { left, lo: lt as u8, hi: le as u8 };
             }
             *idx = BTree::child_pf(*idx, lt, left == 1);
             after_child(left, field, zp, idx, *zidx, zscore, t)
@@ -118,6 +119,7 @@ pub(crate) fn step(
             let (lt, le) = BTree::leaf_score_counts(*idx, *zscore);
             if lt == le { FieldStep::Done } else { tie_start(*idx, true, lt, le, 0) }
         }
+        FieldStep::ZTieSep { left, lo, hi } => tie_start(*idx, false, lo as usize, hi as usize, left),
         FieldStep::ZTieSlot { left, lo, hi } => {
             let mut piv = [0; btree::TIE_K];
             let k = btree::tie_pivots(lo as usize, hi as usize, &mut piv);

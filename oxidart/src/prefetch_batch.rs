@@ -199,6 +199,9 @@ pub(crate) enum FieldStep {
     /// feuilles, ou entrées de la feuille d'insertion si `left` = 0) : cases des
     /// poignées des pivots (`btree::tie_pivots`) préchargées, précharger leurs membres.
     ZTieSlot { left: u8, lo: u8, hi: u8 },
+    /// Séparateurs de même score `[lo, hi)` du nœud interne `idx` : lignes de leurs
+    /// poignées (`sep_h`, hors des lignes d'une descente) préchargées.
+    ZTieSep { left: u8, lo: u8, hi: u8 },
     /// Comme [`ZTieSlot`](Self::ZTieSlot), membres des pivots préchargés : les comparer,
     /// puis l'enfant ou la ronde suivante.
     ZTieCmp { left: u8, lo: u8, hi: u8 },

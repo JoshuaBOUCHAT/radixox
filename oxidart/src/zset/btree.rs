@@ -226,6 +226,20 @@ pub fn prefetch_route(i: u32) {
     }
 }
 
+/// Préchargement des lignes de `sep_h[lo..hi]` du nœud interne `i` (ex-aequo, hors des
+/// lignes de [`prefetch_route`]).
+#[inline]
+pub fn prefetch_sep_h(i: u32, lo: usize, hi: usize) {
+    let p = slab().slot_ptr(i) as *const u8;
+    let off = 8 + core::mem::offset_of!(Internal, sep_h);
+    let (a, b) = ((off + 4 * lo) & !63, (off + 4 * hi - 1) & !63);
+    let mut l = a;
+    while l <= b {
+        radixox_lib::prefetch::prefetch_l1(unsafe { p.add(l) });
+        l += 64;
+    }
+}
+
 /// Préchargement d'un nœud (chaînes AMAC, plages).
 #[inline]
 pub fn prefetch(i: u32) {
@@ -287,11 +301,14 @@ fn count_scores<const N: usize>(col: &[u64; N], n: usize, s: u64) -> (usize, usi
     ((lt & live).count_ones() as usize, (le & live).count_ones() as usize)
 }
 
-/// Pivots de la recherche parmi des ex-aequo : au plus 8 entrées comparées par ronde.
-pub const TIE_K: usize = 8;
+/// Entrées comparées par ronde parmi des ex-aequo (dichotomie, 2 si la plage en a 2).
+/// Plus large, les voies AMAC, en phase, dépassent les ~22 lignes en vol du Zen 4 et
+/// leurs préchargements sont perdus : 10 M membres sur 100 k scores, ZADD nouveau score
+/// à K = 8, 4, 3, 2 : 8,8 / 6,2 / 4,3 / 3,6 lectures DRAM par commande.
+pub const TIE_K: usize = 2;
 
 /// Entrées comparées dans la plage d'ex-aequo `[lo, hi)` : toutes si elles sont au plus
-/// [`TIE_K`], sinon 7 pivots qui la coupent en 8. Rend leur nombre.
+/// [`TIE_K`], sinon `TIE_K - 1` pivots qui la coupent en `TIE_K`. Rend leur nombre.
 #[inline]
 pub fn tie_pivots(lo: usize, hi: usize, out: &mut [usize; TIE_K]) -> usize {
     let w = hi - lo;

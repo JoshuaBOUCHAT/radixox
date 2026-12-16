@@ -1153,9 +1153,21 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   membres que la chaîne vient de charger. 2 passages : ZADD nouveau score 0,52–0,54 →
   **0,68–0,72 M/s**, mélange 0,70–0,73 → 0,86–0,90 ; sans ex-aequo, mêmes instructions
   par commande, cycles égaux.
+- **Ex-aequo, suite : rondes étroites et `sep_h` préchargé.** Le profil des ex-aequo
+  (7 600 cycles/commande contre 3 700) : 48 % des cycles en attente mémoire, 8,8
+  lectures DRAM par commande, 78 préchargements perdus (22 sans ex-aequo) : 16 voies en
+  phase lançaient chacune jusqu'à 8 cases puis 8 membres au même tour, bien au-delà
+  des ~22 lignes en vol. Et `sep_h`, sorti des 5 lignes de descente par le `repr(C)`,
+  se lisait en DRAM. Correctifs : étape `ZTieSep` (lignes de `sep_h` des séparateurs
+  de même score préchargées avant leurs cases) ; `TIE_K` (entrées par ronde) 8 → 2,
+  soit une dichotomie à deux étapes de chaîne par comparaison. K = 8, 4, 3, 2 : 8,4 /
+  6,2 / 4,3 / 3,6 lectures DRAM, 7 500 / 7 100 / 6 800 / 6 400 cycles. 2 passages :
+  ZADD nouveau score 0,71 → **0,84 M/s** (Valkey 0,40), chargement 1,00 → 1,17, mélange
+  0,88 → 0,93 ; sans ex-aequo inchangé (mêmes cycles et instructions).
+  Le préfixe de membre rangé avec le score (+8 o/membre) est **refusé** : la mémoire
+  prime.
 - Reste ouvert : débordement du préchargeur matériel (~1,6 ligne par nœud de 512 o),
-  désynchronisation des voies sans coût pour les chaînes courtes, ex-aequo encore 2 ×
-  plus lents (préfixe du membre rangé avec le score : +8 o/membre, non fait).
+  désynchronisation des voies sans coût pour les chaînes courtes.
 
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
