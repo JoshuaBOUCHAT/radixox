@@ -721,6 +721,14 @@ impl BTree {
         (lf.prev, lf.next)
     }
 
+    /// Chaînes AMAC : entrées de la feuille `l` de score `< s` et `<= s` (comme `search`
+    /// sans départage) ; les entrées de score `s` sont aux rangs `[lt, le)`.
+    #[inline]
+    pub fn leaf_score_counts(l: u32, s: u64) -> (usize, usize) {
+        let lf = leaf(l);
+        count_scores(&lf.scores, lf.n as usize, s)
+    }
+
     /// Poignées de la feuille `l` (préchargement des cases d'une plage).
     #[inline]
     pub fn leaf_handles(l: u32) -> &'static [u32] {

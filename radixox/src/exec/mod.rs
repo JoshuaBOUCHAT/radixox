@@ -349,6 +349,17 @@ pub fn hint_field<'c>(cmd: &'c Cmd<'_>) -> Option<(&'c [u8], oxidart::ZProbe)> {
         Cmd::ZRange { range: radixox_lib::cmd::ZRangeBy::Rank(start, stop), rev, limit: None, .. } => {
             Some((&[][..], oxidart::ZProbe::Rank { start: *start, stop: *stop, rev: *rev }))
         }
+        // par score : la borne de départ (REV : la haute), LIMIT compris
+        Cmd::ZRange { range: radixox_lib::cmd::ZRangeBy::Score(min, max), rev, limit, .. } => {
+            let (offset, count) = match *limit {
+                Some((o, _)) if o < 0 => return None,
+                Some((o, c)) => (o.min(u32::MAX as i64) as u32, if c < 0 { oxidart::RANK_AHEAD as i64 } else { c }),
+                None => (0, oxidart::RANK_AHEAD as i64),
+            };
+            let cnt = count.clamp(0, oxidart::RANK_AHEAD as i64) as u8;
+            let (b, after_equal) = if *rev { (max, !max.excl) } else { (min, min.excl) };
+            Some((&[][..], oxidart::ZProbe::Score { s: oxidart::zset::encode_score(b.value), after_equal, rev: *rev, offset, cnt }))
+        }
         _ => None,
     }
 }

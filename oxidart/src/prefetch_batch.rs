@@ -86,6 +86,12 @@ pub enum ZProbe {
     /// l'exécution en entrant dans la feuille (cases alors en cache : une étape de plus
     /// ici ne gagnait rien, mesuré).
     Rank { start: i64, stop: i64, rev: bool },
+    /// ZRANGE par score (ZRANGEBYSCORE, ZREVRANGEBYSCORE) : descente du B+tree vers la
+    /// borne de départ (`s` encodé, `after_equal` comme `ZLarge::score_bound` ; REV : la
+    /// borne haute), puis, dans sa feuille, les cases des poignées des `cnt` premières
+    /// entrées rendues (après `offset`, celui de LIMIT ; au plus [`RANK_AHEAD`]), puis les
+    /// octets de leurs membres. Rien au-delà de cette feuille.
+    Score { s: u64, after_equal: bool, rev: bool, offset: u32, cnt: u8 },
 }
 
 /// Membres d'une plage ZRANGE préchargés par la chaîne AMAC.
@@ -135,6 +141,20 @@ pub(crate) enum FieldStep {
     ZSel { left: u8 },
     /// Feuille `idx` de la plage préchargée (`zscore` = position dans la feuille).
     ZLeaf,
+    /// Plage de la feuille `idx` (`zscore`, comme [`ZLeaf`](Self::ZLeaf)) : cases des
+    /// poignées préchargées, précharger les octets des membres.
+    ZBytes,
+    /// ZADD : feuille d'insertion `idx` préchargée (`zscore` = score) : précharger les
+    /// cases des entrées de même score, que l'insertion départage par membre.
+    ZTieLeaf,
+    /// Entrées de même score `[lo, hi)` de la feuille `idx` : cases préchargées,
+    /// précharger les octets de leurs membres.
+    ZTieObj { lo: u8, hi: u8 },
+    /// ZRANGE par score : nœud `idx` vers la borne de départ (`fh` = score encodé,
+    /// `zidx` = drapeaux, voir `zset::amac::score_start`), `left` niveaux des feuilles.
+    ZScore { left: u8 },
+    /// ZRANGE par score : feuille de la borne de départ préchargée.
+    ZScoreLeaf,
 
     Done,
 }
@@ -1418,7 +1438,22 @@ mod tests {
                 let keys: Vec<&[u8]> = ops.iter().map(|(_, k)| k.as_slice()).collect();
                 let mut hints = vec![super::Hint::NONE; n];
                 a.amac_descend(&keys, lanes, &mut hints);
-                let zp = |op: u8| match op {
+                // préchargement seul : la chaîne n'a pas à correspondre à la commande ;
+                // un ZSet sur cinq tire une chaîne de plage (rang ou score, REV, offset)
+                let mut zp = |op: u8| match op {
+                    _ if (19..=22).contains(&op) && rng.gen_ratio(1, 5) => {
+                        if rng.gen_bool(0.5) {
+                            super::ZProbe::Rank { start: rng.gen_range(-50..300), stop: rng.gen_range(-50..300), rev: rng.gen_bool(0.5) }
+                        } else {
+                            super::ZProbe::Score {
+                                s: crate::zset::encode_score(rng.gen_range(0..5) as f64),
+                                after_equal: rng.gen_bool(0.5),
+                                rev: rng.gen_bool(0.5),
+                                offset: rng.gen_range(0..40),
+                                cnt: rng.gen_range(0..=super::RANK_AHEAD as u8),
+                            }
+                        }
+                    }
                     19 => super::ZProbe::Add(2.0),
                     21 | 22 => super::ZProbe::Tree,
                     _ => super::ZProbe::Index,

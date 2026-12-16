@@ -12,6 +12,8 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::cmp::Ordering;
+
 use radixox_lib::handle;
 use radixox_lib::prefetch::prefetch_l1;
 
@@ -48,6 +50,9 @@ pub(crate) fn step(
                 if let ZProbe::Rank { start, stop, rev } = zp {
                     return rank_start(z.tree, start, stop, rev, idx, zscore);
                 }
+                if let ZProbe::Score { s, after_equal, rev, offset, cnt } = zp {
+                    return score_start(z.tree, s, after_equal, rev, offset, cnt, idx, fh, zidx);
+                }
                 *zidx = *idx;
                 *fh = member_hash(field);
                 let root = z.index.root();
@@ -75,7 +80,7 @@ pub(crate) fn step(
         }
         FieldStep::ZSlot { i } => {
             let (_, h) = Index::candidate(*idx, Index::fingerprint(*fh), i as usize).expect("candidat");
-            prefetch_l1(handle::addr(h) as *const u8);
+            handle::prefetch_obj(h);
             FieldStep::ZObj { i }
         }
         FieldStep::ZObj { i } => {
@@ -83,7 +88,7 @@ pub(crate) fn step(
             let (_, h) = Index::candidate(*idx, f, i as usize).expect("candidat");
             if member(h) == field {
                 return match zp {
-                    ZProbe::Index | ZProbe::Rank { .. } => FieldStep::Done,
+                    ZProbe::Index | ZProbe::Rank { .. } | ZProbe::Score { .. } => FieldStep::Done,
                     ZProbe::Tree | ZProbe::Add(_) => tree(field, score_of(h), *zidx, idx, zscore),
                 };
             }
@@ -104,25 +109,69 @@ pub(crate) fn step(
             // puis l'insertion de `update` les lisent toutes les deux)
             match zp {
                 ZProbe::Add(f) if !f.is_nan() && encode_score(f) != *zscore => tree(field, encode_score(f), *zidx, idx, zscore),
+                // feuille d'insertion (membre nouveau, ou nouvelle place)
+                ZProbe::Add(_) => FieldStep::ZTieLeaf,
                 _ => FieldStep::Done,
             }
         }
+        FieldStep::ZTieLeaf => {
+            let (lt, le) = BTree::leaf_score_counts(*idx, *zscore);
+            // au plus 8 ex-aequo (l'insertion les départage par dichotomie)
+            let hi = le.min(lt + 8);
+            if lt == hi {
+                return FieldStep::Done;
+            }
+            for &h in &BTree::leaf_handles(*idx)[lt..hi] {
+                handle::prefetch_slot(h);
+            }
+            FieldStep::ZTieObj { lo: lt as u8, hi: hi as u8 }
+        }
+        FieldStep::ZTieObj { lo, hi } => {
+            for &h in &BTree::leaf_handles(*idx)[lo as usize..hi as usize] {
+                handle::prefetch_obj(h);
+            }
+            FieldStep::Done
+        }
+        FieldStep::ZScore { left } => {
+            let o = if *zidx & AFTER_EQUAL != 0 { Ordering::Greater } else { Ordering::Less };
+            *idx = BTree::child_toward(*idx, *fh, |_| o);
+            if left > 1 { FieldStep::ZScore { left: left - 1 } } else { FieldStep::ZScoreLeaf }
+        }
+        // feuille déjà en cache : ses cases tout de suite
+        FieldStep::ZScoreLeaf => match score_leaf(*idx, *fh, *zidx, zscore) {
+            FieldStep::ZLeaf => leaf_slots(*idx, *zscore),
+            d => d,
+        },
         FieldStep::ZSel { left } => {
             let mut r = (*zscore & 0xFFFF_FFFF) as u32;
             *idx = BTree::child_by_rank(*idx, &mut r);
             *zscore = (*zscore & !0xFFFF_FFFF) | u64::from(r);
             if left == 1 { FieldStep::ZLeaf } else { FieldStep::ZSel { left: left - 1 } }
         }
-        FieldStep::ZLeaf => {
+        FieldStep::ZLeaf => leaf_slots(*idx, *zscore),
+        FieldStep::ZBytes => {
             let (lo, hi) = rank_window(BTree::leaf_handles(*idx).len(), *zscore);
-            let hs = &BTree::leaf_handles(*idx)[lo..hi];
-            for &h in hs {
-                handle::prefetch_slot(h);
+            for &h in &BTree::leaf_handles(*idx)[lo..hi] {
+                handle::prefetch_obj(h);
             }
             FieldStep::Done
         }
         _ => FieldStep::Done,
     }
+}
+
+/// Feuille `l` en cache : cases des poignées de la plage `z` (voir [`rank_window`]).
+#[inline]
+fn leaf_slots(l: u32, z: u64) -> FieldStep {
+    let (lo, hi) = rank_window(BTree::leaf_handles(l).len(), z);
+    let hs = &BTree::leaf_handles(l)[lo..hi];
+    if hs.is_empty() {
+        return FieldStep::Done;
+    }
+    for &h in hs {
+        handle::prefetch_slot(h);
+    }
+    FieldStep::ZBytes
 }
 
 /// `zscore` d'une plage par rang : position (32 bits bas), nombre de membres (16 bits),
@@ -152,6 +201,51 @@ fn rank_start(tree: BTree, start: i64, stop: i64, rev: bool, idx: &mut u32, zsco
         0 => FieldStep::ZLeaf,
         h => FieldStep::ZSel { left: h },
     }
+}
+
+/// Drapeaux de la chaîne par score, dans `zidx` (l'en-tête n'y sert plus) : bit 0
+/// `after_equal`, bit 1 REV, bits 2–7 nombre d'entrées, bits 8–31 offset de LIMIT.
+const AFTER_EQUAL: u32 = 1;
+const REV: u32 = 2;
+
+/// ZRANGE par score : descente vers la borne de départ (`fh` = son score encodé).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn score_start(tree: BTree, s: u64, after_equal: bool, rev: bool, offset: u32, cnt: u8, idx: &mut u32, fh: &mut u64, zidx: &mut u32) -> FieldStep {
+    if tree.is_empty() || cnt == 0 {
+        return FieldStep::Done;
+    }
+    *fh = s;
+    *zidx = u32::from(after_equal) | u32::from(rev) << 1 | u32::from(cnt.min(RANK_AHEAD as u8)) << 2 | offset.min(0xFF_FFFF) << 8;
+    *idx = tree.root();
+    btree::prefetch(*idx);
+    match tree.height() {
+        0 => FieldStep::ZScoreLeaf,
+        h => FieldStep::ZScore { left: h },
+    }
+}
+
+/// Feuille de la borne de départ en cache : plage rendue dans cette feuille (`zscore`,
+/// comme pour ZRANGE par rang), puis ses cases. Premier rang rendu : `pos + offset`, ou
+/// en REV `pos − 1 − offset` (`pos` = premier rang après la borne haute).
+#[inline]
+fn score_leaf(l: u32, s: u64, flags: u32, zscore: &mut u64) -> FieldStep {
+    let (lt, le) = BTree::leaf_score_counts(l, s);
+    let pos = if flags & AFTER_EQUAL != 0 { le } else { lt } as u64;
+    let (cnt, offset, rev) = (u64::from(flags >> 2 & 0x3F), u64::from(flags >> 8), flags & REV != 0);
+    let first = if rev {
+        match pos.checked_sub(1 + offset) {
+            Some(f) => f,
+            None => return FieldStep::Done,
+        }
+    } else {
+        pos + offset
+    };
+    if first >= BTree::leaf_handles(l).len() as u64 {
+        return FieldStep::Done;
+    }
+    *zscore = first | cnt << 32 | u64::from(rev) << 48;
+    FieldStep::ZLeaf
 }
 
 /// Membre absent de l'index : un ZADD descend vers sa future place.

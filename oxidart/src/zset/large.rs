@@ -114,12 +114,12 @@ impl Range {
         // chaîne AMAC est passée) ; sinon les premiers, les suivants à `AHEAD` d'avance
         if need <= RANGE_WARM {
             for &h in span {
-                radixox_lib::prefetch::prefetch_l1(handle::addr(h) as *const u8);
+                handle::prefetch_obj(h);
             }
         } else {
             for k in 0..AHEAD {
                 if let Some(&h) = self.ahead(hs, c.pos, k) {
-                    radixox_lib::prefetch::prefetch_l1(handle::addr(h) as *const u8);
+                    handle::prefetch_obj(h);
                 }
             }
         }
@@ -146,7 +146,7 @@ impl Iterator for Range {
         // `left` compte encore l'entrée courante pendant les préchargements
         self.warm(c);
         if let Some(&h) = self.ahead(BTree::leaf_handles(c.leaf), c.pos, AHEAD) {
-            radixox_lib::prefetch::prefetch_l1(handle::addr(h) as *const u8);
+            handle::prefetch_obj(h);
         }
         let (s, h) = BTree::entry(c);
         self.c = if self.back { BTree::prev(c) } else { BTree::next(c) };

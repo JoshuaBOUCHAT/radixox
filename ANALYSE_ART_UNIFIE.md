@@ -1004,6 +1004,45 @@ ZADD inchangé. Trois causes, trouvées au profil (cycles, puis IBS) :
   écrivent leur score par `push_score_bulk` au lieu d'allouer un `SharedByte` pour son texte :
   ZSCORE 330 → 315 ns (−300 instructions) à 10 M membres.
 
+**Lectures DRAM restantes, ZRANGE par score et ex-aequo de ZADD (2026-12-16).** Compteurs
+Zen 4 par op (`ls_dmnd_fills_from_sys.dram_io_near` : vraies lectures servies par la DRAM ;
+`ex_no_retire.load_not_complete`) puis IBS, rx p64 16 voies, ZSet d'1 M membres (scores
+entiers tirés dans 0..1 M, donc des ex-aequo), débit compté serveur, 2 passages alternés :
+- **ZRANGEBYSCORE / ZREVRANGEBYSCORE / ZRANGE … BYSCORE n'avaient aucune chaîne AMAC**
+  (`hint_field` : ZRANGE par rang seulement) : 6,9 lectures DRAM/op, 4,2 dans la descente
+  (`score_bound`) et 2,6 dans la copie des octets des membres. `ZProbe::Score` : descente
+  vers la borne de départ (REV : la haute ; `after_equal` comme `score_bound`), puis dans sa
+  feuille les cases des `cnt` premières entrées après l'offset de LIMIT (≤ `RANK_AHEAD`),
+  puis leurs octets (`ZBytes`, aussi au bout de la chaîne par rang). Rien au-delà de la
+  feuille. ZCOUNT, BYLEX, ZREMRANGEBYSCORE : pas encore.
+- **ZADD départage par membre les ex-aequo de la feuille d'insertion** (`tie` → `memcmp`
+  sur les membres voisins, ~1 lecture DRAM/op ici) : `ZTieLeaf` puis `ZTieObj` précharge
+  les cases puis les octets des ≤ 8 entrées de même score.
+- **Objets sur deux lignes** : un objet du pool (6 o d'en-tête + 8 o de score + membre ;
+  28 o pour un membre de 14 o) est à cheval sur deux lignes ~4 fois sur 10 et seule la
+  première était préchargée. `handle::prefetch_obj` précharge aussi la ligne de son 48ᵉ
+  octet, sans lire la longueur (elle est sur la ligne même) ; partout où l'on préchargeait
+  `handle::addr`.
+
+| Mops/s | avant | chaînes | + objet sur 2 lignes |
+|---|---|---|---|
+| ZRANGEBYSCORE x +inf LIMIT 0 10 | 1,11–1,17 | 1,17–1,20 | 1,24–1,26 |
+| ZREVRANGEBYSCORE x -inf LIMIT 0 10 | 1,11–1,14 | 1,15–1,18 | 1,25 |
+| ZADD (mise à jour ou ajout) | 1,37–1,41 | 1,48–1,51 | 1,52–1,54 |
+| ZSCORE, GET | | = | = |
+
+Lectures DRAM/op : ZRANGEBYSCORE 4,8–6,6 → 2,3–2,5 ; ZADD 3,3–3,6 → 2,0. L'étape
+`ZBytes` seule (sans l'objet sur 2 lignes) était dans le bruit, comme mesuré pour ZRANGE par
+rang le 2026-12-14 : la seconde ligne manquait.
+
+Ce qui reste (IBS) : des lignes préchargées au tour précédent **pas encore arrivées** quand
+la voie les lit (feuille de la borne de départ, seau de l'index de ZSCORE / ZADD). Selon la
+chaîne, le meilleur nombre de voies de la phase 1 bis diffère : ZSCORE (1–2 lignes par pas)
+3,57 M à 8 voies, 3,91 M à 32 ; ZRANGEBYSCORE (8 lignes par nœud, ~20 pour la plage) 1,27 M
+à 8, 1,23 M à 32. Occupation des MAB (`ls_alloc_mab_count`, `cmask=N`) : jamais ≥ 22, ≥ 20
+pendant 3 % des cycles sur ZADD et ZRANGEBYSCORE (rafales), 0 sur ZSCORE. Piste : un budget
+de lignes en vol plutôt qu'un nombre de voies (RUNTIME_ARCH §Moteur AMAC).
+
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
 8 octets + membre) : une entrée présente tout le long de l'itération sort au moins une fois,

@@ -520,6 +520,16 @@ pub fn addr(h: u32) -> usize {
     table().get(h)
 }
 
+/// Précharge l'objet de `h` (sa case doit être en cache) : sa première ligne et celle de
+/// son 48ᵉ octet. Sans lire la longueur (sur la ligne même qu'on précharge) : un objet
+/// de ≤ 48 o (en-tête compris) est couvert entier même à cheval sur deux lignes.
+#[inline]
+pub fn prefetch_obj(h: u32) {
+    let a = addr(h);
+    crate::prefetch::prefetch_l1(a as *const u8);
+    crate::prefetch::prefetch_l1((a + 47) as *const u8);
+}
+
 /// # Safety
 /// `h` vivante ; plus aucune structure ne la garde.
 pub unsafe fn free(h: u32) {
