@@ -1040,8 +1040,18 @@ la voie les lit (feuille de la borne de départ, seau de l'index de ZSCORE / ZAD
 chaîne, le meilleur nombre de voies de la phase 1 bis diffère : ZSCORE (1–2 lignes par pas)
 3,57 M à 8 voies, 3,91 M à 32 ; ZRANGEBYSCORE (8 lignes par nœud, ~20 pour la plage) 1,27 M
 à 8, 1,23 M à 32. Occupation des MAB (`ls_alloc_mab_count`, `cmask=N`) : jamais ≥ 22, ≥ 20
-pendant 3 % des cycles sur ZADD et ZRANGEBYSCORE (rafales), 0 sur ZSCORE. Piste : un budget
-de lignes en vol plutôt qu'un nombre de voies (RUNTIME_ARCH §Moteur AMAC).
+pendant 3 % des cycles sur ZADD et ZRANGEBYSCORE (rafales), 0 sur ZSCORE.
+
+**Budget de lignes en vol, essayé et retiré (même jour).** `amac_fields` jusqu'à 32 voies,
+chaque pas compte les lignes qu'il précharge (nœud de B+tree 8, index 2, case 1, objet 2 ;
+fin de chaîne comptée un tour de plus), une voie libre ne prend un élément que sous le
+budget (48 à 128 lignes). Perdant partout, 2 passages alternés : la boucle comptable seule,
+budget coupé et 16 voies, coûte déjà ZSCORE 3,92 → 3,57 M, ZADD 1,58 → 1,51,
+ZRANGEBYSCORE 1,28 → 1,26 (reprise immédiate d'une voie libre ou non) ; aucun budget ne
+rattrape (ZSCORE 3,53–3,62, ZRANGEBYSCORE 1,18–1,25). Le gain à espérer est petit
+(meilleur nombre fixe de voies par chaîne : +2 à 3 %) et la comptabilité par pas coûte
+~10 %. Reste possible : choisir le nombre de voies une fois par fenêtre d'après les
+chaînes qu'elle contient (plages : 8, index : 32), sans rien compter par pas.
 
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
