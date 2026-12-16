@@ -1166,6 +1166,24 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   0,88 → 0,93 ; sans ex-aequo inchangé (mêmes cycles et instructions).
   Le préfixe de membre rangé avec le score (+8 o/membre) est **refusé** : la mémoire
   prime.
+- **Coût selon le nombre de membres par score** (2026-12-16, 634e992, 10 M membres
+  `m:<i>`, ZADD nouveau score / chargement, M/s) : ~1 → 1,49 / 1,78 ; ~2 → 1,27 / 1,61 ;
+  ~10 → 1,09 / 1,42 ; ~100 → 0,82 / 1,11 ; ~1 000 → 0,69 / 1,06 ; 1 M → 0,52 / 0,79 ;
+  tous au même score → chargement 0,88. Coût en log₂(ex-aequo) : chaque comparaison =
+  case de poignée puis membre, deux accès dépendants ; les séparateurs du haut restent
+  en cache. File de priorité (presque tout à 0) : ZPOPMIN / ZRANGE 0 k sans
+  comparaison, ZSCORE / ZADD NX par l'index seul ; ZADD d'un nouveau, ZREM et
+  changement de priorité paient les ex-aequo. Valkey mesuré seulement à ~100 par score
+  (0,40).
+- **À faire plus tard (ex-aequo nombreux) :**
+  1. Mesurer Valkey en file de priorité (1 M membres à 0 : ZADD nouveau, ZREM, changement
+     de priorité), et avec des membres aléatoires (UUID) plutôt que `m:<i>`.
+  2. Octets du membre dans les **nœuds internes seulement** (clés normalisées, préfixe
+     B-tree) : les octets après le préfixe commun au nœud (bornes du nœud), comparés
+     en registre ; le membre n'est lu que s'ils sont égaux. Place : 25 → ~18 enfants
+     par nœud interne de 512 o, ~+0,4 o/membre (< 1 %), feuilles inchangées ; reste la
+     dichotomie dans la feuille (~5 comparaisons). Gain estimé +30 à 50 % sur les gros
+     ex-aequo, non mesuré. Préfixe dans les feuilles (+8 o/membre) : refusé.
 - Reste ouvert : débordement du préchargeur matériel (~1,6 ligne par nœud de 512 o),
   désynchronisation des voies sans coût pour les chaînes courtes.
 
