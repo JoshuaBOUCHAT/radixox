@@ -212,7 +212,10 @@ fn command(rng: &mut Rng, conn: usize) -> (Vec<u8>, Reply) {
                 10 => resp(&[b"ZRANGEBYSCORE", &zk, &lo, &hi, b"WITHSCORES", b"LIMIT", b"1", b"5"]),
                 11 => resp(&[b"ZRANGE", &zk, &hi, &lo, b"BYSCORE", b"REV"]),
                 12 => resp(&[b"ZMSCORE", &zk, &bm, &m]),
-                13 => resp(&[if rng.below(2) == 0 { b"ZPOPMIN" } else { b"ZPOPMAX" }, &zk, b"2"]),
+                13 => {
+                    let n = (1 + rng.below(20)).to_string().into_bytes();
+                    resp(&[if rng.below(2) == 0 { b"ZPOPMIN" } else { b"ZPOPMAX" }, &zk, &n])
+                }
                 14 => resp(&[b"ZREMRANGEBYSCORE", &zk, &lo, &hi]),
                 _ => {
                     // plages par rang (chaîne AMAC `ZProbe::Rank`) : positives, négatives,
@@ -220,7 +223,8 @@ fn command(rng: &mut Rng, conn: usize) -> (Vec<u8>, Reply) {
                     let r = rng.below(200).to_string().into_bytes();
                     let a = (rng.below(400) as i64 - 200).to_string().into_bytes();
                     let b = (rng.below(400) as i64 - 200).to_string().into_bytes();
-                    match rng.below(4) {
+                    match rng.below(5) {
+                        4 => resp(&[b"ZREMRANGEBYRANK", &zk, &a, &b]),
                         0 => resp(&[b"ZRANGE", &zk, &r, b"-1", b"WITHSCORES"]),
                         1 => resp(&[b"ZRANGE", &zk, &a, &b, b"WITHSCORES"]),
                         2 => resp(&[b"ZRANGE", &zk, &a, &b, b"REV"]),

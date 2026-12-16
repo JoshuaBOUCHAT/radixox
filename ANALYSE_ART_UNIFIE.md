@@ -1053,6 +1053,19 @@ rattrape (ZSCORE 3,53–3,62, ZRANGEBYSCORE 1,18–1,25). Le gain à espérer es
 ~10 %. Reste possible : choisir le nombre de voies une fois par fenêtre d'après les
 chaînes qu'elle contient (plages : 8, index : 32), sans rien compter par pas.
 
+**Autres commandes, essayées et non gardées (même jour).** ZCOUNT par score : les deux
+descentes en parallèle dans la voie (nœud commun préchargé une fois) suppriment presque
+toutes ses lectures DRAM (1,1–2,7 → 0,2–0,9/op) mais le débit baisse de 7 à 10 %, 4
+passages alternés (bornes au hasard 2,39 → 2,22 M ; `(x +inf` 2,97 → 2,75 M). Une commande
+courte en phase 2 ne rembourse pas sa chaîne ; ses deux descentes s'y recouvrent sans
+doute déjà dans le désordre du cœur (non vérifié). Non gardées pour la même raison, sans
+mesure probante : ZPOPMIN / ZPOPMAX (toujours la feuille d'une extrémité, chaude),
+ZREMRANGEBYSCORE / BYRANK (un mélange memtier ZADD + ZREMRANGEBYSCORE x x vide le ZSet ; sur
+le reste, −10 à −15 %). Sans chaîne par nature : BYLEX (chaque séparateur se compare par les
+octets de son membre : ~23 objets par nœud), ZRANDMEMBER et SPOP (rang tiré à l'exécution),
+listes (§14 : 0 à 5 défauts par commande). Règle : une chaîne se garde sur une mesure de
+débit, pas sur la baisse des lectures DRAM.
+
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
 8 octets + membre) : une entrée présente tout le long de l'itération sort au moins une fois,
