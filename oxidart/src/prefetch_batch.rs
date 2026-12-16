@@ -80,6 +80,12 @@ pub enum ZProbe {
     /// ZADD : vers l'entrée actuelle si le membre est là, sinon vers `(score, membre)`,
     /// puis (membre présent, score changé) vers sa nouvelle place.
     Add(f64),
+    /// ZADD NX : membre présent, rien ne bouge (chaîne arrêtée à l'objet) ; absent, comme
+    /// [`Add`](Self::Add).
+    AddNx(f64),
+    /// ZADD XX : membre absent, rien n'est inséré (chaîne arrêtée à l'index) ; présent,
+    /// comme [`Add`](Self::Add).
+    AddXx(f64),
     /// ZRANGE par rang (indices de Redis, négatifs depuis la fin) : descente par les
     /// comptes jusqu'à la feuille du premier rang rendu, puis les cases des poignées de
     /// la plage (au plus [`RANK_AHEAD`]) ; les octets des membres sont préchargés par
@@ -1454,7 +1460,11 @@ mod tests {
                             }
                         }
                     }
-                    19 => super::ZProbe::Add(2.0),
+                    19 => match rng.gen_range(0..3) {
+                        0 => super::ZProbe::Add(2.0),
+                        1 => super::ZProbe::AddNx(2.0),
+                        _ => super::ZProbe::AddXx(2.0),
+                    },
                     21 | 22 => super::ZProbe::Tree,
                     _ => super::ZProbe::Index,
                 };

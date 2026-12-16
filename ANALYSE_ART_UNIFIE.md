@@ -1066,6 +1066,29 @@ octets de son membre : ~23 objets par nœud), ZRANDMEMBER et SPOP (rang tiré à
 listes (§14 : 0 à 5 défauts par commande). Règle : une chaîne se garde sur une mesure de
 débit, pas sur la baisse des lectures DRAM.
 
+**ZSet de 10 M membres contre Valkey 9.2.1, et chaîne de ZADD arrêtée tôt (même jour).**
+Client maison (ZADD d'un membre, scores entiers dans 0..1e12, quasi sans ex-aequo), p64,
+48 connexions, serveurs sur le CPU 0, débit compté serveur, un passage : insertion de 0 à
+10 M 1,58 contre 0,67 M/s ; ZADD même score 2,10 contre 1,81 ; ZADD NX d'un membre présent
+1,77 contre 1,69 ; ZADD nouveau score 1,06 contre 0,47 ; mélange (ZADD, ZREM, ZSCORE,
+ZRANK, ZINCRBY, ZRANGEBYSCORE, ZCOUNT) 1,33 contre 0,63. RSS 552 contre 599 Mo. ZADD nouveau
+score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,9 ; mais
+« même score » 5,2 contre 0,9. Valkey 9.2 n'a plus de skiplist (arbre `fbtree`).
+- La phase 1 bis prenait 25 à 27 % des cycles même quand l'arbre ne bouge pas : la chaîne
+  de ZADD descendait toujours vers l'ancienne entrée (et vers la nouvelle place pour NX),
+  et `hint_field` ignorait NX / XX / INCR. Maintenant : même score → arrêt à l'objet ;
+  `ZProbe::AddNx` (présent → arrêt à l'objet), `AddXx` (absent → arrêt à l'index) ; INCR →
+  `Tree` (le nouveau score n'est connu qu'à l'exécution). 10 M membres, 2 passages
+  alternés : ZADD même score 1,87–2,01 → **2,99–3,16 M/s**, NX présent 1,76–1,79 →
+  **2,94–3,17**, nouveau score inchangé (1,11–1,21).
+- Fenêtre 16 / 32 / 64 sans effet sur les lectures DRAM de ZADD nouveau score (5,5/op) : ce
+  n'est pas l'éviction par le volume de la fenêtre (~320 Ko) ; THP en place sur les slabs.
+  Ces lectures n'ont pas de préchargement arrivé à temps : chaîne d'une quinzaine d'étapes
+  dépendantes (clé, en-tête, répertoires, seau, case, objet, ancien chemin, nouveau
+  chemin, feuille) pour un tour de voies proche de la latence DRAM. Piste : descendre le
+  nouveau chemin en parallèle de la recherche dans l'index (il ne dépend que du score de
+  la commande).
+
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
 8 octets + membre) : une entrée présente tout le long de l'itération sort au moins une fois,

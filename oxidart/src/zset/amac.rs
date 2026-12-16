@@ -88,8 +88,10 @@ pub(crate) fn step(
             let (_, h) = Index::candidate(*idx, f, i as usize).expect("candidat");
             if member(h) == field {
                 return match zp {
-                    ZProbe::Index | ZProbe::Rank { .. } | ZProbe::Score { .. } => FieldStep::Done,
-                    ZProbe::Tree | ZProbe::Add(_) => tree(field, score_of(h), *zidx, idx, zscore),
+                    ZProbe::Index | ZProbe::Rank { .. } | ZProbe::Score { .. } | ZProbe::AddNx(_) => FieldStep::Done,
+                    // même score : l'arbre ne bouge pas (`upsert` rend `Unchanged`)
+                    ZProbe::Add(f) | ZProbe::AddXx(f) if encode_score(f) == score_of(h) => FieldStep::Done,
+                    ZProbe::Tree | ZProbe::Add(_) | ZProbe::AddXx(_) => tree(field, score_of(h), *zidx, idx, zscore),
                 };
             }
             match Index::candidate(*idx, f, i as usize + 1) {
@@ -108,9 +110,9 @@ pub(crate) fn step(
             // ZADD d'un membre présent : sa nouvelle place, après l'ancienne (le retrait
             // puis l'insertion de `update` les lisent toutes les deux)
             match zp {
-                ZProbe::Add(f) if !f.is_nan() && encode_score(f) != *zscore => tree(field, encode_score(f), *zidx, idx, zscore),
+                ZProbe::Add(f) | ZProbe::AddXx(f) if !f.is_nan() && encode_score(f) != *zscore => tree(field, encode_score(f), *zidx, idx, zscore),
                 // feuille d'insertion (membre nouveau, ou nouvelle place)
-                ZProbe::Add(_) => FieldStep::ZTieLeaf,
+                ZProbe::Add(_) | ZProbe::AddNx(_) | ZProbe::AddXx(_) => FieldStep::ZTieLeaf,
                 _ => FieldStep::Done,
             }
         }
@@ -252,7 +254,7 @@ fn score_leaf(l: u32, s: u64, flags: u32, zscore: &mut u64) -> FieldStep {
 #[inline]
 fn absent(field: &[u8], zp: ZProbe, zidx: u32, idx: &mut u32, zscore: &mut u64) -> FieldStep {
     match zp {
-        ZProbe::Add(f) if !f.is_nan() => tree(field, encode_score(f), zidx, idx, zscore),
+        ZProbe::Add(f) | ZProbe::AddNx(f) if !f.is_nan() => tree(field, encode_score(f), zidx, idx, zscore),
         _ => FieldStep::Done,
     }
 }

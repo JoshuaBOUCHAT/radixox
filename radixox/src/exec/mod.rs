@@ -345,7 +345,17 @@ pub fn hint_field<'c>(cmd: &'c Cmd<'_>) -> Option<(&'c [u8], oxidart::ZProbe)> {
         Cmd::ZRank { member, .. } => Some((member, Tree)),
         Cmd::ZIncrBy { member, .. } => Some((member, Tree)),
         Cmd::ZRem { members, .. } => members.first().map(|m| (*m, Tree)),
-        Cmd::ZAdd { members, .. } => members.first().map(|&(s, m)| (m, Add(s))),
+        // INCR : nouveau score inconnu avant l'exécution, l'ancienne entrée seule ; NX / XX :
+        // la chaîne s'arrête dès que rien ne sera écrit
+        Cmd::ZAdd { members, flags, .. } => members.first().map(|&(s, m)| {
+            let p = match () {
+                _ if flags.incr => oxidart::ZProbe::Tree,
+                _ if flags.nx => oxidart::ZProbe::AddNx(s),
+                _ if flags.xx => oxidart::ZProbe::AddXx(s),
+                _ => Add(s),
+            };
+            (m, p)
+        }),
         Cmd::ZRange { range: radixox_lib::cmd::ZRangeBy::Rank(start, stop), rev, limit: None, .. } => {
             Some((&[][..], oxidart::ZProbe::Rank { start: *start, stop: *stop, rev: *rev }))
         }
