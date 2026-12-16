@@ -42,7 +42,10 @@ def region(addr):
 
 import subprocess
 exe_path = next(m[2] for m in maps if m[3].startswith("r-x") and m[2].endswith("/radixox"))
-load_base = next(m[0] for m in maps if m[2] == exe_path and m[3].startswith("r--"))
+# binaire sans libc : statique non-PIE (ET_EXEC), adresses absolues, pas de base
+with open(exe_path, "rb") as fh:
+    non_pie = int.from_bytes(fh.read(18)[16:18], "little") == 2
+load_base = 0 if non_pie else next(m[0] for m in maps if m[2] == exe_path and m[3].startswith("r--"))
 # adresses des prefetch*, mises en cache dans DIR (objdump du binaire entier est lent)
 import os
 cache = f"{d}/prefetch_ips"
@@ -116,7 +119,7 @@ if "--src" in args:
     for line in open(f"{d}/maps"):
         f = line.split()
         if len(f) > 5 and f[5] == exe[2] and int(f[2], 16) == 0:
-            base = int(f[0].split("-")[0], 16)
+            base = 0 if non_pie else int(f[0].split("-")[0], 16)
     ips = collections.Counter()
     for raw in gzip.open(f"{d}/samples.gz", "rt", errors="replace"):
         m = line_re.match(raw)
