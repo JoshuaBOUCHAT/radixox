@@ -1131,9 +1131,19 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   borne du slot et sorte du nœud suffisent, chaque lien étant vérifié jusqu'à la racine
   vivante. 10 M membres, paires ZREM + ZADD du même membre, 2 passages : 3 510–3 580 →
   3 130–3 280 cycles/commande, 1,47–1,49 → 1,63–1,65 M/s.
-- Reste ouvert : réduire les lignes par op (nœuds de 8 lignes, débordement du
-  préchargeur matériel), et la désynchronisation des voies sans coût pour les chaînes
-  courtes.
+- **Nœud interne en `repr(C)`, dans l'ordre d'une descente par score** : `n`, `sep_s`,
+  `child` dans les 5 premières lignes (308 o), puis `sep_h` (ex-aequo) et `count` (rangs,
+  écritures). Les chaînes par score (ZADD, ZINCRBY, ZREM, ZRANGEBYSCORE) préchargent
+  5 lignes par nœud interne (`prefetch_route`), les feuilles et la chaîne par rang
+  toujours 8. ZADD nouveau score, 10 M, 2 passages : préchargements 137 → 107/op, perdus
+  ~26 → ~20, lectures DRAM 4,7 → 4,0/op, cycles −3 à −5 % (débit 1,33–1,35 →
+  1,35–1,40 M/s) ; débordement du préchargeur matériel inchangé (14,5 lignes DRAM/op) ;
+  même score =. Avec 100 k scores distincts sur 10 M (ex-aequo nombreux) : ZADD nouveau
+  score 0,51–0,52 → 0,54, aucun recul ; ce cas est en soi 2,6 × plus lent (membres
+  comparés pour départager), piste à part.
+- Reste ouvert : débordement du préchargeur matériel (~1,6 ligne par nœud de 512 o),
+  désynchronisation des voies sans coût pour les chaînes courtes, ZADD à ex-aequo
+  nombreux.
 
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur

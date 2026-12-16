@@ -44,15 +44,23 @@ pub struct Leaf {
     handles: [u32; L],
 }
 
+/// Champs dans l'ordre d'une descente par score : `n`, `sep_s` et `child` tiennent dans
+/// les 5 premières lignes du nœud ([`prefetch_route`]) ; `sep_h` (ex-aequo) puis `count`
+/// (rangs, écritures de la phase 2) après.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Internal {
     /// Nombre d'enfants (≥ 1).
     n: u16,
     sep_s: [u64; I - 1],
-    sep_h: [u32; I - 1],
     child: [u32; I],
+    sep_h: [u32; I - 1],
     count: [u32; I],
 }
+
+/// Octets du nœud lus par une descente par score (en-tête de 8 o compris).
+const ROUTE_BYTES: usize = 8 + core::mem::offset_of!(Internal, child) + 4 * I;
+const _: () = assert!(ROUTE_BYTES <= 5 * 64);
 
 const LEAF: u8 = 0;
 const INTERNAL: u8 = 1;
@@ -205,6 +213,17 @@ fn free_node(i: u32) {
 /// Bitmap de présence de la slab (vue T0 de la save).
 pub(crate) fn slab_occupancy(buf: &mut Vec<u64>) {
     slab().copy_occupancy(buf);
+}
+
+/// Préchargement de ce que lit une descente par score dans un nœud interne : `n`,
+/// `sep_s`, `child` (5 lignes sur 8). Les ex-aequo lisent aussi `sep_h`, hors de ces
+/// lignes.
+#[inline]
+pub fn prefetch_route(i: u32) {
+    let p = slab().slot_ptr(i) as *const u8;
+    for off in [0, 64, 128, 192, 256] {
+        radixox_lib::prefetch::prefetch_l1(unsafe { p.add(off) });
+    }
 }
 
 /// Préchargement d'un nœud (chaînes AMAC, plages).
@@ -841,13 +860,14 @@ impl BTree {
     }
 
     /// Chaînes AMAC : enfant du nœud interne `i` vers lequel descend la clé `(s, ·)`
-    /// (`cmp(h)` = la clé comparée à l'entrée de poignée `h`, à score égal), préchargé.
+    /// (`cmp(h)` = la clé comparée à l'entrée de poignée `h`, à score égal), préchargé :
+    /// entier si c'est une feuille (`leaf`), sinon les lignes d'une descente.
     #[inline]
-    pub fn child_toward(i: u32, s: u64, cmp: impl FnMut(u32) -> Ordering) -> u32 {
+    pub fn child_toward(i: u32, s: u64, leaf: bool, cmp: impl FnMut(u32) -> Ordering) -> u32 {
         let node = internal(i);
         let ci = search(&node.sep_s, &node.sep_h, node.n as usize - 1, s, true, cmp);
         let c = node.child[ci];
-        prefetch(c);
+        if leaf { prefetch(c) } else { prefetch_route(c) }
         c
     }
 

@@ -107,7 +107,7 @@ pub(crate) fn step(
             }
         }
         FieldStep::ZTree { left } => {
-            *idx = BTree::child_toward(*idx, *zscore, |h| field.cmp(member(h)));
+            *idx = BTree::child_toward(*idx, *zscore, left == 1, |h| field.cmp(member(h)));
             if left > 1 {
                 return FieldStep::ZTree { left: left - 1 };
             }
@@ -147,7 +147,7 @@ pub(crate) fn step(
         }
         FieldStep::ZScore { left } => {
             let o = if *zidx & AFTER_EQUAL != 0 { Ordering::Greater } else { Ordering::Less };
-            *idx = BTree::child_toward(*idx, *fh, |_| o);
+            *idx = BTree::child_toward(*idx, *fh, left == 1, |_| o);
             if left > 1 { FieldStep::ZScore { left: left - 1 } } else { FieldStep::ZScoreLeaf }
         }
         // feuille déjà en cache : ses cases tout de suite
@@ -231,7 +231,7 @@ fn score_start(tree: BTree, s: u64, after_equal: bool, rev: bool, offset: u32, c
     *fh = s;
     *zidx = u32::from(after_equal) | u32::from(rev) << 1 | u32::from(cnt.min(RANK_AHEAD as u8)) << 2 | offset.min(0xFF_FFFF) << 8;
     *idx = tree.root();
-    btree::prefetch(*idx);
+    if tree.height() == 0 { btree::prefetch(*idx) } else { btree::prefetch_route(*idx) }
     match tree.height() {
         0 => FieldStep::ZScoreLeaf,
         h => FieldStep::ZScore { left: h },
@@ -279,7 +279,9 @@ fn tree(_field: &[u8], score: u64, zidx: u32, idx: &mut u32, zscore: &mut u64) -
     }
     *zscore = score;
     *idx = z.tree.root();
-    btree::prefetch(*idx);
+    if z.tree.height() > 0 {
+        btree::prefetch_route(*idx);
+    }
     match z.tree.height() {
         0 => FieldStep::Done,
         h => FieldStep::ZTree { left: h },
