@@ -82,7 +82,7 @@ pub mod lcommand;
 pub mod list;
 mod prefetch_batch;
 pub use valart::ValCompaction;
-pub use prefetch_batch::{AmacStats, Hint, PREFETCH_BATCH, RANK_AHEAD, ZProbe};
+pub use prefetch_batch::{AmacStats, Hint, PREFETCH_BATCH, RANK_AHEAD, ZProbe, ZTouch};
 mod load;
 pub(crate) mod node;
 pub mod save;

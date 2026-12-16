@@ -289,6 +289,52 @@ fn key_cmp(tie: &impl Tie, h: u32, e: u32) -> Ordering {
     if h == e { Ordering::Equal } else { tie.tie(h, e) }
 }
 
+/// Doigts posés par la chaîne AMAC de la commande en cours (`[feuille de l'entrée,
+/// feuille d'insertion]`, `NONE` : aucun) ; pris par la première écriture du B+tree.
+/// Simples indices : tout est revérifié avant usage (voir [`BTree::locate_finger`]).
+static mut FINGER: [u32; 2] = [NONE; 2];
+
+/// Pose les doigts de la commande suivante ; `NONE` partout pour les retirer.
+pub fn set_finger(entry: u32, place: u32) {
+    unsafe { FINGER = [entry, place] }
+}
+
+/// Doigts acceptés (entrée, place), pour les tests.
+#[cfg(test)]
+static mut FINGER_HITS: [u32; 2] = [0; 2];
+
+fn take_finger() -> [u32; 2] {
+    unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(FINGER), [NONE; 2]) }
+}
+
+/// Le nœud `i` est-il une feuille vivante de la slab ?
+#[inline]
+fn is_live(i: u32, kind: u8) -> bool {
+    slab().get(i).is_some_and(|n| n.kind == kind)
+}
+
+/// Rang de l'enfant `c` dans le nœud interne `p` (comparaison sans branche).
+#[inline(always)]
+fn child_index(p: &Internal, c: u32) -> Option<usize> {
+    let mut m = 0u32;
+    for (i, &x) in p.child.iter().enumerate() {
+        m |= ((x == c) as u32) << i;
+    }
+    let m = m & ((1u32 << p.n) - 1);
+    (m != 0).then(|| m.trailing_zeros() as usize)
+}
+
+/// Rang de la poignée `h` dans la feuille (comparaison sans branche).
+#[inline(always)]
+fn handle_pos(lf: &Leaf, h: u32) -> Option<usize> {
+    let mut m = 0u64;
+    for (i, &x) in lf.handles.iter().enumerate() {
+        m |= ((x == h) as u64) << i;
+    }
+    let m = m & ((1u64 << lf.n) - 1);
+    (m != 0).then(|| m.trailing_zeros() as usize)
+}
+
 /// Rang de l'entrée `(s, h)` dans la feuille, par égalité de poignée dans la plage des
 /// scores égaux : aucun membre lu (départager par `tie` coûtait deux défauts de cache par
 /// entrée de même score, la case de la poignée puis l'objet).
@@ -513,6 +559,89 @@ impl BTree {
         self.locate(s, h, tie, &mut [(NONE, 0); MAX_H], &mut None)
     }
 
+    /// Pile de la racine jusqu'à la feuille `l` par les parents, et le séparateur égal à
+    /// `(s, h)` s'il y en a un : faux si `l` n'est pas, `height` niveaux sous la racine,
+    /// une feuille de cet arbre (libérée, déplacée, ou d'un autre arbre).
+    fn path_up(&self, l: u32, key: (u64, u32), path: &mut [(u32, usize); MAX_H], sep: &mut Option<(u32, usize)>) -> bool {
+        let mut c = l;
+        for d in (0..self.height as usize).rev() {
+            let p = parent(c);
+            if !is_live(p, INTERNAL) {
+                return false;
+            }
+            let node = internal(p);
+            let Some(ci) = child_index(node, c) else { return false };
+            if ci > 0 && node.sep_s[ci - 1] == key.0 && node.sep_h[ci - 1] == key.1 {
+                *sep = Some((p, ci - 1));
+            }
+            path[d] = (p, ci);
+            c = p;
+        }
+        c == self.root
+    }
+
+    /// [`Self::locate`] depuis la feuille `l` donnée par la chaîne AMAC : l'entrée y est
+    /// cherchée par sa poignée, la pile reconstruite par les parents. `None` si `l` ne la
+    /// tient plus (déplacée par une commande plus tôt dans la fenêtre).
+    fn locate_finger(&self, l: u32, s: u64, h: u32, path: &mut [(u32, usize); MAX_H], sep: &mut Option<(u32, usize)>) -> Option<Cursor> {
+        if l == NONE || !is_live(l, LEAF) {
+            return None;
+        }
+        let lf = leaf(l);
+        let pos = handle_pos(lf, h).filter(|&p| lf.scores[p] == s)?;
+        let ok = self.path_up(l, (s, h), path, sep);
+        #[cfg(test)]
+        unsafe {
+            FINGER_HITS[0] += ok as u32;
+        }
+        ok.then_some(Cursor { leaf: l, pos: pos as u16 })
+    }
+
+    /// Insertion dans la feuille `l` donnée par la chaîne AMAC, si la clé y tombe
+    /// strictement entre deux entrées (elle ne peut alors aller nulle part ailleurs) et
+    /// qu'il y reste une place ; faux sinon (rien de modifié).
+    fn insert_finger(&mut self, l: u32, s: u64, h: u32, tie: &impl Tie) -> bool {
+        if l == NONE || self.root == NONE || !is_live(l, LEAF) {
+            return false;
+        }
+        let lf = leaf(l);
+        let n = lf.n as usize;
+        if n >= L {
+            return false;
+        }
+        let pos = search(&lf.scores, &lf.handles, n, s, false, |e| key_cmp(tie, h, e));
+        if pos == 0 || pos >= n {
+            return false;
+        }
+        let mut path = [(NONE, 0usize); MAX_H];
+        if !self.path_up(l, (s, h), &mut path, &mut None) {
+            return false;
+        }
+        for &(p, ci) in &path[..self.height as usize] {
+            internal(p).count[ci] += 1;
+        }
+        #[cfg(test)]
+        unsafe {
+            FINGER_HITS[1] += 1;
+        }
+        self.len += 1;
+        let lf = leaf_mut(l);
+        lf.scores.copy_within(pos..n, pos + 1);
+        lf.handles.copy_within(pos..n, pos + 1);
+        lf.scores[pos] = s;
+        lf.handles[pos] = h;
+        lf.n += 1;
+        true
+    }
+
+    /// [`Self::insert`], par le doigt de la chaîne AMAC s'il est posé et vaut encore.
+    pub fn insert_fingered(&mut self, s: u64, h: u32, tie: &impl Tie) {
+        let [_, place] = take_finger();
+        if !self.insert_finger(place, s, h, tie) {
+            self.insert(s, h, tie);
+        }
+    }
+
     /// Retire `(s, h)` ; faux si absente.
     pub fn remove(&mut self, s: u64, h: u32, tie: &impl Tie) -> bool {
         let mut path = [(NONE, 0usize); MAX_H];
@@ -640,9 +769,17 @@ impl BTree {
     /// Change le score de `(old, h)` en `new` sur place si l'ordre de la feuille le
     /// permet (aucun compte ne bouge), sinon retire puis insère. Faux si absente.
     pub fn update(&mut self, old: u64, h: u32, new: u64, tie: &impl Tie) -> bool {
+        let [entry, place] = take_finger();
         let mut path = [(NONE, 0usize); MAX_H];
         let mut sep = None;
-        let Some(c) = self.locate(old, h, tie, &mut path, &mut sep) else { return false };
+        let c = match self.locate_finger(entry, old, h, &mut path, &mut sep) {
+            Some(c) => c,
+            None => {
+                sep = None;
+                let Some(c) = self.locate(old, h, tie, &mut path, &mut sep) else { return false };
+                c
+            }
+        };
         let lf = leaf_mut(c.leaf);
         let (pos, n) = (c.pos as usize, lf.n as usize);
         let key = (new, h);
@@ -656,7 +793,9 @@ impl BTree {
             lf.scores[pos] = new;
         } else {
             self.remove_at(c, &path, sep);
-            self.insert(new, h, tie);
+            if !self.insert_finger(place, new, h, tie) {
+                self.insert(new, h, tie);
+            }
         }
         true
     }
@@ -1339,6 +1478,84 @@ mod tests {
             assert!(t.is_empty());
             t.verify(&tie).unwrap();
             t.free_all();
+        }
+    }
+
+    /// Doigts de la chaîne AMAC (`set_finger`) : justes, d'une autre feuille de l'arbre,
+    /// d'un autre arbre, périmés (feuilles libérées depuis) ; `update` et
+    /// `insert_fingered` doivent toujours donner le même arbre qu'une descente.
+    #[test]
+    fn fingers_against_btreeset() {
+        let tie = tie();
+        for (seed, scores) in [(21u64, 1u64 << 40), (22, 8), (23, 1)] {
+            let mut rng = Rng(0xA076_1D64_78BD_642F ^ seed);
+            let (mut t, mut other) = (BTree::new(), BTree::new());
+            let mut model = BTreeSet::new();
+            let mut live: Vec<(u32, u64)> = Vec::new();
+            // feuilles vues (certaines libérées depuis, d'autres réutilisées)
+            let mut seen: Vec<u32> = Vec::new();
+            let mut next_h = 0u32;
+            DEAD.with(|d| d.borrow_mut().clear());
+            for _ in 0..3000 {
+                other.insert(rng.below(scores), 1 << 30 | next_h, &tie);
+                next_h += 1;
+            }
+            let mut finger = |t: &BTree, rng: &mut Rng, seen: &[u32], right: Option<u32>| -> u32 {
+                match rng.below(6) {
+                    0 | 1 | 2 => right.unwrap_or(NONE),
+                    3 if !t.is_empty() => t.select(rng.below(t.len() as u64) as u32).unwrap().leaf,
+                    4 => other.select(rng.below(other.len() as u64) as u32).unwrap().leaf,
+                    _ if !seen.is_empty() => seen[rng.below(seen.len() as u64) as usize],
+                    _ => NONE,
+                }
+            };
+            for step in 0..40_000 {
+                let op = rng.below(10);
+                if live.is_empty() || op < 5 {
+                    let s = rng.below(scores);
+                    let h = next_h;
+                    next_h += 1;
+                    let right = t.lower_bound_key(s, |e| key_cmp(&tie, h, e)).1.map(|c| c.leaf);
+                    let f = finger(&t, &mut rng, &seen, right);
+                    set_finger(NONE, f);
+                    t.insert_fingered(s, h, &tie);
+                    model.insert(model_key((s, h)));
+                    live.push((h, s));
+                } else if op < 7 {
+                    let i = rng.below(live.len() as u64) as usize;
+                    let (h, s) = live.swap_remove(i);
+                    if let Some(c) = t.find(s, h, &tie) {
+                        seen.push(c.leaf);
+                    }
+                    assert!(t.remove(s, h, &tie));
+                    assert!(model.remove(&model_key((s, h))));
+                    DEAD.with(|d| d.borrow_mut().insert(h));
+                } else {
+                    let i = rng.below(live.len() as u64) as usize;
+                    let (h, s) = live[i];
+                    let ns = if rng.below(2) == 0 { s.wrapping_add(1) % scores.max(2) } else { rng.below(scores) };
+                    let at = t.find(s, h, &tie).map(|c| c.leaf);
+                    let entry = finger(&t, &mut rng, &seen, at);
+                    let right = t.lower_bound_key(ns, |e| key_cmp(&tie, h, e)).1.map(|c| c.leaf);
+                    let place = finger(&t, &mut rng, &seen, right);
+                    set_finger(entry, place);
+                    assert!(t.update(s, h, ns, &tie));
+                    model.remove(&model_key((s, h)));
+                    model.insert(model_key((ns, h)));
+                    live[i].1 = ns;
+                }
+                if step % 499 == 0 {
+                    check(&t, &model);
+                }
+            }
+            check(&t, &model);
+            set_finger(NONE, NONE);
+            let [entry, place] = unsafe { FINGER_HITS };
+            std::println!("doigts acceptés : entrée {entry}, place {place}");
+            assert!(entry > 1000 && place > 1000, "chemin des doigts trop peu exercé : {entry} / {place}");
+            unsafe { FINGER_HITS = [0; 2] };
+            t.free_all();
+            other.free_all();
         }
     }
 

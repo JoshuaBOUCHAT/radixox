@@ -298,7 +298,7 @@ impl ZLarge {
         }
         let Some(s) = f(None) else { return Some(Added::Unchanged) };
         let h = new_member(s, m)?;
-        self.tree.insert(s, h, &tie);
+        self.tree.insert_fingered(s, h, &tie);
         self.index.insert(hm, h, rehash);
         Some(Added::New)
     }

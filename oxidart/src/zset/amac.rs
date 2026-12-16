@@ -21,7 +21,7 @@ use super::btree::{self, BTree};
 use super::index::{self, Index};
 use super::large::{member, member_hash, score_of};
 use super::{ZSet, encode_score};
-use crate::prefetch_batch::{FieldStep, RANK_AHEAD, ZProbe};
+use crate::prefetch_batch::{FieldStep, RANK_AHEAD, ZProbe, ZTouch};
 use crate::value::zset_ref;
 
 /// Un pas de la chaîne de la voie : `idx` = nœud courant (en-tête, index ou B+tree),
@@ -36,6 +36,7 @@ pub(crate) fn step(
     fh: &mut u64,
     zidx: &mut u32,
     zscore: &mut u64,
+    t: &mut ZTouch,
 ) -> FieldStep {
     match s {
         FieldStep::ZHead => match zset_ref(*idx) {
@@ -91,7 +92,10 @@ pub(crate) fn step(
                     ZProbe::Index | ZProbe::Rank { .. } | ZProbe::Score { .. } | ZProbe::AddNx(_) => FieldStep::Done,
                     // même score : l'arbre ne bouge pas (`upsert` rend `Unchanged`)
                     ZProbe::Add(f) | ZProbe::AddXx(f) if encode_score(f) == score_of(h) => FieldStep::Done,
-                    ZProbe::Tree | ZProbe::Add(_) | ZProbe::AddXx(_) => tree(field, score_of(h), *zidx, idx, zscore),
+                    ZProbe::Tree | ZProbe::Add(_) | ZProbe::AddXx(_) => {
+                        t.0[0] = ZTouch::PENDING;
+                        tree(field, score_of(h), *zidx, idx, zscore)
+                    }
                 };
             }
             match Index::candidate(*idx, f, i as usize + 1) {
@@ -106,6 +110,13 @@ pub(crate) fn step(
             *idx = BTree::child_toward(*idx, *zscore, |h| field.cmp(member(h)));
             if left > 1 {
                 return FieldStep::ZTree { left: left - 1 };
+            }
+            // `*idx` : la feuille, de l'entrée (descente partie de l'objet) ou de la place
+            // d'insertion
+            if t.0[0] == ZTouch::PENDING {
+                t.0[0] = *idx;
+            } else {
+                t.0[1] = *idx;
             }
             // ZADD d'un membre présent : sa nouvelle place, après l'ancienne (le retrait
             // puis l'insertion de `update` les lisent toutes les deux)

@@ -1094,6 +1094,42 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   1,20–1,22, mélange =. La longueur de la chaîne n'est pas ce qui limite ZADD ; reste à
   expliquer les lectures DRAM de la phase 2 (`locate`, retrait, insertion).
 
+**Pourquoi ZADD nouveau score coûtait si cher, et doigts du B+tree (même jour).**
+- Le L1 du 7600X tient **~22 défauts en vol ; un préchargement logiciel au-delà est
+  abandonné**, sans file d'attente (micro-test, rafales de N lignes aléatoires puis
+  lecture : 0,9 % perdus à 20, 16 % à 24, 33 % à 32, 62 % à 64). Sur ZADD nouveau score,
+  ~23 des ~120 préchargements par op n'aboutissent pas ; les lectures DRAM de la chaîne
+  (~4/op) attendent la latence entière (médiane 482 cycles) : préchargement perdu, pas en
+  retard. Les voies avancent en phase (même forme de chaîne, départ commun) : les tours
+  du B+tree (8 lignes par nœud) font des pics au-dessus de 22 alors que l'occupation
+  moyenne des MAB reste ~6. Le nombre de voies ne change rien (8 / 16 / 24 : même
+  débit) : le débit de lignes émises dépend de la vitesse des pas, pas des voies.
+- Le préchargeur matériel du L1 ajoute ~1,6 ligne DRAM inutile par nœud de 512 o lu
+  (voisin), quel que soit l'ordre de lecture des lignes (micro-test) : ~15 lignes DRAM/op
+  sur ZADD nouveau score, autant que les préchargements logiciels.
+- La phase 2 redescendait deux fois le B+tree (`locate` de l'ancienne entrée, `insert`
+  de la nouvelle) : ~21 % des cycles, ~40 % des mauvaises prédictions.
+- **Retenu : doigts.** La chaîne note la feuille de l'entrée et celle de la place
+  d'insertion (`ZTouch`, par frame, écrit seulement pour une chaîne descendue dans le
+  B+tree) ; l'exécution les recharge deux commandes avant, puis les pose comme doigts
+  (`btree::set_finger`). `update` cherche la poignée dans la feuille (score égal), refait
+  la pile par les parents en vérifiant chaque lien jusqu'à la racine de cet arbre
+  (feuille libérée, déplacée, d'un arbre décroché : refus) ; l'insertion n'est faite sur
+  place que si la clé tombe strictement entre deux entrées d'une feuille non pleine.
+  Sinon, descente normale. Test `fingers_against_btreeset` (doigts justes, d'une autre
+  feuille, d'un autre arbre, périmés). 10 M membres, 2 passages : ZADD nouveau score
+  1,19–1,21 → **1,37–1,43 M/s** (Valkey 0,47), chargement 1,59–1,67 → 1,76–1,81,
+  mélange 1,30–1,37 → 1,38–1,49, même score et NX =. 1 M : ZADD 1,57 → 1,74 ; ZSCORE,
+  ZRANGEBYSCORE, HGET, SISMEMBER, GET entre −1 et +2 %.
+- Essayés et retirés : niveaux du haut du B+tree lus sur place dans la chaîne (+3 %
+  seul, −4 % avec les doigts, −2 à −4 % à 1 M) ; départ des voies décalé d'un tour
+  (désynchronise les pics : lectures DRAM de la chaîne 3,7 → 2,4/op, ZADD +3 %, mais
+  ZSCORE −5 %) ; recharger aussi seau de l'index et objet (ZSCORE −1 à −3 %) ; ordre
+  des préchargements d'un nœud (décroissant : −4 %).
+- Reste ouvert : réduire les lignes par op (nœuds de 8 lignes, débordement du
+  préchargeur matériel), et la désynchronisation des voies sans coût pour les chaînes
+  courtes.
+
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
 8 octets + membre) : une entrée présente tout le long de l'itération sort au moins une fois,

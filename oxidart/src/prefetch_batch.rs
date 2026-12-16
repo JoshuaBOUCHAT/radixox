@@ -68,6 +68,48 @@ fn tree_bit(tag: Tag) -> u64 {
     if matches!(tag, Tag::Hash | Tag::Set | Tag::ZSet) { TREE } else { 0 }
 }
 
+/// Feuilles du B+tree d'un ZSet trouvées par la chaîne de la phase 1 bis : celle de
+/// l'entrée du membre, celle de la place d'insertion (≥ [`ZTouch::PENDING`] : aucune).
+/// Rechargées en L1 deux commandes avant l'exécution (la fenêtre les a chassées de la L1
+/// entre-temps), puis posées comme doigts du B+tree ([`ZTouch::set_finger`]) : la
+/// redescente de `update` / `insert` est évitée (ANALYSE_ART_UNIFIE.md §13).
+#[derive(Clone, Copy, Debug)]
+pub struct ZTouch(pub [u32; 2]);
+
+impl ZTouch {
+    pub const NONE: Self = Self([u32::MAX; 2]);
+    /// Descente vers l'entrée en cours (feuille pas encore atteinte).
+    pub(crate) const PENDING: u32 = u32::MAX - 1;
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<u32> {
+        Some(self.0[i]).filter(|&x| x < Self::PENDING)
+    }
+
+    /// Une feuille au moins (chaîne descendue dans le B+tree).
+    #[inline]
+    pub fn has_leaf(&self) -> bool {
+        self.get(0).is_some() || self.get(1).is_some()
+    }
+
+    #[inline]
+    pub fn prefetch(&self) {
+        for i in [0, 1] {
+            if let Some(l) = self.get(i) {
+                crate::zset::btree::prefetch(l);
+            }
+        }
+    }
+
+    /// Pose les feuilles comme doigts de la commande qu'on va exécuter (revérifiés par
+    /// le B+tree) ; [`ZTouch::NONE`] pour les retirer.
+    #[inline]
+    pub fn set_finger(&self) {
+        let none = u32::MAX;
+        crate::zset::btree::set_finger(self.get(0).unwrap_or(none), self.get(1).unwrap_or(none));
+    }
+}
+
 /// Ce que la phase 1 bis précharge dans un ZSet après l'index (ANALYSE_ART_UNIFIE.md
 /// §13.6). Sans effet pour un Hash ou un Set.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -576,7 +618,15 @@ impl OxidArt {
     /// la boucle ne paie rien pour les commandes sans champ. Petit bloc : rien
     /// (mesuré perdant, l'exécution superpose déjà ses défauts).
     pub fn amac_fields(&self, items: &[(Hint, &[u8], ZProbe)], lanes: usize) {
+        let mut touch = [ZTouch::NONE; PREFETCH_BATCH];
+        self.amac_fields_touch(items, lanes, &mut touch);
+    }
+
+    /// [`amac_fields`](Self::amac_fields), et les lignes de chaque ZSet à recharger
+    /// avant l'exécution ([`ZTouch`], `touch[i]` pour `items[i]`).
+    pub fn amac_fields_touch(&self, items: &[(Hint, &[u8], ZProbe)], lanes: usize, touch: &mut [ZTouch]) {
         let n = items.len();
+        assert!(touch.len() >= n);
         if n == 0 {
             return;
         }
@@ -620,7 +670,7 @@ impl OxidArt {
                             FieldStep::Tree { set, depth, ovf }
                         }
                     }
-                    z => crate::zset::amac::step(z, field, zp, &mut idx[s], &mut fh[s], &mut zidx[s], &mut zscore[s]),
+                    z => crate::zset::amac::step(z, field, zp, &mut idx[s], &mut fh[s], &mut zidx[s], &mut zscore[s], &mut touch[item_of[s]]),
                 };
                 if matches!(step[s], FieldStep::Done) && !issue(s, &mut issued, &mut item_of, &mut step) {
                     active -= 1;

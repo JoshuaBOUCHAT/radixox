@@ -16,6 +16,7 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::mem::MaybeUninit;
 
 use oxidart::OxidArt;
 use radixox_lib::cmd::{Cmd, Parse};
@@ -379,6 +380,11 @@ struct Amac<'f> {
     hints: [oxidart::Hint; B],
     /// Fin de la série en cours (en frames) : fenêtre d'oxidart ouverte avant.
     run_end: usize,
+    /// Par frame : feuilles du B+tree trouvées par la chaîne d'un ZSet (rechargées avant
+    /// l'exécution, doigts du B+tree) ; écrites seulement pour les frames de `touched`.
+    touch: [MaybeUninit<oxidart::ZTouch>; B],
+    /// bit i : `touch[i]` écrit.
+    touched: u64,
 }
 
 impl<'f> Amac<'f> {
@@ -392,6 +398,8 @@ impl<'f> Amac<'f> {
             fields_in: 0,
             in_run: 0,
             hints: [oxidart::Hint::NONE; B],
+            touch: [MaybeUninit::uninit(); B],
+            touched: 0,
             run_end: 0,
         };
         if !enabled {
@@ -468,10 +476,11 @@ impl<'f> Amac<'f> {
 
     /// Phase 1 bis : les champs de Hash / membres de Set de la série `k..run_end`, dans
     /// un trie valart.
-    fn descend_fields(&self, art: &mut OxidArt, k: usize, lanes: usize) {
+    fn descend_fields(&mut self, art: &mut OxidArt, k: usize, lanes: usize) {
         let mut items: [(oxidart::Hint, &[u8], oxidart::ZProbe); B] =
             [(oxidart::Hint::NONE, &[], oxidart::ZProbe::Index); B];
         let mut m = 0;
+        let mut at = [0u8; B];
         for j in k..self.run_end {
             let first = self.start[j] as usize;
             if let Some((p, n, z)) = self.field[first]
@@ -480,10 +489,26 @@ impl<'f> Amac<'f> {
                 // SAFETY: les frames de la série (k..run_end) ne sont pas encore
                 // consommées ; leurs champs vivent dans leur `Cmd`.
                 items[m] = (self.hints[first], unsafe { core::slice::from_raw_parts(p, n) }, z);
+                at[m] = j as u8;
                 m += 1;
             }
         }
-        art.amac_fields(&items[..m], lanes);
+        let mut touch = [oxidart::ZTouch::NONE; B];
+        art.amac_fields_touch(&items[..m], lanes, &mut touch);
+        for i in 0..m {
+            if touch[i].has_leaf() {
+                let j = at[i] as usize;
+                self.touch[j] = MaybeUninit::new(touch[i]);
+                self.touched |= 1 << j;
+            }
+        }
+    }
+
+    /// Feuilles du B+tree trouvées par la chaîne de la frame `k`, s'il y en a.
+    #[inline]
+    fn touch(&self, k: usize) -> Option<oxidart::ZTouch> {
+        // SAFETY: bit posé ⇒ écrit par `descend_fields`.
+        (self.touched >> k & 1 != 0).then(|| unsafe { self.touch[k].assume_init() })
     }
 
     /// Préchargement en avance sur l'exécution (PF1 : nœud, PF2 : valeur), sur la
@@ -495,6 +520,9 @@ impl<'f> Amac<'f> {
         }
         if pf >= 2 && k + 2 < self.run_end {
             art.prefetch_hint_value(self.hints[self.start[k + 2] as usize]);
+            if let Some(t) = self.touch(k + 2) {
+                t.prefetch();
+            }
         }
     }
 }
@@ -593,7 +621,14 @@ impl Exec<'_> {
         let range = matches!(cmd, Cmd::LRange { .. } | Cmd::ZRange { .. });
         let before = o.out.len();
         let ((), tail) = crate::exec::with_big_tail(|| {
-            crate::exec::execute_hinted(cmd, self.art, &amac.flat[amac.span(k)], &amac.hints[amac.span(k)], &mut o.out)
+            let touch = amac.touch(k);
+            if let Some(t) = touch {
+                t.set_finger();
+            }
+            crate::exec::execute_hinted(cmd, self.art, &amac.flat[amac.span(k)], &amac.hints[amac.span(k)], &mut o.out);
+            if touch.is_some() {
+                oxidart::ZTouch::NONE.set_finger();
+            }
         });
         if range && park_deferred_range(o, slot, before, end, out) {
             return;
