@@ -107,43 +107,42 @@ pub(crate) fn step(
             }
         }
         FieldStep::ZTree { left } => {
-            *idx = BTree::child_toward(*idx, *zscore, left == 1, |h| field.cmp(member(h)));
-            if left > 1 {
-                return FieldStep::ZTree { left: left - 1 };
+            let (lt, le) = BTree::sep_score_counts(*idx, *zscore);
+            if lt != le {
+                return tie_start(*idx, false, lt, le, left);
             }
-            // `*idx` : la feuille, de l'entrée (descente partie de l'objet) ou de la place
-            // d'insertion
-            if t.0[0] == ZTouch::PENDING {
-                t.0[0] = *idx;
-            } else {
-                t.0[1] = *idx;
-            }
-            // ZADD d'un membre présent : sa nouvelle place, après l'ancienne (le retrait
-            // puis l'insertion de `update` les lisent toutes les deux)
-            match zp {
-                ZProbe::Add(f) | ZProbe::AddXx(f) if !f.is_nan() && encode_score(f) != *zscore => tree(field, encode_score(f), *zidx, idx, zscore),
-                // feuille d'insertion (membre nouveau, ou nouvelle place)
-                ZProbe::Add(_) | ZProbe::AddNx(_) | ZProbe::AddXx(_) => FieldStep::ZTieLeaf,
-                _ => FieldStep::Done,
-            }
+            *idx = BTree::child_pf(*idx, lt, left == 1);
+            after_child(left, field, zp, idx, *zidx, zscore, t)
         }
         FieldStep::ZTieLeaf => {
             let (lt, le) = BTree::leaf_score_counts(*idx, *zscore);
-            // au plus 8 ex-aequo (l'insertion les départage par dichotomie)
-            let hi = le.min(lt + 8);
-            if lt == hi {
-                return FieldStep::Done;
-            }
-            for &h in &BTree::leaf_handles(*idx)[lt..hi] {
-                handle::prefetch_slot(h);
-            }
-            FieldStep::ZTieObj { lo: lt as u8, hi: hi as u8 }
+            if lt == le { FieldStep::Done } else { tie_start(*idx, true, lt, le, 0) }
         }
-        FieldStep::ZTieObj { lo, hi } => {
-            for &h in &BTree::leaf_handles(*idx)[lo as usize..hi as usize] {
-                handle::prefetch_obj(h);
+        FieldStep::ZTieSlot { left, lo, hi } => {
+            let mut piv = [0; btree::TIE_K];
+            let k = btree::tie_pivots(lo as usize, hi as usize, &mut piv);
+            for &j in &piv[..k] {
+                handle::prefetch_obj(BTree::tie_handle(*idx, left == 0, j));
             }
-            FieldStep::Done
+            FieldStep::ZTieCmp { left, lo, hi }
+        }
+        FieldStep::ZTieCmp { left, lo, hi } => {
+            let leaf = left == 0;
+            let mut piv = [0; btree::TIE_K];
+            let k = btree::tie_pivots(lo as usize, hi as usize, &mut piv);
+            // même prédicat que `btree::search` : interne `upper`, feuille d'insertion non
+            let pred = |j: usize| {
+                let o = field.cmp(member(BTree::tie_handle(*idx, leaf, j)));
+                if leaf { o == Ordering::Greater } else { o != Ordering::Less }
+            };
+            match btree::tie_narrow(lo as usize, hi as usize, &piv[..k], pred) {
+                Err((a, b)) => tie_start(*idx, leaf, a, b, left),
+                Ok(_) if leaf => FieldStep::Done,
+                Ok(ci) => {
+                    *idx = BTree::child_pf(*idx, ci, left == 1);
+                    after_child(left, field, zp, idx, *zidx, zscore, t)
+                }
+            }
         }
         FieldStep::ZScore { left } => {
             let o = if *zidx & AFTER_EQUAL != 0 { Ordering::Greater } else { Ordering::Less };
@@ -266,6 +265,41 @@ fn score_leaf(l: u32, s: u64, flags: u32, zscore: &mut u64) -> FieldStep {
 fn absent(field: &[u8], zp: ZProbe, zidx: u32, idx: &mut u32, zscore: &mut u64) -> FieldStep {
     match zp {
         ZProbe::Add(f) | ZProbe::AddNx(f) if !f.is_nan() => tree(field, encode_score(f), zidx, idx, zscore),
+        _ => FieldStep::Done,
+    }
+}
+
+/// Ex-aequo `[lo, hi)` du nœud `i` : cases des poignées des pivots préchargées.
+#[inline]
+fn tie_start(i: u32, leaf: bool, lo: usize, hi: usize, left: u8) -> FieldStep {
+    let mut piv = [0; btree::TIE_K];
+    let k = btree::tie_pivots(lo, hi, &mut piv);
+    for &j in &piv[..k] {
+        handle::prefetch_slot(BTree::tie_handle(i, leaf, j));
+    }
+    FieldStep::ZTieSlot { left, lo: lo as u8, hi: hi as u8 }
+}
+
+/// Enfant `*idx` atteint depuis un nœud interne à `left` niveaux des feuilles : niveau
+/// suivant, ou fin de la descente sur la feuille.
+#[inline]
+fn after_child(left: u8, field: &[u8], zp: ZProbe, idx: &mut u32, zidx: u32, zscore: &mut u64, t: &mut ZTouch) -> FieldStep {
+    if left > 1 {
+        return FieldStep::ZTree { left: left - 1 };
+    }
+    // `*idx` : la feuille, de l'entrée (descente partie de l'objet) ou de la place
+    // d'insertion
+    if t.0[0] == ZTouch::PENDING {
+        t.0[0] = *idx;
+    } else {
+        t.0[1] = *idx;
+    }
+    // ZADD d'un membre présent : sa nouvelle place, après l'ancienne (le retrait puis
+    // l'insertion de `update` les lisent toutes les deux)
+    match zp {
+        ZProbe::Add(f) | ZProbe::AddXx(f) if !f.is_nan() && encode_score(f) != *zscore => tree(field, encode_score(f), zidx, idx, zscore),
+        // feuille d'insertion (membre nouveau, ou nouvelle place)
+        ZProbe::Add(_) | ZProbe::AddNx(_) | ZProbe::AddXx(_) => FieldStep::ZTieLeaf,
         _ => FieldStep::Done,
     }
 }

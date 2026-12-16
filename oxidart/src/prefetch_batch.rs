@@ -192,12 +192,16 @@ pub(crate) enum FieldStep {
     /// Plage de la feuille `idx` (`zscore`, comme [`ZLeaf`](Self::ZLeaf)) : cases des
     /// poignées préchargées, précharger les octets des membres.
     ZBytes,
-    /// ZADD : feuille d'insertion `idx` préchargée (`zscore` = score) : précharger les
-    /// cases des entrées de même score, que l'insertion départage par membre.
+    /// ZADD : feuille d'insertion `idx` préchargée (`zscore` = score) : départager les
+    /// entrées de même score ([`ZTieSlot`](Self::ZTieSlot)).
     ZTieLeaf,
-    /// Entrées de même score `[lo, hi)` de la feuille `idx` : cases préchargées,
-    /// précharger les octets de leurs membres.
-    ZTieObj { lo: u8, hi: u8 },
+    /// Ex-aequo `[lo, hi)` du nœud `idx` (séparateurs d'un interne à `left` niveaux des
+    /// feuilles, ou entrées de la feuille d'insertion si `left` = 0) : cases des
+    /// poignées des pivots (`btree::tie_pivots`) préchargées, précharger leurs membres.
+    ZTieSlot { left: u8, lo: u8, hi: u8 },
+    /// Comme [`ZTieSlot`](Self::ZTieSlot), membres des pivots préchargés : les comparer,
+    /// puis l'enfant ou la ronde suivante.
+    ZTieCmp { left: u8, lo: u8, hi: u8 },
     /// ZRANGE par score : nœud `idx` vers la borne de départ (`fh` = score encodé,
     /// `zidx` = drapeaux, voir `zset::amac::score_start`), `left` niveaux des feuilles.
     ZScore { left: u8 },

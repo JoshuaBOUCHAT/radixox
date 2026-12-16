@@ -287,19 +287,67 @@ fn count_scores<const N: usize>(col: &[u64; N], n: usize, s: u64) -> (usize, usi
     ((lt & live).count_ones() as usize, (le & live).count_ones() as usize)
 }
 
+/// Pivots de la recherche parmi des ex-aequo : au plus 8 entrées comparées par ronde.
+pub const TIE_K: usize = 8;
+
+/// Entrées comparées dans la plage d'ex-aequo `[lo, hi)` : toutes si elles sont au plus
+/// [`TIE_K`], sinon 7 pivots qui la coupent en 8. Rend leur nombre.
+#[inline]
+pub fn tie_pivots(lo: usize, hi: usize, out: &mut [usize; TIE_K]) -> usize {
+    let w = hi - lo;
+    if w <= TIE_K {
+        for (k, o) in out.iter_mut().enumerate().take(w) {
+            *o = lo + k;
+        }
+        return w;
+    }
+    for (m, o) in out.iter_mut().enumerate().take(TIE_K - 1) {
+        *o = lo + (m + 1) * w / TIE_K;
+    }
+    TIE_K - 1
+}
+
+/// Une ronde : `pred(j)` (vrai puis faux sur la plage) aux pivots de `[lo, hi)`. `Ok` :
+/// premier `j` où `pred` est faux ; `Err` : la sous-plage qui le contient.
+#[inline]
+pub fn tie_narrow(lo: usize, hi: usize, piv: &[usize], mut pred: impl FnMut(usize) -> bool) -> Result<usize, (usize, usize)> {
+    let t = piv.iter().filter(|&&j| pred(j)).count();
+    if hi - lo <= TIE_K {
+        return Ok(lo + t);
+    }
+    let a = if t == 0 { lo } else { piv[t - 1] + 1 };
+    let b = if t < piv.len() { piv[t] } else { hi };
+    if a == b { Ok(a) } else { Err((a, b)) }
+}
+
 /// Rang dans un nœud de la clé `(s, ·)` : entrées strictement avant elle (`upper` faux),
 /// ou avant ou égales (`upper` vrai). `cmp(h)` = la clé comparée à l'entrée de poignée `h`,
-/// appelé seulement dans la plage des scores égaux (vide en général).
+/// appelé seulement dans la plage des scores égaux (vide en général), par rondes de
+/// pivots ([`tie_pivots`]) : les mêmes membres que la chaîne AMAC a déjà comparés, donc
+/// en cache.
 #[inline(always)]
 fn search<const N: usize>(scores: &[u64; N], handles: &[u32; N], n: usize, s: u64, upper: bool, mut cmp: impl FnMut(u32) -> Ordering) -> usize {
     let (lt, le) = count_scores(scores, n, s);
     if lt == le {
         return lt;
     }
-    lt + partition(le - lt, |k| {
-        let o = cmp(handles[lt + k]);
+    tie_search(lt, le, |j| {
+        let o = cmp(handles[j]);
         if upper { o != Ordering::Less } else { o == Ordering::Greater }
     })
+}
+
+/// Premier `j` de `[lo, hi)` où `pred` est faux, par rondes de pivots.
+#[inline]
+fn tie_search(mut lo: usize, mut hi: usize, mut pred: impl FnMut(usize) -> bool) -> usize {
+    let mut piv = [0; TIE_K];
+    loop {
+        let k = tie_pivots(lo, hi, &mut piv);
+        match tie_narrow(lo, hi, &piv[..k], &mut pred) {
+            Ok(p) => return p,
+            Err((a, b)) => (lo, hi) = (a, b),
+        }
+    }
 }
 
 /// La clé `(·, h)` comparée à l'entrée de poignée `e`, à score égal.
@@ -900,6 +948,29 @@ impl BTree {
     pub fn leaf_score_counts(l: u32, s: u64) -> (usize, usize) {
         let lf = leaf(l);
         count_scores(&lf.scores, lf.n as usize, s)
+    }
+
+    /// Chaînes AMAC : séparateurs du nœud interne `i` de score `< s` et `<= s`.
+    #[inline]
+    pub fn sep_score_counts(i: u32, s: u64) -> (usize, usize) {
+        let node = internal(i);
+        count_scores(&node.sep_s, node.n as usize - 1, s)
+    }
+
+    /// Chaînes AMAC : poignée du séparateur `j` (nœud interne) ou de l'entrée `j`
+    /// (feuille) du nœud `i`.
+    #[inline]
+    pub fn tie_handle(i: u32, leaf: bool, j: usize) -> u32 {
+        if leaf { self::leaf(i).handles[j] } else { internal(i).sep_h[j] }
+    }
+
+    /// Chaînes AMAC : enfant `ci` du nœud interne `i`, préchargé (entier si c'est une
+    /// feuille).
+    #[inline]
+    pub fn child_pf(i: u32, ci: usize, leaf: bool) -> u32 {
+        let c = internal(i).child[ci];
+        if leaf { prefetch(c) } else { prefetch_route(c) }
+        c
     }
 
     /// Poignées de la feuille `l` (préchargement des cases d'une plage).

@@ -1141,9 +1141,21 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   même score =. Avec 100 k scores distincts sur 10 M (ex-aequo nombreux) : ZADD nouveau
   score 0,51–0,52 → 0,54, aucun recul ; ce cas est en soi 2,6 × plus lent (membres
   comparés pour départager), piste à part.
+- **Ex-aequo départagés dans la chaîne, par pivots.** 10 M membres sur 100 k scores
+  distincts : RadixOx 0,50 M/s en ZADD nouveau score contre 0,40 pour Valkey (1,4
+  contre 0,47 sans ex-aequo) ; la chaîne prenait 51 % des cycles (membres lus de façon
+  synchrone dans `child_toward` pour départager les séparateurs de même score) et
+  `tie()` 21 %. Les ex-aequo d'un nœud se départagent maintenant par rondes de pivots
+  (`btree::tie_pivots` / `tie_narrow`) : tous s'ils sont au plus 8, sinon 7 pivots qui
+  coupent la plage en 8. Dans la chaîne, une ronde = deux étapes (`ZTieSlot` : cases ;
+  `ZTieCmp` : membres comparés), pour les séparateurs comme pour la feuille
+  d'insertion ; `btree::search` de l'exécution suit les mêmes rondes, donc compare les
+  membres que la chaîne vient de charger. 2 passages : ZADD nouveau score 0,52–0,54 →
+  **0,68–0,72 M/s**, mélange 0,70–0,73 → 0,86–0,90 ; sans ex-aequo, mêmes instructions
+  par commande, cycles égaux.
 - Reste ouvert : débordement du préchargeur matériel (~1,6 ligne par nœud de 512 o),
-  désynchronisation des voies sans coût pour les chaînes courtes, ZADD à ex-aequo
-  nombreux.
+  désynchronisation des voies sans coût pour les chaînes courtes, ex-aequo encore 2 ×
+  plus lents (préfixe du membre rangé avec le score : +8 o/membre, non fait).
 
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
