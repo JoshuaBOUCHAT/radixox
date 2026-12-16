@@ -1085,9 +1085,14 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   n'est pas l'éviction par le volume de la fenêtre (~320 Ko) ; THP en place sur les slabs.
   Ces lectures n'ont pas de préchargement arrivé à temps : chaîne d'une quinzaine d'étapes
   dépendantes (clé, en-tête, répertoires, seau, case, objet, ancien chemin, nouveau
-  chemin, feuille) pour un tour de voies proche de la latence DRAM. Piste : descendre le
-  nouveau chemin en parallèle de la recherche dans l'index (il ne dépend que du score de
-  la commande).
+  chemin, feuille) pour un tour de voies proche de la latence DRAM.
+- **Nouveau chemin descendu en parallèle de l'index, essayé et retiré.** Second curseur
+  dans la voie dès l'en-tête (ZADD sans NX ni XX), la feuille gardée pour la fin de
+  l'ancien chemin ou pour l'absence : ~16 → ~12 tours (nouveau score), ~12 → ~7
+  (insertion). 10 M membres, 2 passages alternés : insertion 1,69–1,71 → 1,60–1,63 M/s,
+  même score 3,14–3,18 → 2,38 (la descente faite pour rien), nouveau score 1,17–1,22 →
+  1,20–1,22, mélange =. La longueur de la chaîne n'est pas ce qui limite ZADD ; reste à
+  expliquer les lectures DRAM de la phase 2 (`locate`, retrait, insertion).
 
 **ZSCAN, ZUNION / ZINTER / ZDIFF (+STORE), ZINTERCARD (2026-10-27).** ZSCAN reprend par le
 curseur serveur de SCAN (`exec/scan.rs::with_cursor`, position = score en clé triable sur
