@@ -1126,6 +1126,11 @@ score : 6,9 lectures DRAM/op contre 28, 9,8 mauvaises prédictions/op contre 12,
   (désynchronise les pics : lectures DRAM de la chaîne 3,7 → 2,4/op, ZADD +3 %, mais
   ZSCORE −5 %) ; recharger aussi seau de l'index et objet (ZSCORE −1 à −3 %) ; ordre
   des préchargements d'un nœud (décroissant : −4 %).
+- ZREM prend aussi le doigt de l'entrée (même sonde `Tree`). `path_up` ne lit plus le
+  bitmap d'occupation de la slab (9,7 % des cycles de ZREM + ZADD dans `path_up`) :
+  borne du slot et sorte du nœud suffisent, chaque lien étant vérifié jusqu'à la racine
+  vivante. 10 M membres, paires ZREM + ZADD du même membre, 2 passages : 3 510–3 580 →
+  3 130–3 280 cycles/commande, 1,47–1,49 → 1,63–1,65 M/s.
 - Reste ouvert : réduire les lignes par op (nœuds de 8 lignes, débordement du
   préchargeur matériel), et la désynchronisation des voies sans coût pour les chaînes
   courtes.

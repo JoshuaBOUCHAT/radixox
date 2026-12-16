@@ -307,10 +307,13 @@ fn take_finger() -> [u32; 2] {
     unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(FINGER), [NONE; 2]) }
 }
 
-/// Le nœud `i` est-il une feuille vivante de la slab ?
+/// Le slot `i` (dans la slab) porte-t-il un nœud de sorte `kind` ? Sans le bitmap
+/// d'occupation : un slot libre garde son ancien contenu (ou des zéros), ce qui suffit
+/// aux doigts, dont chaque lien est ensuite vérifié jusqu'à la racine vivante de l'arbre
+/// (voir [`BTree::path_up`]).
 #[inline]
-fn is_live(i: u32, kind: u8) -> bool {
-    slab().get(i).is_some_and(|n| n.kind == kind)
+fn is_kind(i: u32, kind: u8) -> bool {
+    i < slab().slot_span() && unsafe { slab().get_unchecked(i) }.kind == kind
 }
 
 /// Rang de l'enfant `c` dans le nœud interne `p` (comparaison sans branche).
@@ -561,12 +564,15 @@ impl BTree {
 
     /// Pile de la racine jusqu'à la feuille `l` par les parents, et le séparateur égal à
     /// `(s, h)` s'il y en a un : faux si `l` n'est pas, `height` niveaux sous la racine,
-    /// une feuille de cet arbre (libérée, déplacée, ou d'un autre arbre).
+    /// une feuille de cet arbre (libérée, déplacée, ou d'un autre arbre). Chaque lien est
+    /// vérifié (le parent tient l'enfant) et le dernier parent est la racine, vivante :
+    /// de proche en proche vers le bas, tout le chemin est donc vivant et à jour, même
+    /// si les nœuds ont été lus sans le bitmap d'occupation.
     fn path_up(&self, l: u32, key: (u64, u32), path: &mut [(u32, usize); MAX_H], sep: &mut Option<(u32, usize)>) -> bool {
         let mut c = l;
         for d in (0..self.height as usize).rev() {
             let p = parent(c);
-            if !is_live(p, INTERNAL) {
+            if !is_kind(p, INTERNAL) {
                 return false;
             }
             let node = internal(p);
@@ -584,7 +590,7 @@ impl BTree {
     /// cherchée par sa poignée, la pile reconstruite par les parents. `None` si `l` ne la
     /// tient plus (déplacée par une commande plus tôt dans la fenêtre).
     fn locate_finger(&self, l: u32, s: u64, h: u32, path: &mut [(u32, usize); MAX_H], sep: &mut Option<(u32, usize)>) -> Option<Cursor> {
-        if l == NONE || !is_live(l, LEAF) {
+        if l == NONE || !is_kind(l, LEAF) {
             return None;
         }
         let lf = leaf(l);
@@ -601,7 +607,7 @@ impl BTree {
     /// strictement entre deux entrées (elle ne peut alors aller nulle part ailleurs) et
     /// qu'il y reste une place ; faux sinon (rien de modifié).
     fn insert_finger(&mut self, l: u32, s: u64, h: u32, tie: &impl Tie) -> bool {
-        if l == NONE || self.root == NONE || !is_live(l, LEAF) {
+        if l == NONE || self.root == NONE || !is_kind(l, LEAF) {
             return false;
         }
         let lf = leaf(l);
@@ -644,9 +650,17 @@ impl BTree {
 
     /// Retire `(s, h)` ; faux si absente.
     pub fn remove(&mut self, s: u64, h: u32, tie: &impl Tie) -> bool {
+        let [entry, _] = take_finger();
         let mut path = [(NONE, 0usize); MAX_H];
         let mut sep = None;
-        let Some(c) = self.locate(s, h, tie, &mut path, &mut sep) else { return false };
+        let c = match self.locate_finger(entry, s, h, &mut path, &mut sep) {
+            Some(c) => c,
+            None => {
+                sep = None;
+                let Some(c) = self.locate(s, h, tie, &mut path, &mut sep) else { return false };
+                c
+            }
+        };
         self.remove_at(c, &path, sep);
         true
     }
@@ -1524,9 +1538,12 @@ mod tests {
                 } else if op < 7 {
                     let i = rng.below(live.len() as u64) as usize;
                     let (h, s) = live.swap_remove(i);
-                    if let Some(c) = t.find(s, h, &tie) {
-                        seen.push(c.leaf);
+                    let at = t.find(s, h, &tie).map(|c| c.leaf);
+                    if let Some(l) = at {
+                        seen.push(l);
                     }
+                    let entry = finger(&t, &mut rng, &seen, at);
+                    set_finger(entry, NONE);
                     assert!(t.remove(s, h, &tie));
                     assert!(model.remove(&model_key((s, h))));
                     DEAD.with(|d| d.borrow_mut().insert(h));
