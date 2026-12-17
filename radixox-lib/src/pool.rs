@@ -49,6 +49,11 @@ const CURSORS: usize = 6;
 /// Une passe qui rend moins que ça suspend le déclenchement (§16.6).
 const WEAK_PASS: u64 = 2 << 20;
 const WEAK_PAUSE: Duration = Duration::from_secs(10);
+/// Réserve du GC = `max(2 pages, vivants / GC_RESERVE_DIV)` (`RADIXOX_GC_RESERVE_DIV`) : pages
+/// vides gardées pour les évacuations, et budget d'une passe. 16 → 32 le 2026-12-17 : à
+/// 1 Gio sous `maxmemory`, +17 Mio aux données (+2,4 % de clés), remplissage, débit et p99
+/// inchangés (MEMORY_ARCH.md §10.6).
+const GC_RESERVE_DIV: u64 = 32;
 /// Passes qu'un bloc marqué traverse sans se vider avant d'être démarqué.
 const MAX_MARKED_PASSES: u8 = 2;
 
@@ -1245,7 +1250,7 @@ pub(crate) fn init() -> Option<&'static mut Pool> {
         }
         let gb: usize = env("RADIXOX_POOL_VIRT_GB", 256);
         let decay = Duration::from_secs(env("RADIXOX_MEMORY_DECAY", 10));
-        let Some(mut pool) = Pool::new(gb << 30, decay, env("RADIXOX_GC_RESERVE_DIV", 16)) else {
+        let Some(mut pool) = Pool::new(gb << 30, decay, env("RADIXOX_GC_RESERVE_DIV", GC_RESERVE_DIV)) else {
             crate::rx_eprintln!("radixox: mmap de la plage du pool ({gb} Gio) refusé, valeurs allouées hors pool");
             DISABLED = true;
             return None;

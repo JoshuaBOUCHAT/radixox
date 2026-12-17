@@ -1021,7 +1021,9 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   limite : bench d'éviction du README (48 Mo, 60 clients), 59 k clés à 64 Kio (RSS 23 Mo,
   19 Mo réservés jamais utilisés) contre 142 k à 16 Kio. Défaut retenu : `maxmemory / 4096`
   entre 16 et 256 Kio (48 Mo → 16, 256 Mo → 64, 1 Go → 256), décidé une fois au
-  démarrage. Le dimensionnement dynamique (surplus prêté aux sockets, réduit sous pression
+  démarrage. Plafond ramené à 64 Kio le 2026-12-17 : à 1 Gio, la réserve des connexions
+  passe de 112 à 86 Mio seulement, car la règle « 10 % aux clients garantis » en garantit
+  alors 256 au lieu de ~90 ; débit inchangé sauf grosses valeurs (−10 % sur 100 Ko). Le dimensionnement dynamique (surplus prêté aux sockets, réduit sous pression
   avec `SO_MEMINFO`) a été étudié puis écarté : gain limité aux petites limites avec
   beaucoup de connexions, complexité forte, surtout avec les threads I/O.
 - **Étape 4, admission sur le registre brut (2026-12-17)** : zéro infraction au plafond
@@ -1552,7 +1554,8 @@ courant : `top` recule, §16.4).
    l'ancien emplacement par le chemin normal). `gc_evacuated_objects/bytes += …`.
 
 **Réserve** : `R = max(2 pages, live_bytes / RADIXOX_GC_RESERVE_DIV)`, diviseur par défaut
-**16**.
+**32** (16 jusqu'au 2026-12-17 ; à 1 Gio sous `maxmemory`, 1/32 donne +2,4 % de clés sans
+effet mesurable sur le GC, §10.6).
 
 **Déclenchement** (évalué au plus toutes les 100 ms, depuis `run_jobs` et `idle_step`,
 seulement s'il n'y a pas de passe en cours) :
@@ -1614,7 +1617,7 @@ capture (accès sans barrière) ; valart sauté ; compactage HiSlab inexistant e
 | variable | défaut | effet |
 |---|---|---|
 | `RADIXOX_GC` | `1` | `0` : pas de GC (pool et rendu des pages actifs) |
-| `RADIXOX_GC_RESERVE_DIV` | `16` | réserve = `max(2 pages, vivants / div)` |
+| `RADIXOX_GC_RESERVE_DIV` | `32` (16 avant le 2026-12-17) | réserve = `max(2 pages, vivants / div)` |
 | `RADIXOX_MEMORY_DECAY` | `10` | secondes avant de rendre une page vide au-delà de la réserve |
 | `RADIXOX_POOL_VIRT_GB` | `256` | plage virtuelle du pool |
 | `RADIXOX_GC_LOG` | `0` | `1` : une ligne sur stderr par passe (début, blocs marqués, fin : évacués, épinglés, démarqués, durée) et par page rendue |

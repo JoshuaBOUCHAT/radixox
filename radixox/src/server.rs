@@ -724,7 +724,7 @@ fn replicate_from_env(core: &mut Core) -> Result<()> {
 
 /// `SO_RCVBUF` / `SO_SNDBUF` par défaut sous `maxmemory` (sans : 256 Kio, `Config`) :
 /// taille des tampons de socket sous `maxmemory`, par défaut : `maxmemory / 4096`, entre
-/// 16 et 256 Kio (48 Mo → 16 Kio, 256 Mo → 64 Kio, 1 Go → 256 Kio). Chaque connexion en
+/// 16 et 64 Kio (48 Mo → 16 Kio, 256 Mo et plus → 64 Kio). Chaque connexion en
 /// réserve le pire cas ; sous 64 Kio les grosses valeurs ralentissent, mesuré
 /// (MEMORY_ARCH.md §10.6).
 fn sock_buf_maxmem(max: u64) -> u32 {
@@ -736,7 +736,7 @@ fn sock_buf_maxmem(max: u64) -> u32 {
 /// et `SOCK_BUF_MAX`, arrondi à la page.
 const SOCK_BUF_DIV: u64 = 4096;
 const SOCK_BUF_MIN: u32 = 16 << 10;
-const SOCK_BUF_MAX: u32 = 256 << 10;
+const SOCK_BUF_MAX: u32 = 64 << 10;
 const PAGE: u32 = 4096;
 /// Plafond de sortie par client sous `maxmemory` (sans : 2 Mio, `Config`).
 const OUT_CAP_MAXMEM: usize = 64 << 10;
