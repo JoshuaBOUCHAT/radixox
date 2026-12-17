@@ -570,7 +570,7 @@ plusieurs nœuds, `URING_SEEDS=3000`), trois défauts se cachaient :
 
 Passe longue `URING_SEEDS=3000 cargo test -p radixox --lib` : 75/75 (avant : 5 à 10 échecs).
 
-## COW dans une arène de save, réserve du GC prêtée (conception 2026-12-17, REMPLACÉE le même jour par la save sans COW ci-dessous ; mesures toujours valables)
+## COW dans une arène de save, réserve du GC prêtée (conception 2026-12-17, ABANDONNÉE le même jour pour la save sans COW ci-dessous ; mesures toujours valables)
 
 ### Mesure de l'existant (2026-12-17, `scripts/same_limit.sh`, `INFO` `save_cow_*`)
 
@@ -693,90 +693,114 @@ parent) : borne de chacun.
 - Enregistrement de feuille compacté (40 o aujourd'hui) ?
 - Débit avec `RADIXOX_SAVE_RESERVE` élevé (voir plus haut).
 
-## Save sans COW : nœuds modifiés écrits tout de suite (conception 2026-12-17, non implémentée)
+## Save sans COW : nœud vidé à la première écriture (conception 2026-12-17, non implémentée)
 
-Décision de l'utilisateur, 2026-12-17 : plus d'images en mémoire. Une écriture qui touche un
-nœud intact **écrit son contenu T0 dans un second flux** (flux COW) au lieu de le copier, et
-le marque fait. But : plus de pic mémoire pendant une save, quelle que soit la charge.
+Décisions de l'utilisateur, 2026-12-17 : plus d'images de nœud en mémoire. À la première
+écriture sur un nœud intact pendant une save, **toutes ses feuilles T0 (et sa valeur
+propre) sont écrites dans un second flux, le flux COW**, puis son bit `intact` passe à 0.
+Le bitmap existant répond seul à « déjà réglé ? » : 0 octet de plus par clé ni par nœud.
+But : plus de pic mémoire pendant une save, éviction et GC actifs sous `maxmemory`.
 
-### Même idée que Valkey 9.2 (save sans fork), en mieux adaptée à l'arbre
+### Même idée que Valkey 9.2 (save sans fork), mieux adaptée à l'arbre
 
 Valkey 9.2 (`forkless-policy prefer-forkless`, blog « Fork()-less Save and Full Sync »,
 issue valkey-io/valkey#2878) : une écriture sur une clé pas encore sauvegardée la fait
 sauvegarder d'abord ; chaînes ≤ 512 o copiées en mémoire, au-delà client bloqué jusqu'à
 l'écriture (jusqu'à ~75 ms mesurés sur de grosses listes) ; suivi par « époque » de 4 o par
-clé ; clés écrites dans le désordre dans le même RDB ; itération dans un thread de fond
-(file sous mutex) ; aucune borne mémoire décrite si le disque est lent. Mesuré (synchro
-complète 6 Go) : pic 12,4 → 6,3 Go, COW 5,9 Go → 0, p99 écritures +50 %, synchro +20 %.
+clé ; clés dans le désordre dans le même RDB ; itération dans un thread de fond (file sous
+mutex) ; aucune borne mémoire décrite si le disque est lent. Mesuré (synchro complète
+6 Go) : pic 12,4 → 6,3 Go, COW 5,9 Go → 0, p99 écritures +50 %, synchro +20 %.
 
-Ici :
-- suivi **par nœud** avec le bit `intact` existant : 0 o par clé ;
-- **pas d'attente pour les grosses chaînes** : au-delà de `COW_CLONE_MIN`, clone (rc + 1)
-  gardé jusqu'à la fin de la save, total borné (`COW_CLONE_BUDGET`, au-delà : écrites) ;
-- **mémoire bornée si le disque est lent** : double tampon `O_DIRECT` par flux, attente
-  bornée des écrivains ;
-- mono-thread, save progressive déjà en place : évolution de l'existant.
+Ici : suivi par nœud avec le bit `intact` (0 o par clé) ; grosses valeurs clonées, jamais
+d'attente du client pour elles ; mémoire bornée si le disque traîne ; mono-thread.
 
-### Capture d'un nœud = écriture de ses feuilles T0
+### Règles
 
-- Unité : **le nœud entier**, pas la seule clé écrite (le parcours relirait sinon le nœud
-  vivant, avec les clés ajoutées ou sans celles supprimées). Mesuré : 1,4 feuille par nœud
-  capturé.
-- Enregistrement COW : clé complète (préfixe de la clé en cours jusqu'à la profondeur du
-  nœud, la descente le connaît ; + radix + suffixe de chaque feuille), valeur, échéance ;
-  self-val du nœud comprise ; clés expirées à T0 sautées comme dans le flux principal.
-- En mémoire ne reste que le **squelette** : enfants T0 `(radix, idx)` du nœud (le parcours
-  doit descendre dans ses enfants restés intacts ; un slot libéré peut être réutilisé),
-  dans des blocs du pool pris pour la save, index par hachage extensible (section
-  précédente) — beaucoup plus petits (~8 o par enfant).
-- Valeur ≥ `COW_CLONE_MIN` : clone gardé dans le squelette, sérialisée par le parcours.
-- Conteneurs (Hash, Set, ZSet, List, bitset) : même principe au niveau de leurs propres
-  nœuds, enregistrement (clé, champ, valeur) fusionné au chargement ; seconde étape.
+- **Vider un nœud** = écrire dans le flux COW chaque feuille T0 (clé complète : préfixe
+  connu de la descente + radix + suffixe ; valeur ; échéance ; clés expirées à T0 sautées)
+  et la valeur propre, puis `intact` ← 0. Une écriture suivante sur le nœud voit 0 : rien.
+- **Est vidé avant d'être changé** tout nœud dont le contenu, le préfixe ou le parent
+  change pendant la save : écriture, suppression, découpe, fusion (source *et* nœud
+  absorbé), réparentage. Le parent change en touchant la ligne du nœud : déjà en cache.
+- **Le parcours lit l'arbre vivant** : nœud intact → écrit ses feuilles (flux principal) et
+  passe le bit à 0 ; nœud à 0 → saute ses feuilles ; dans les deux cas descend dans ses
+  enfants. Plus d'images, d'index ni de squelette. Un emplacement libéré a été vidé ; réutilisé,
+  il n'est jamais intact (règle actuelle). Les enfants intacts déplacés ont été vidés.
+- **Invariant** : flux principal ∪ flux COW = T0, disjoints, chaque clé une fois. Union
+  vérifiée par les tests contre une copie T0.
+- **Parcours en ordre lexicographique strict** (feuilles et enfants dans l'ordre des radix,
+  au lieu de « frères dans un ordre quelconque », §5) : sert à la fusion au chargement.
+- **Grosse valeur** (≥ `COW_SERIALIZE_MAX`, à fixer) : pas écrite dans la commande ; clone
+  (rc + 1, ligne d'en-tête déjà préchargée) + chemin dans la **liste des objets lourds**.
+  Même liste pour les suppressions massives (sous-arbre détaché, DEL d'un gros conteneur) :
+  gardés en vie, sérialisés par les tranches de la save à la fin du parcours, puis lâchés
+  (le rc − 1, accès mémoire compris, a lieu là, hors du chemin chaud, avec son préchargement).
+- **Enregistrement borné** : au-delà de `COW_FLUSH_MAX_BYTES` par vidage (nœud large de
+  grosses valeurs), les feuilles suivantes vont dans la liste des objets lourds.
+- **Conteneurs** (Hash, Set, ZSet) : même règle sur leurs propres nœuds et bits,
+  enregistrement (clé, champ, valeur) ; List et bitset gardent leur mécanisme actuel.
+- **Expiration paresseuse** suspendue pendant la save, comme aujourd'hui. **Compactage des
+  nœuds** toujours gelé en v1 (il déplace les idx de la pile du parcours).
 
-### Tampons
+### Coût dans le chemin chaud et AMAC
 
-Deux flux (principal, COW), chacun **deux tampons `O_DIRECT` alignés** : l'un se remplit
-pendant que l'autre est écrit. Les deux pleins : une écriture qui doit capturer attend son
-tampon (comme les écrivains de l'AOF, DURABILITY_DESIGN.md §7.6), bornée ; débit mesuré à
-la charge tendue ~10 Mio/s pour le flux COW. Le disque (SSD SATA ici) fixe déjà la durée
-d'une save (3–4 s à 1 Gio sous charge, insensible à la part de CPU : 10 % ou 20 %, A/B
-2026-12-17).
+Ne paie que la première écriture sur un nœud intact. Mesuré à 1 Gio tendu : ~0,7 vidage par
+SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plus de la valeur
+écrite (déjà préchargée par PF2). On assume le défaut de cache, mais caché par l'AMAC :
 
-### Format : section de correctifs
+- **PF1 (frame k + 4)** : avec le nœud, le mot du bitmap `intact` qui le concerne (save
+  active seulement).
+- **PF2 (frame k + 2)** : le nœud est en cache ; si save active et bit à 1, préchargement des
+  valeurs sœurs, au plus `SISTER_PREFETCH_MAX` (≈ 4) par commande : Zen 4 tient ~22 défauts
+  en vol et abandonne les préchargements au-delà (reference_zen4_mab), un nœud large ne
+  doit pas évincer ceux des autres frames. Au-delà du plafond : défaut payé à l'exécution.
+- **Exécution (frame k)** : vidage = copie d'octets en cache dans le tampon COW (écriture
+  séquentielle), ou clone pour les grosses valeurs.
+- Hors des séries AMAC (`exec_normal`) : défauts payés directement, cas rares.
+- Plus aucun rc + 1 sur toutes les sœurs ni rc − 1 en fin de save (coût de la COW actuelle).
 
-Le dump compte sur l'ordre du parcours (préfixes contigus, rechargement en masse) : les
-enregistrements COW vont dans une **section de correctifs à la fin du même fichier**,
-recopiée depuis le flux COW à la fin de la save, puis fsync et renommage (un seul fichier
-atomique, pas de fusion). Chargement : section principale en masse, puis correctifs
-insérés clé par clé. Section principale = feuilles T0 des nœuds intacts, correctifs =
-feuilles T0 des nœuds capturés : disjoints, union = T0.
+### Fichiers et tampons
+
+- Deux flux (principal, COW), **deux tampons `O_DIRECT` alignés chacun, quatre en tout** :
+  l'un se remplit pendant que le noyau écrit l'autre.
+- **Préallocation** (`fallocate`, déjà dans `fs_task.rs`) : estimation haute (taille du
+  dernier dump + marge ; borne pour le flux COW), agrandie par morceaux si dépassée,
+  `ftruncate` à la taille réelle à la fin. `ENOSPC` connu dès le début, pas de mise à jour
+  de taille par écriture en `O_DIRECT`.
+- **Disque en retard** : une commande ne peut pas s'arrêter au milieu d'une fenêtre AMAC ;
+  l'admission vérifie avant la fenêtre la place dans le tampon COW pour le pire cas
+  (écritures de la fenêtre × `COW_FLUSH_MAX_BYTES`), sinon la connexion attend (comme les
+  écrivains de l'AOF, DURABILITY_DESIGN.md §7.6).
+- **Format** : flux principal trié ; flux COW découpé en **séries triées** (chaque tampon trié
+  par clé avant écriture, via un petit tableau de positions). Pas de fusion sur disque :
+  **le chargeur fusionne** flux principal et séries (tas de k têtes) et donne un seul flux
+  trié au constructeur en masse (§5). Save finie à la dernière écriture ; disque écrit une
+  fois (le SSD SATA fixe déjà la durée : 3–4 s à 1 Gio, insensible à 10 % ou 20 % de CPU).
+  Le flux COW est ajouté au même fichier (une seule écriture atomique : fsync, rename).
 
 ### Conséquences sous `maxmemory`
 
-- **Éviction reprise pendant la save** : évincer une clé d'un nœud intact l'écrit dans le
-  flux COW puis libère la valeur tout de suite. Fin des `-OOM` de save dus à l'éviction en
-  pause (cause mesurée).
-- **GC du pool actif pendant la save** : plus de valeurs retenues ni d'objets épinglés par
-  des images (seuls les clones ≥ `COW_CLONE_MIN`, dans le grand allocateur). Compactage
-  des nœuds toujours gelé (le parcours suit des indices).
-- **Réserve de save presque fixe** : 4 tampons + squelette + budget des clones, au lieu
+- **Éviction reprise pendant la save** : évincer vide le nœud (valeur sur disque) puis rend
+  la mémoire tout de suite. Fin des `-OOM` de save dus à l'éviction en pause.
+- **GC du pool actif** : aucun pointeur gardé d'une tranche à l'autre hors des clones de la
+  liste des objets lourds (rc > 1, recopiés par le GC, project_gc_copy_shared).
+- **Réserve de save presque fixe** : 4 tampons + liste des objets lourds bornée, au lieu
   d'une réserve proportionnelle au débit d'écriture.
 
 ### Ordre
 
-1. Tests : contenu d'une save sous écritures (insertions, écrasements, suppressions,
-   évictions, sous-arbres supprimés) identique à T0, contre l'existant (`test_save`,
-   `test_diff`) ; rechargement avec correctifs ; disque lent (écrivains en attente, mémoire
-   bornée).
-2. Format : section de correctifs + chargement.
-3. Flux COW + double tampon `O_DIRECT` ; capture = écriture + squelette.
-4. Éviction et GC actifs pendant la save.
-5. Mesure `same_limit.sh` tendu (`-OOM`, pic du registre, débit, durée) contre la save
-   actuelle.
-6. Conteneurs.
+1. Tests : save sous écritures (insertions, écrasements, suppressions, découpes, fusions,
+   évictions, sous-arbres supprimés) = T0, contre une copie T0 (`test_save`, `test_diff`) ;
+   ordre lexicographique du flux principal ; chargement avec séries ; disque lent.
+2. Parcours lexicographique + format (séries) + chargeur fusionnant.
+3. Vidage des nœuds + 4 tampons `O_DIRECT` + préallocation ; retrait des images.
+4. Liste des objets lourds ; enregistrement borné ; admission avant la fenêtre.
+5. Préchargements PF1/PF2 pendant une save, mesurés (débit pendant la save vs sans save).
+6. Éviction et GC actifs pendant la save ; mesure `same_limit.sh` tendu contre la save actuelle.
+7. Conteneurs ; réécriture de l'AOF par le même mécanisme (décidé).
 
 ### Questions ouvertes
 
-- `COW_CLONE_MIN` (16 Kio comme le zéro copie sous `maxmemory` ?) et `COW_CLONE_BUDGET`.
-- Compression du flux COW (zstd comme le principal) ou brut (petit, ~1 % du dump) ?
-- AOF (réécriture) : même mécanisme ?
+- `COW_SERIALIZE_MAX` (16 Kio = `POOL_MAX_LEN` ?), `COW_FLUSH_MAX_BYTES`, plafond de la liste
+  des objets lourds, `SISTER_PREFETCH_MAX`.
+- Flux COW compressé (zstd comme le principal) ou brut (~1 % du dump) ?
