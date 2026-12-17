@@ -420,3 +420,63 @@ fn failed_bgsave_refuses_writes() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static PORT_SPILL: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// Save sans COW sous `maxmemory` (écritures de fichiers en `O_DIRECT`) : tout est réécrit
+/// juste après le BGSAVE, les clés T0 partent dans les correctifs, vidés sur disque
+/// (`<tmp>.cow`) puis relus à la fin du dump. Le dump est la vue T0, les temporaires
+/// disparaissent.
+#[test]
+fn bgsave_under_writes_spills_patches_and_dumps_t0() {
+    let dir = std::env::temp_dir().join(format!("radixox-bgsave-spill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _server = start_with(*PORT_SPILL, &dir, &[("RADIXOX_SAVE_ZSTD", "0"), ("RADIXOX_MAXMEMORY", "512mb")]);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_SPILL))
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    const N: usize = 200_000;
+    let val = |i: usize, tag: &str| format!("{tag}-{i:08}-{}", "y".repeat(40));
+    // envoi brut (un pipeline du client redis de 200 000 commandes prend ~30 s en debug),
+    // écrit par un thread pendant qu'on lit les réponses (sinon le budget de sortie du
+    // serveur sous `maxmemory` l'arrête de lire)
+    let raw = TcpStream::connect(("127.0.0.1", *PORT_SPILL)).unwrap();
+    let send = |head: &str, tag: &str| {
+        use std::io::{Read, Write};
+        let mut buf = String::from(head);
+        for i in 0..N {
+            buf.push_str(&format!("SET s:{i:06} {}\r\n", val(i, tag)));
+        }
+        let mut w = raw.try_clone().unwrap();
+        let writer = std::thread::spawn(move || w.write_all(buf.as_bytes()).unwrap());
+        let want = N * "+OK\r\n".len() + if head.is_empty() { 0 } else { "+Background saving started\r\n".len() };
+        let mut got = vec![0; want];
+        (&raw).read_exact(&mut got).unwrap();
+        writer.join().unwrap();
+        String::from_utf8(got).unwrap()
+    };
+    send("", "t0");
+    // BGSAVE et la réécriture dans le même envoi : elle arrive devant le parcours
+    assert!(send("BGSAVE\r\n", "new").starts_with("+Background saving started\r\n"));
+
+    let path = dir.join("dump.rxd");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() || info_field(&mut c, "rdb_bgsave_in_progress") != "0" {
+        assert!(Instant::now() < deadline, "save pas finie après 30 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let spilled: u64 = info_field(&mut c, "rdb_last_bgsave_cow_spilled").parse().unwrap();
+    assert!(spilled > 0, "correctifs vidés sur disque");
+    let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["dump.rxd"], "temporaires supprimés");
+    let file = std::fs::read(&path).unwrap();
+    let dump = parse_dump(check_footer(&file).expect("pied valide")).expect("dump lisible");
+    assert_eq!(dump.entries.len(), N);
+    for e in &dump.entries {
+        let i: usize = std::str::from_utf8(&e.key[2..]).unwrap().parse().unwrap();
+        assert!(matches!(&e.value, Value::String(v) if v.as_ref() == val(i, "t0").as_bytes()), "vue T0 pour {i}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

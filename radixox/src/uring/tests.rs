@@ -202,6 +202,13 @@ impl Fake {
                     let res = kpwrite(fd, buf, off);
                     self.completions.push(Completion::File { res: res as i32, save });
                 }
+                Op::FileRead { fd, off, save } => {
+                    let buf = self.core.pending_file_read(save);
+                    // SAFETY: fd ouvert par le cœur pendant toute l'opération.
+                    let f = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd) };
+                    let res = rustix::io::pread(f, buf, off).map_or_else(|e| -e.raw_os_error(), |n| n as i32);
+                    self.completions.push(Completion::File { res, save });
+                }
                 Op::FileSync { fd, save } => {
                     let res = kfdatasync(fd);
                     self.completions.push(Completion::File { res, save });
@@ -710,6 +717,60 @@ fn bgsave_writes_a_consistent_dump() {
     art.load_file(crate::fs::FdSource(crate::fs::open_read(p(&dir.join("dump.rxd"))).unwrap())).unwrap();
     assert_eq!(art.len(), 5000);
     assert_eq!(art.get(b"b0"), Some(oxidart::Value::from_str("v0")), "vue T0");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save sans COW : des écritures devant le parcours produisent plus de correctifs que
+/// `SPILL_CHUNK` ; ils partent dans `<tmp>.cow`, sont relus à la fin du dump puis le
+/// fichier disparaît. Le dump relu est la vue T0.
+#[test]
+fn bgsave_spills_patches_to_disk_and_reads_them_back() {
+    let dir = std::env::temp_dir().join(format!("radixox-uring-spill-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: tests en mono-thread (RUST_TEST_THREADS=1).
+    crate::exec::persist::set_save_dir(Some(dir.to_str().unwrap().into()));
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let c = f.connect();
+    const N: usize = 60_000;
+    let val = |i: usize, tag: &str| format!("{tag}-{i:08}-{}", "x".repeat(40));
+    for chunk in (0..N).collect::<Vec<_>>().chunks(5_000) {
+        let sets: String = chunk.iter().map(|&i| format!("SET s:{i:06} {}\r\n", val(i, "t0"))).collect();
+        f.send(c, sets.as_bytes());
+        f.settle();
+        f.take(c);
+    }
+    f.send(c, b"BGSAVE\r\n");
+    f.step();
+    f.apply_ops();
+    assert_eq!(f.take(c), "+Background saving started\r\n");
+    // tout est réécrit avant que le parcours n'avance : clés T0 dans les correctifs
+    for chunk in (0..N).collect::<Vec<_>>().chunks(5_000) {
+        let sets: String = chunk.iter().map(|&i| format!("SET s:{i:06} {}\r\n", val(i, "new"))).collect();
+        f.send(c, sets.as_bytes());
+        f.step();
+        f.apply_ops();
+    }
+    f.settle();
+    f.take(c);
+    assert!(!f.core.bgsave_running());
+    f.send(c, b"INFO maxmemory\r\n");
+    f.settle();
+    let info = f.take(c);
+    let cow: u64 = info_field(&info, "save_cow_bytes").unwrap().trim().parse().unwrap();
+    assert!(cow > 2 << 20, "correctifs : {cow} octets");
+    f.send(c, b"INFO persistence\r\n");
+    f.settle();
+    let info = f.take(c);
+    let spilled: u64 = info_field(&info, "rdb_last_bgsave_cow_spilled").unwrap().trim().parse().unwrap();
+    assert!(spilled >= 2 << 20, "vidés sur disque : {spilled} octets");
+    assert!(!dir.join("dump.rxd.tmp.cow").exists() && std::fs::read_dir(&dir).unwrap().count() == 1, "temporaires supprimés");
+    crate::exec::persist::set_save_dir(None);
+    let mut art = OxidArt::new();
+    art.load_file(crate::fs::FdSource(crate::fs::open_read(p(&dir.join("dump.rxd"))).unwrap())).unwrap();
+    assert_eq!(art.len(), N);
+    for i in [0, 1, N / 2, N - 1] {
+        assert_eq!(art.get(format!("s:{i:06}").as_bytes()), Some(oxidart::Value::from_str(&val(i, "t0"))), "vue T0");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

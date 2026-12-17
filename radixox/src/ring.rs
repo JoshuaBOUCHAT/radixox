@@ -111,6 +111,11 @@ impl Sqe {
         Self { addr: buf as u64, len, ..Self::new(IoringOp::Read, fd) }
     }
 
+    /// `pread` à `off`.
+    pub fn pread(fd: Target, buf: *mut u8, len: u32, off: u64) -> Self {
+        Self { addr: buf as u64, len, off, ..Self::new(IoringOp::Read, fd) }
+    }
+
     /// `pwrite` à `off` (0 pour un descripteur non positionnable).
     pub fn write(fd: Target, buf: *const u8, len: u32, off: u64) -> Self {
         Self { addr: buf as u64, len, off, ..Self::new(IoringOp::Write, fd) }

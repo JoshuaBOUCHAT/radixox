@@ -35,6 +35,10 @@ const TRANCHE_BUDGET: u32 = 512;
 const COMPRESS_SLICE: Duration = Duration::from_micros(150);
 /// Taille à partir de laquelle une écriture part.
 const CHUNK: usize = 2 << 20;
+/// Correctifs de la save (nœuds vidés avant le parcours, SAVE_DESIGN.md « Save sans
+/// COW ») gardés en mémoire au plus : au-delà, ils partent dans `<tmp>.cow` et sont
+/// relus à la fin du dump.
+const SPILL_CHUNK: usize = CHUNK;
 /// Niveau zstd par défaut (`RADIXOX_SAVE_ZSTD`, 0 = brut).
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Part du thread que le BGSAVE s'accorde sous charge (`RADIXOX_SAVE_CPU_SHARE`).
@@ -100,6 +104,8 @@ impl Compress {
 pub enum FileOp {
     /// Écrire [`BgSave::writing`] à l'offset donné.
     Write { fd: RawFd, off: u64 },
+    /// Lire dans [`BgSave::reading_mut`] à l'offset donné (relecture des correctifs).
+    Read { fd: RawFd, off: u64 },
     /// fsync (données) du fichier.
     Sync { fd: RawFd },
 }
@@ -127,6 +133,18 @@ pub struct BgSave {
     target: Target,
     /// Fichier temporaire, une fois créé (suite demandée au démarrage).
     file: Option<OwnedFd>,
+    /// Fichier des correctifs vidés pendant la save (`<tmp>.cow`), une fois créé.
+    cow_file: Option<OwnedFd>,
+    /// Correctifs pris à oxidart, à écrire dans `cow_file`.
+    spill: Vec<u8>,
+    /// Octets écrits dans `cow_file`.
+    cow_len: u64,
+    /// Octets relus de `cow_file` et réinjectés dans le flux.
+    cow_read: u64,
+    /// L'écriture en vol vise `cow_file`.
+    writing_cow: bool,
+    /// Tampon de la lecture en vol (vide : aucune).
+    reading: Vec<u8>,
     /// Suite de fichiers à lancer (création, puis renommage final).
     fs_req: Option<FsTask>,
     /// Une suite de fichiers est en vol.
@@ -172,6 +190,11 @@ impl BgSave {
             rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC,
             rustix::fs::Mode::from_raw_mode(0o644),
         );
+        create.open(
+            &cow_path(&target),
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        );
         let mut comp = zstd.map(|c| Compress {
             z: ZstdStream::new(c.level),
             raw: Vec::with_capacity(CHUNK + CHUNK / 4),
@@ -181,7 +204,7 @@ impl BgSave {
             finished: false,
         });
         let mut fill = Vec::with_capacity(CHUNK + CHUNK / 4);
-        let cur = match &mut comp {
+        let mut cur = match &mut comp {
             Some(c) => {
                 let cur = art.save_start_at(&mut c.raw, &target.pos);
                 c.crc.update(&c.raw);
@@ -189,11 +212,18 @@ impl BgSave {
             }
             None => art.save_start_at(&mut fill, &target.pos),
         };
+        cur.hold_tail();
         let start_took = t0.elapsed();
         Ok(Self {
             id: 0,
             target,
             file: None,
+            cow_file: None,
+            spill: Vec::new(),
+            cow_len: 0,
+            cow_read: 0,
+            writing_cow: false,
+            reading: Vec::new(),
             fs_req: Some(create),
             fs_in_flight: false,
             pos: 0,
@@ -231,7 +261,7 @@ impl BgSave {
         match self.phase {
             // Morceau plein en attente du disque : le DFS ne produit plus, seule
             // la compression peut avancer.
-            Phase::Walk if self.blocked() => self.comp.as_ref().is_some_and(|c| c.pending() > 0),
+            Phase::Walk if self.blocked() || self.tail_wait() => self.comp.as_ref().is_some_and(|c| c.pending() > 0),
             Phase::Walk | Phase::Drain => true,
             Phase::Flush => self.comp.as_ref().is_some_and(|c| c.pending() > 0 || !c.finished),
             Phase::Sync | Phase::Finalize | Phase::Done => false,
@@ -244,6 +274,16 @@ impl BgSave {
         (!self.writing.is_empty() || self.file.is_none()) && self.fill.len() >= CHUNK
     }
 
+    /// Arrêtée avant les derniers correctifs, en attente de la relecture des siens.
+    fn tail_wait(&self) -> bool {
+        self.cur.as_ref().is_some_and(|c| c.at_tail()) && !self.readback_done()
+    }
+
+    /// Correctifs vidés sur disque tous écrits et relus.
+    fn readback_done(&self) -> bool {
+        self.spill.is_empty() && !self.writing_cow && self.reading.is_empty() && self.cow_read == self.cow_len
+    }
+
     /// Une tranche de calcul : DFS, vidage ou compression.
     pub fn slice(&mut self, art: &mut OxidArt) {
         if self.err.is_some() {
@@ -254,8 +294,13 @@ impl BgSave {
             Phase::Walk => {
                 // Disque en retard (morceau plein en attente) : on ne produit plus.
                 let room = self.comp.as_ref().is_none_or(|c| c.pending() < c.backlog);
-                if !self.blocked() && room {
-                    let cur = self.cur.as_mut().expect("curseur pendant le DFS");
+                let readback = self.readback_done();
+                let blocked = self.blocked();
+                let cur = self.cur.as_mut().expect("curseur pendant le DFS");
+                if cur.at_tail() && readback {
+                    cur.release_tail();
+                }
+                if !blocked && room && !cur.at_tail() {
                     let done = match &mut self.comp {
                         Some(c) => {
                             let before = c.raw.len();
@@ -278,6 +323,10 @@ impl BgSave {
                         }
                         self.phase = Phase::Drain;
                     }
+                }
+                // correctifs au-delà de `SPILL_CHUNK` : sur disque (relus à la fin)
+                if self.cur.as_ref().is_some_and(|c| !c.at_tail()) && self.spill.is_empty() && art.save_cow_len() >= SPILL_CHUNK {
+                    self.spill = art.save_cow_take();
                 }
                 self.compress_slice();
             }
@@ -320,7 +369,7 @@ impl BgSave {
     /// Prochaine opération de fichier à soumettre, s'il y en a une (au plus une
     /// en vol). `None` aussi quand le BGSAVE est fini ou en erreur.
     pub fn next_file_op(&mut self) -> Option<FileOp> {
-        if !self.writing.is_empty() || matches!(self.phase, Phase::Sync | Phase::Finalize | Phase::Done) {
+        if !self.writing.is_empty() || !self.reading.is_empty() || matches!(self.phase, Phase::Sync | Phase::Finalize | Phase::Done) {
             return None;
         }
         let fd = self.file.as_ref()?.as_raw_fd();
@@ -343,6 +392,25 @@ impl BgSave {
             self.writing = buf;
             return Some(FileOp::Write { fd, off: self.pos });
         }
+        if let Some(cow) = &self.cow_file {
+            let cfd = cow.as_raw_fd();
+            if !self.spill.is_empty() {
+                self.writing = core::mem::take(&mut self.spill);
+                self.writing_cow = true;
+                return Some(FileOp::Write { fd: cfd, off: self.cow_len });
+            }
+            if self.cur.as_ref().is_some_and(|c| c.at_tail()) && self.cow_read < self.cow_len {
+                if self.cow_read == 0 {
+                    // écrit en `O_DIRECT` sous `maxmemory` (`direct.rs`) : relu à travers le
+                    // cache de pages, dans un tampon ordinaire
+                    let fl = rustix::fs::fcntl_getfl(cow).ok()?;
+                    let _ = rustix::fs::fcntl_setfl(cow, fl - rustix::fs::OFlags::DIRECT);
+                }
+                let n = (self.cow_len - self.cow_read).min(CHUNK as u64) as usize;
+                self.reading = vec![0; n];
+                return Some(FileOp::Read { fd: cfd, off: self.cow_read });
+            }
+        }
         if last {
             self.phase = Phase::Sync;
             return Some(FileOp::Sync { fd });
@@ -360,24 +428,74 @@ impl BgSave {
         let len = self.writing.len();
         if res < 0 {
             self.err = Some(Error::from(radixox_lib::sys::OsError(-res)));
-        } else if (res as usize) < len {
-            // Écriture courte (disque plein…) : le reste repart.
-            self.writing.drain(..res as usize);
-            self.pos += res as u64;
-            return;
         } else {
-            self.pos += len as u64;
+            let n = res as usize;
+            if self.writing_cow {
+                self.cow_len += n as u64;
+            } else {
+                self.pos += n as u64;
+            }
+            if n < len {
+                // Écriture courte (disque plein…) : le reste repart.
+                self.writing.drain(..n);
+                return;
+            }
         }
         self.writes += 1;
         let mut buf = core::mem::take(&mut self.writing);
-        buf.clear();
-        self.spare = buf;
+        if core::mem::take(&mut self.writing_cow) {
+            // tampon des correctifs : rendu (la mémoire est le but du vidage)
+            drop(buf);
+        } else {
+            buf.clear();
+            self.spare = buf;
+        }
+    }
+
+    /// Correctifs vidés sur disque pendant cette save (octets).
+    pub fn cow_spilled(&self) -> u64 {
+        self.cow_len
+    }
+
+    /// Une lecture des correctifs est en vol.
+    pub fn reading_in_flight(&self) -> bool {
+        !self.reading.is_empty()
+    }
+
+    /// Tampon de la lecture en vol.
+    pub fn reading_mut(&mut self) -> &mut [u8] {
+        &mut self.reading
+    }
+
+    /// Fin d'une lecture des correctifs : réinjectés dans le flux (avant la fin du dump).
+    pub fn read_done(&mut self, res: i32) {
+        let buf = core::mem::take(&mut self.reading);
+        if res <= 0 {
+            let e = if res < 0 { -res } else { rustix::io::Errno::IO.raw_os_error() };
+            self.err = Some(Error::from(radixox_lib::sys::OsError(e)));
+            return;
+        }
+        let data = &buf[..res as usize];
+        match &mut self.comp {
+            Some(c) => {
+                c.raw.extend_from_slice(data);
+                c.crc.update(data);
+            }
+            None => self.fill.extend_from_slice(data),
+        }
+        self.cow_read += res as u64;
     }
 
     /// Écriture partielle à reprendre : même tampon, offset avancé.
     pub fn resume_write(&self) -> Option<FileOp> {
-        let fd = self.file.as_ref()?.as_raw_fd();
-        (!self.writing.is_empty()).then_some(FileOp::Write { fd, off: self.pos })
+        if self.writing.is_empty() {
+            return None;
+        }
+        Some(if self.writing_cow {
+            FileOp::Write { fd: self.cow_file.as_ref()?.as_raw_fd(), off: self.cow_len }
+        } else {
+            FileOp::Write { fd: self.file.as_ref()?.as_raw_fd(), off: self.pos }
+        })
     }
 
     /// Fin du fsync : reste le `rename` et le fsync du dossier, hors de la
@@ -392,6 +510,7 @@ impl BgSave {
         let t = &self.target;
         let mut fin = FsTask::new();
         fin.rename(&fs::join(&t.dir, &t.tmp), &fs::join(&t.dir, &t.name));
+        fin.unlink(&cow_path(t), true);
         fin.sync_dir(&t.dir);
         self.fs_req = Some(fin);
         self.finalize_took = self.start.elapsed();
@@ -416,7 +535,10 @@ impl BgSave {
         }
         match err {
             Some(e) => self.err = Some(e),
-            None => self.file = t.take_file(0),
+            None => {
+                self.file = t.take_file(0);
+                self.cow_file = t.take_file(1);
+            }
         }
     }
 
@@ -456,6 +578,7 @@ impl BgSave {
         }
         self.phase = Phase::Done;
         let _ = rustix::fs::unlink(&fs::join(&self.target.dir, &self.target.tmp));
+        let _ = rustix::fs::unlink(&cow_path(&self.target));
     }
 
     /// Le fsync final est en vol.
@@ -465,6 +588,11 @@ impl BgSave {
 
     /// Une écriture, un fsync ou une suite de fichiers est en vol.
     pub fn in_flight(&self) -> bool {
-        !self.writing.is_empty() || self.phase == Phase::Sync || self.fs_in_flight
+        !self.writing.is_empty() || !self.reading.is_empty() || self.phase == Phase::Sync || self.fs_in_flight
     }
+}
+
+/// Fichier des correctifs vidés pendant la save : `<tmp>.cow`, à côté du temporaire.
+fn cow_path(t: &Target) -> String {
+    fs::join(&t.dir, &format!("{}.cow", t.tmp))
 }

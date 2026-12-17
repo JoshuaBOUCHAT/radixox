@@ -334,6 +334,12 @@ impl Server {
                     // Sinon la copie dans le cache de pages se fait dans notre `enter`.
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }
+                Op::FileRead { fd, off, save } => {
+                    // Le tampon reste intact jusqu'au CQE (invariant du BGSAVE).
+                    let buf = self.core.pending_file_read(save);
+                    let sqe = Sqe::pread(Target::Fd(fd), buf.as_mut_ptr(), buf.len() as u32, off).user_data(ud(K_FILE, save));
+                    if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
+                }
                 Op::FileSync { fd, save } => {
                     let sqe = Sqe::fsync(Target::Fd(fd), ring::FSYNC_DATASYNC).user_data(ud(K_FILE, save));
                     match self.direct.take_end(fd) {

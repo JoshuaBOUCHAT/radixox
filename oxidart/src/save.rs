@@ -304,6 +304,17 @@ impl OxidSave {
 }
 
 impl OxidArt {
+    /// Octets de correctifs en mémoire (save en cours).
+    pub fn save_cow_len(&self) -> usize {
+        self.save.cow.len()
+    }
+
+    /// Prend les correctifs en mémoire, pour les vider sur disque ; ils seront à
+    /// réinjecter dans le flux à [`SaveCursor::at_tail`]. Leur condensé reste compté.
+    pub fn save_cow_take(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.save.cow)
+    }
+
     /// Chemin complet (clé) du nœud `idx` par ses `parent_idx`. `false` s'il n'est pas
     /// sous la racine des clés (espace interne, sous-arbre détaché).
     pub(crate) fn node_path(&self, idx: u32, out: &mut Vec<u8>) -> bool {
@@ -653,6 +664,10 @@ pub struct SaveCursor {
     stack: Vec<Frame>,
     /// La pile décrit l'arbre actuel (faux après une pause du parcours).
     stack_valid: bool,
+    /// L'appelant vide les correctifs sur disque (`save_cow_take`) : la save s'arrête
+    /// avant d'écrire ceux restés en mémoire (`at_tail`), le temps qu'il réinjecte les
+    /// siens dans le flux, puis `release_tail`.
+    hold: bool,
     /// Le parcours a avancé `pos` dans cette tranche : une pause n'y est permise
     /// qu'ensuite (sinon la tranche suivante, repartie de `pos`, referait la même
     /// descente sans fin).
@@ -685,6 +700,23 @@ pub struct SaveCursor {
 impl SaveCursor {
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Les correctifs vidés sur disque seront réinjectés par l'appelant : la save
+    /// s'arrêtera à [`at_tail`](Self::at_tail).
+    pub fn hold_tail(&mut self) {
+        self.hold = true;
+    }
+
+    /// Arrêtée avant les derniers correctifs : plus aucun vidage, ceux pris par
+    /// `save_cow_take` sont complets ; à réinjecter dans le flux, puis
+    /// [`release_tail`](Self::release_tail).
+    pub fn at_tail(&self) -> bool {
+        self.hold && self.phase == Phase::Tail
+    }
+
+    pub fn release_tail(&mut self) {
+        self.hold = false;
     }
 
     /// Condensé de ce qui a été écrit ; complet quand la save est finie.
@@ -856,6 +888,7 @@ impl OxidArt {
         SaveCursor {
             stack: Vec::new(),
             stack_valid: false,
+            hold: false,
             moved: false,
             phase: Phase::Walk,
             path: Vec::new(),
@@ -961,6 +994,10 @@ impl OxidArt {
                     }
                     None => cur.phase = Phase::Tail,
                 },
+                Phase::Tail if cur.hold => {
+                    cur.pause();
+                    return false;
+                }
                 Phase::Tail => {
                     out.extend_from_slice(&self.save.cow);
                     self.save.cow = Vec::new();

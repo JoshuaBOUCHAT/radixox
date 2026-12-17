@@ -829,10 +829,29 @@ SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plu
 - tests : `random_restructuring_during_save`, `merges_and_splits_ahead_of_walk_keep_t0`,
   `overwritten_before_walk_go_to_patches`, plus tous les tests de save existants.
 
-**Reste** : `cow` est en mémoire jusqu'à la fin (étape 3 : flux sur disque, 4 tampons
-`O_DIRECT`, préallocation) ; liste des valeurs gardées non bornée ; admission avant la
-fenêtre ; éviction et GC pendant la save ; préchargements PF1/PF2 et pipeline du vidage ;
-séries triées fusionnées au chargement (v1 : insertion clé par clé).
+**Fait, côté serveur** (`radixox/src/exec/bgsave.rs`) : les correctifs partent sur disque.
+Dès que `cow` atteint `SPILL_CHUNK` (2 Mio) et qu'aucun vidage n'est en vol, le parcours le
+prend (`save_cow_take`) et l'écrit dans `<tmp>.cow` (second fichier, même file
+d'écriture que le dump, `O_DIRECT` sous `maxmemory` comme lui). Le curseur est retenu
+avant la queue (`hold_tail`) : à la fin du parcours, le fichier est relu par morceaux de
+`CHUNK` (`Op::FileRead`, `pread`) et recopié dans le dump (compressé avec lui) ; la queue
+restée en mémoire suit, puis `T_END`. `<tmp>.cow` est supprimé à la fin comme à
+l'abandon. `INFO persistence` : `rdb_last_bgsave_cow_spilled` (octets vidés sur disque).
+Tests : `bgsave_spills_patches_to_disk_and_reads_them_back` (faux noyau),
+`bgsave_under_writes_spills_patches_and_dumps_t0` (binaire, 200k clés réécrites sous
+`maxmemory`, dump = T0).
+
+**Trouvé en passant** : une libération par tranches (FLUSHALL, UNLINK de préfixe) est gelée
+pendant la save, mais `free_step` la comptait comme du travail : la boucle au repos tournait
+dessus sans jamais donner sa tranche à la save (blocage). Elle ne compte plus pendant une
+save (`free_jobs_ready`).
+
+**Reste** : préallocation (`fallocate` / `ftruncate`) et 4 tampons dédiés ; `cow` peut
+encore grossir en mémoire pendant qu'un vidage est en vol (pas de contre-pression : admission
+avant la fenêtre) ; liste des valeurs gardées non bornée ; éviction et GC pendant la save ;
+préchargements PF1/PF2 et pipeline du vidage ; séries triées fusionnées au chargement (v1 :
+insertion clé par clé) ; réécriture de l'AOF par le même mécanisme (elle passe déjà par le
+BGSAVE).
 
 ### Questions ouvertes
 

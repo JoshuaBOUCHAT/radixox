@@ -324,6 +324,8 @@ pub enum Op {
     FileWrite { fd: i32, off: u64, save: u32 },
     /// fsync (données) du fichier de BGSAVE.
     FileSync { fd: i32, save: u32 },
+    /// Lecture des correctifs du BGSAVE `save` dans [`Core::pending_file_read`].
+    FileRead { fd: i32, off: u64, save: u32 },
     /// Écrire [`Core::pending_journal_write`]`(writer)` dans le segment de l'AOF à `off`.
     /// `link` : l'op suivante (le `JournalSync` du cycle) lui est liée
     /// (`IOSQE_IO_LINK`), soumise dans la même tournée.
@@ -1629,7 +1631,7 @@ impl Core {
     /// tranche de BGSAVE (hors attente du disque), plafond de CPU ou non.
     pub fn has_background(&self) -> bool {
         !self.conn_jobs.is_empty()
-            || !self.jobs.is_empty()
+            || self.free_jobs_ready()
             || self.bgsave.as_ref().is_some_and(|b| b.wants_slice())
             || self.gc.pass.is_some()
             || self.gc.compact.is_some()
@@ -1708,6 +1710,14 @@ impl Core {
         }
     }
 
+    /// Tampon de la lecture en vol (`Op::FileRead`) du BGSAVE `save` : intact jusqu'au CQE.
+    pub fn pending_file_read(&mut self, save: u32) -> &mut [u8] {
+        match self.bgsave.iter_mut().chain(&mut self.bgsave_dead).find(|b| b.id == save) {
+            Some(b) => b.reading_mut(),
+            None => &mut [],
+        }
+    }
+
     /// Octets de l'écriture en vol (`Op::FileWrite`) du BGSAVE `save`.
     pub fn pending_file_write(&self, save: u32) -> &[u8] {
         self.bgsave.iter().chain(&self.bgsave_dead).find(|b| b.id == save).map_or(&[], |b| b.writing())
@@ -1745,6 +1755,8 @@ impl Core {
         let bg = self.bgsave.as_mut().unwrap();
         if bg.syncing() {
             bg.sync_done(res);
+        } else if bg.reading_in_flight() {
+            bg.read_done(res);
         } else {
             bg.write_done(res);
             if let Some(op) = bg.resume_write() {
@@ -1760,6 +1772,7 @@ impl Core {
         self.ops.push(match op {
             FileOp::Write { fd, off } => Op::FileWrite { fd, off, save },
             FileOp::Sync { fd } => Op::FileSync { fd, save },
+            FileOp::Read { fd, off } => Op::FileRead { fd, off, save },
         });
     }
 
@@ -1798,6 +1811,7 @@ impl Core {
             if let Err(e) = &res {
                 radixox_lib::rx_eprintln!("[bgsave] échec : {e}");
             }
+            self.persist.last_cow_spilled = bg.cow_spilled();
             self.persist.bgsave_finished(Instant::now(), res.is_ok());
             let target = bg.target().clone();
             if let Some(w) = &mut self.aof {
@@ -3505,7 +3519,7 @@ impl Core {
     /// libération, BGSAVE) : la boucle doit envoyer les réponses du tour avant
     /// de la faire (RUNTIME_ARCH.md §2).
     pub fn has_jobs(&self) -> bool {
-        !self.conn_jobs.is_empty() || !self.jobs.is_empty() || self.bgsave_slice_due() || self.gc.pass.is_some() || self.gc.compact.is_some() || self.gc.compact_more.is_some()
+        !self.conn_jobs.is_empty() || self.free_jobs_ready() || self.bgsave_slice_due() || self.gc.pass.is_some() || self.gc.compact.is_some() || self.gc.compact_more.is_some()
     }
 
     /// Une tranche de BGSAVE est à faire à ce tour-ci (pas de tranche à
@@ -3866,7 +3880,18 @@ impl Core {
         }
     }
 
+    /// Des libérations par tranches peuvent avancer : gelées pendant une save (ses
+    /// sous-arbres détachés sont encore à écrire), elles ne comptent pas comme du
+    /// travail, sinon la boucle au repos tournerait sur elles sans laisser la save
+    /// avancer.
+    fn free_jobs_ready(&self) -> bool {
+        !self.jobs.is_empty() && !self.art.is_saving()
+    }
+
     fn free_step(&mut self) -> bool {
+        if !self.jobs.is_empty() && self.art.is_saving() {
+            return false;
+        }
         let Some(mut job) = self.jobs.pop_front() else {
             // grands ZSet supprimés (libération par tranches, gelée pendant une save)
             if !self.art.zset_free_pending() {
