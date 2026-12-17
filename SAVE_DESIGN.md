@@ -285,7 +285,7 @@ pied          u32 LE crc32 (IEEE, crc32fast) de tout ce qui précède | "RXDE"
 
 ### Compression (implémentée 2026-10-11, remplace la décision du 2026-10-10)
 - **Tout sur la boucle de service, pas de thread** (règle de l'utilisateur : architecture mono-boucle). La compression zstd avance par tranches entre deux `yield`, comme le DFS. Code : `oxidart/src/compress.rs` (`ZstdStream`, `ZstdReader`), `radixox/src/bin/resp_cmd/bgsave.rs`.
-- **Paramètres** : `RADIXOX_SAVE_ZSTD=<niveau>` (**défaut 3**, choix de l'utilisateur 2026-10-11 : dump compact, bon compromis général ; 0 : dump brut) ; `RADIXOX_SAVE_BACKLOG_MB` (défaut 64) = brut en attente de compression au plus. Le tampon couvre les deux modes proposés le 2026-10-10 : **grand** → le DFS finit vite, la barrière se ferme tôt et la compression continue depuis la RAM (le mode « dump brut sur tmpfs puis compression forte », sans fichier intermédiaire ni double écriture) ; **petit** → le DFS attend le compresseur (compression à la volée, barrière ouverte plus longtemps, pour les charges peu écrivantes).
+- **Paramètres** : `RADIXOX_SAVE_ZSTD=<niveau>` (**défaut 3**, choix de l'utilisateur 2026-10-11 : dump compact, bon compromis général ; 0 : dump brut). (`RADIXOX_SAVE_BACKLOG_MB`, brut en attente de compression jusqu'à 64 Mio pour fermer la barrière COW tôt, **retiré le 2026-12-17** : sans images, une barrière ouverte plus longtemps ne coûte plus de mémoire ; la compression se fait à la volée dans les tampons prêtés, voir « Fait : tampons prêtés par la réserve du GC » plus bas.)
 - **Pipeline d'un tour** : une tranche de DFS dans `raw` (crc du fichier brut au fil de l'eau, pied ajouté dans `raw` à la fin du DFS) → une tranche de compression (`COMPRESS_SLICE` = 150 µs, au moins un bloc) de `raw` vers `fill` → écriture de `fill` par le double buffer existant. La barrière se ferme et la liste différée se vide à la fin du DFS ; l'emplacement de save n'est libéré qu'après la fin de la frame et la finalisation du fichier.
 - **Format : une seule frame zstd standard** contenant le fichier brut (flux + pied) ; `zstd -d` le redonne. Même nom `dump.rxd` ; au reload, `load_file` reconnaît le magic zstd et décompresse au fil de la lecture (`ZstdReader`, un `Read`), le constructeur ne change pas. Le crc du pied porte sur le brut.
 - **Pourquoi pas les morceaux indépendants de 1–4 MB prévus avant** (mesuré, `oxidart/examples/zstd_tranche.rs`) : à partir du niveau 12, chaque début de frame coûte 3–6 ms d'un bloc (initialisation des tables) ; une frame unique ne le paie qu'une fois et gagne ~3 % de ratio. Les morceaux indépendants servaient à décompresser en parallèle (inutile en mono-thread) et à garder un morceau brut (zstd le fait déjà par bloc).
@@ -866,7 +866,33 @@ Mesuré (test `writes_keep_evicting_during_a_save`, 64 Mio pleins, `allkeys-rand
 n'a pas encore évacués et aux tampons de la save (morceaux de 2 Mio) pris sur les données
 (quelques Mio évincés pour eux à 64 Mio).
 
-**Reste** : préallocation (`fallocate` / `ftruncate`) et 4 tampons dédiés ; une écriture
+**Fait : tampons prêtés par la réserve du GC** (idée de l'utilisateur, 2026-12-17). Avant,
+une save allouait ses tampons au démarrage (2,5 Mio × 3, plus la copie alignée `O_DIRECT`,
+plus jusqu'à 64 Mio de brut en attente de compression) : sur une base pleine, pris sur les
+données (éviction ou `-OOM` au démarrage de chaque save). Maintenant :
+- le pool prête des pages entières de la réserve du GC (`pool::lend_page`, au plus la
+  réserve, `max(2 pages, vivants / 32)`), déjà retirée de la limite des données ; comptées
+  dans la réserve tenue, hors du réutilisable ; le GC ne démarre pas de passe tant qu'il ne
+  lui reste pas une page (`gc_budget`), et marque dans ce qui reste ;
+- `SAVE_BUFS` = 4 tampons : une page chacun, ou des parts égales (1 Mio à 64 Mio de
+  `maxmemory`, réserve de 2 pages) ; sans pool, 4 × 1 Mio alignés sur le tas ;
+- le sérialiseur s'arrête à `STAGE_LIMIT` = 64 Kio (`save_step_limited`), les grandes
+  chaînes partent par morceaux (`COPY_PIECE`, la sortie ne grossit jamais d'une valeur
+  entière) ; la sortie est compressée (`compress_into`) ou recopiée tout de suite dans le
+  tampon du dump ; tous les tampons en attente du disque, la production s'arrête ;
+- les correctifs passent d'oxidart à leur tampon à chaque tranche (`save_cow_move`) ;
+  plein, il part dans `<tmp>.cow` ; à la fin du parcours : fichier relu dans un tampon,
+  puis le tampon en cours, puis ce qui reste en mémoire ;
+- `O_DIRECT` sans recopie (`Direct::prepare_padded`) : tampons alignés, dernier bloc
+  complété de zéros sur place, fichier tronqué à sa fin logique comme avant.
+Mesuré (`writes_keep_evicting_during_a_save`, 64 Mio pleins) : `-OOM` pendant la save
+0 à 2 sur 3 000 à 9 000 écritures (avant : 0 à 42 %), une clé évincée par clé écrite (avant :
+~27), 0 infraction, pic 53–54 Mo.
+
+Limite : une entrée de conteneur (champ de Hash, membre) part entière dans la sortie du
+parcours, au-delà de `STAGE_LIMIT` si elle est grande.
+
+**Reste** : préallocation (`fallocate` / `ftruncate`) ; une écriture
 dans un nœud intact le vide sans que l'admission ne compte ce vidage (borné par nœud, mais
 pas réservé) ; liste des valeurs gardées non bornée ; lectures qui ne purgent toujours pas
 les clés expirées pendant une save (§2.C) ; `same_limit.sh` tendu à refaire machine au repos

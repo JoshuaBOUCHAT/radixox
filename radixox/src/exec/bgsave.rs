@@ -2,18 +2,28 @@
 //! synchrone, avancée d'une tranche à la fois par la boucle, qui demande ses
 //! écritures de fichier au lieu de les faire.
 //!
-//! Déroulé : DFS par tranches (barrière COW ouverte) → fermeture de la barrière
-//! et vidage par tranches de la liste différée valart → fin de la compression
-//! zstd → dernières écritures → fsync → `rename` sur `dump.rxd` → fsync du
-//! dossier. La création du fichier et le renommage final sont des suites
-//! [`FsTask`] exécutées hors de la boucle (DURABILITY_DESIGN.md §8.6) : le DFS
-//! commence sans attendre le fichier. Le DFS remplit `fill` (ou le flux brut à compresser) ; quand `fill`
-//! dépasse `CHUNK` et qu'aucune écriture n'est en vol, il devient l'écriture
-//! en vol (double tampon : `fill` / `spare` / `writing`).
+//! Déroulé : parcours par tranches (save sans COW : les nœuds modifiés avant leur passage
+//! sont vidés dans les correctifs) → fermeture de la barrière et vidage par tranches de la
+//! liste différée valart → fin de la compression zstd → dernières écritures → fsync →
+//! `rename` sur `dump.rxd` → fsync du dossier. La création des fichiers et le renommage
+//! final sont des suites [`FsTask`] exécutées hors de la boucle (DURABILITY_DESIGN.md §8.6).
+//!
+//! **Tampons prêtés par la réserve du GC** (SAVE_DESIGN.md) : [`SAVE_BUFS`] tampons de
+//! taille fixe taillés dans des pages de la réserve du pool ([`radixox_lib::pool::lend_page`]),
+//! déjà retirée de la limite des données : la save ne prend aucune mémoire de plus. Alignés,
+//! de taille multiple du bloc : écrits en `O_DIRECT` sans recopie. Le parcours produit au
+//! plus [`STAGE_LIMIT`] octets bruts à la fois, compressés ou recopiés tout de suite dans le
+//! tampon du dump ; tous les tampons en attente du disque, la production s'arrête. Les
+//! correctifs passent d'oxidart à leur tampon à chaque tranche ; plein, il part dans
+//! `<tmp>.cow`. À la fin du parcours : le fichier relu, puis le tampon en cours, puis ce
+//! qui reste en mémoire.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+use alloc::collections::VecDeque;
+use core::alloc::Layout;
+use core::ptr::NonNull;
 use core::time::Duration;
 use radixox_lib::rx_eprintln;
 use radixox_lib::sys::{self, Instant};
@@ -23,33 +33,33 @@ use oxidart::save::format;
 use oxidart::{OxidArt, SaveCursor};
 use rustix::fd::{AsRawFd, OwnedFd, RawFd};
 
+use crate::direct::BLOCK;
 use crate::error::{Error, Result};
 use crate::fs;
 
 use super::fs_task::FsTask;
 use super::persist::Target;
 
-/// Budget d'une tranche de DFS ou de vidage (nœuds).
+/// Budget d'une tranche de parcours ou de vidage (nœuds).
 const TRANCHE_BUDGET: u32 = 512;
-/// Durée visée d'une tranche de compression.
-const COMPRESS_SLICE: Duration = Duration::from_micros(150);
-/// Taille à partir de laquelle une écriture part.
-const CHUNK: usize = 2 << 20;
-/// Correctifs de la save (nœuds vidés avant le parcours, SAVE_DESIGN.md « Save sans
-/// COW ») gardés en mémoire au plus : au-delà, ils partent dans `<tmp>.cow` et sont
-/// relus à la fin du dump.
-const SPILL_CHUNK: usize = CHUNK;
+/// Tampons d'écriture d'une save : un en vol, un par flux qui se remplit (dump,
+/// correctifs), un d'avance.
+pub const SAVE_BUFS: usize = 4;
+/// Taille d'un tampon quand la réserve prête assez de pages (une page chacun).
+const BUF_MAX: usize = radixox_lib::pool::PAGE;
+/// Taille d'un tampon sans pool (tampons alignés sur le tas).
+const BUF_HEAP: usize = 1 << 20;
+/// Octets bruts produits par le parcours avant d'être passés au tampon du dump.
+const STAGE_LIMIT: usize = 64 << 10;
 /// Niveau zstd par défaut (`RADIXOX_SAVE_ZSTD`, 0 = brut).
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 /// Part du thread que le BGSAVE s'accorde sous charge (`RADIXOX_SAVE_CPU_SHARE`).
 pub const DEFAULT_CPU_SHARE: f64 = 0.1;
 
-/// Paramètres de compression (`RADIXOX_SAVE_ZSTD`, `RADIXOX_SAVE_BACKLOG_MB`).
+/// Paramètres de compression (`RADIXOX_SAVE_ZSTD`).
 #[derive(Clone, Copy)]
 pub struct ZstdConf {
     level: i32,
-    /// Brut en attente de compression, au plus : plein, le DFS attend.
-    backlog: usize,
 }
 
 pub fn zstd_conf() -> Option<ZstdConf> {
@@ -63,9 +73,7 @@ pub fn zstd_conf() -> Option<ZstdConf> {
     if level == 0 {
         return None;
     }
-    let level = level.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level());
-    let mb: usize = sys::env_parse("RADIXOX_SAVE_BACKLOG_MB", 64);
-    Some(ZstdConf { level, backlog: mb.max(1) << 20 })
+    Some(ZstdConf { level: level.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level()) })
 }
 
 /// Part du thread accordée au BGSAVE sous charge (entre 0 et 1).
@@ -82,21 +90,112 @@ pub fn cpu_share() -> f64 {
     }
 }
 
-struct Compress {
-    z: ZstdStream,
-    /// Flux brut produit par le DFS ; `raw[pos..]` reste à compresser.
-    raw: Vec<u8>,
-    pos: usize,
-    backlog: usize,
-    /// crc du fichier brut (le pied est dans la frame zstd).
-    crc: crc32fast::Hasher,
-    finished: bool,
+/// Tampon d'écriture de taille fixe : `[start, len)` reste à écrire.
+struct Buf {
+    ptr: NonNull<u8>,
+    cap: usize,
+    len: usize,
+    start: usize,
 }
 
-impl Compress {
-    fn pending(&self) -> usize {
-        self.raw.len() - self.pos
+impl Buf {
+    fn room(&self) -> usize {
+        self.cap - self.len
     }
+
+    fn spare(&mut self) -> &mut [u8] {
+        // SAFETY: `[len, cap)` est dans le tampon, à nous seuls (pas en vol).
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(self.len), self.cap - self.len) }
+    }
+
+    fn data(&self) -> &[u8] {
+        // SAFETY: `[start, len)` est écrit.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(self.start), self.len - self.start) }
+    }
+
+    fn whole(&mut self) -> &mut [u8] {
+        // SAFETY: tout le tampon, à nous seuls (pas en vol).
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap) }
+    }
+
+    /// Zéros après la fin jusqu'au bloc : une écriture `O_DIRECT` part arrondie au bloc
+    /// sans recopie (`Direct::prepare_padded`).
+    fn pad(&mut self) {
+        let end = self.len.next_multiple_of(BLOCK).min(self.cap);
+        // SAFETY: `[len, end)` est dans le tampon.
+        unsafe { core::ptr::write_bytes(self.ptr.as_ptr().add(self.len), 0, end - self.len) };
+    }
+}
+
+/// Les tampons de la save : pages prêtées par la réserve du GC (rendues à la fin), ou
+/// tas aligné sans pool.
+struct Bufs {
+    free: Vec<Buf>,
+    pages: Vec<NonNull<u8>>,
+    heap: Option<(NonNull<u8>, Layout)>,
+    size: usize,
+}
+
+impl Bufs {
+    fn new() -> Self {
+        let lend = radixox_lib::pool::lendable_pages().min(SAVE_BUFS);
+        let pages: Vec<NonNull<u8>> = (0..lend).map_while(|_| radixox_lib::pool::lend_page()).collect();
+        let mut free = Vec::with_capacity(SAVE_BUFS);
+        if pages.is_empty() {
+            let layout = Layout::from_size_align(BUF_HEAP * SAVE_BUFS, BLOCK).expect("tampons de save");
+            // SAFETY: taille non nulle.
+            let ptr = NonNull::new(unsafe { alloc::alloc::alloc(layout) }).expect("tampons de save");
+            for i in 0..SAVE_BUFS {
+                // SAFETY: `i * BUF_HEAP` dans l'allocation.
+                free.push(Buf { ptr: unsafe { ptr.add(i * BUF_HEAP) }, cap: BUF_HEAP, len: 0, start: 0 });
+            }
+            return Self { free, pages, heap: Some((ptr, layout)), size: BUF_HEAP };
+        }
+        // 4 tampons : une page chacun, ou des parts égales des pages prêtées (multiples du
+        // bloc : 1 Mio à 2 pages, 512 Kio à 1)
+        let size = (pages.len() * radixox_lib::pool::PAGE / SAVE_BUFS).min(BUF_MAX);
+        let per_page = radixox_lib::pool::PAGE / size;
+        for &p in &pages {
+            for j in 0..per_page {
+                if free.len() < SAVE_BUFS {
+                    // SAFETY: `j * size` dans la page.
+                    free.push(Buf { ptr: unsafe { p.add(j * size) }, cap: size, len: 0, start: 0 });
+                }
+            }
+        }
+        Self { free, pages, heap: None, size }
+    }
+
+    fn take(&mut self) -> Option<Buf> {
+        self.free.pop()
+    }
+
+    fn give(&mut self, mut b: Buf) {
+        b.len = 0;
+        b.start = 0;
+        self.free.push(b);
+    }
+}
+
+impl Drop for Bufs {
+    fn drop(&mut self) {
+        for &p in &self.pages {
+            // SAFETY: pages prêtées à cette save ; plus rien en vol (le cœur garde un BGSAVE
+            // abandonné tant qu'une opération est en vol).
+            unsafe { radixox_lib::pool::take_back(p) };
+        }
+        if let Some((ptr, layout)) = self.heap {
+            // SAFETY: alloué par `Bufs::new` avec ce `layout`.
+            unsafe { alloc::alloc::dealloc(ptr.as_ptr(), layout) };
+        }
+    }
+}
+
+/// Flux visé par un tampon plein.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Dump,
+    Cow,
 }
 
 /// Opération de fichier demandée par le BGSAVE.
@@ -113,7 +212,7 @@ pub enum FileOp {
 /// Où en est le BGSAVE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// DFS (barrière ouverte), compression au fil de l'eau.
+    /// Parcours (barrière ouverte), compression au fil de l'eau.
     Walk,
     /// Barrière fermée, liste différée valart vidée par tranches.
     Drain,
@@ -133,35 +232,41 @@ pub struct BgSave {
     target: Target,
     /// Fichier temporaire, une fois créé (suite demandée au démarrage).
     file: Option<OwnedFd>,
-    /// Fichier des correctifs vidés pendant la save (`<tmp>.cow`), une fois créé.
+    /// Fichier où partent les correctifs pendant la save, une fois créé.
     cow_file: Option<OwnedFd>,
-    /// Correctifs pris à oxidart, à écrire dans `cow_file`.
-    spill: Vec<u8>,
+    bufs: Bufs,
+    /// Tampon du dump qui se remplit.
+    dump: Option<Buf>,
+    /// Tampon des correctifs qui se remplit.
+    cow: Option<Buf>,
+    /// Tampons pleins à écrire, dans l'ordre.
+    ready: VecDeque<(Buf, Stream)>,
+    /// Écriture en vol : le noyau lit le tampon jusqu'au CQE, jamais modifié avant.
+    writing: Option<(Buf, Stream)>,
+    /// Lecture des correctifs en vol.
+    reading: Option<Buf>,
+    /// Correctifs relus (ou dernier tampon des correctifs) à réinjecter dans le flux.
+    replay: Option<Buf>,
     /// Octets écrits dans `cow_file`.
     cow_len: u64,
-    /// Octets relus de `cow_file` et réinjectés dans le flux.
+    /// Octets relus de `cow_file`.
     cow_read: u64,
-    /// L'écriture en vol vise `cow_file`.
-    writing_cow: bool,
-    /// Tampon de la lecture en vol (vide : aucune).
-    reading: Vec<u8>,
+    /// Sortie brute du parcours pas encore passée au tampon du dump : `stage[stage_pos..]`.
+    stage: Vec<u8>,
+    stage_pos: usize,
     /// Suite de fichiers à lancer (création, puis renommage final).
     fs_req: Option<FsTask>,
     /// Une suite de fichiers est en vol.
     fs_in_flight: bool,
+    /// Octets écrits dans le dump.
     pos: u64,
     cur: Option<SaveCursor>,
-    comp: Option<Compress>,
-    fill: Vec<u8>,
-    spare: Vec<u8>,
-    /// Tampon en cours d'écriture (vide : pas d'écriture en vol). Le noyau le
-    /// lit jusqu'au CQE : jamais modifié pendant ce temps.
-    writing: Vec<u8>,
-    /// crc de tout ce qui a été pris pour écriture (pied du dump brut).
+    z: Option<ZstdStream>,
+    /// Frame zstd terminée.
+    z_done: bool,
+    /// crc du flux brut (pied du dump).
     crc: crc32fast::Hasher,
-    /// Pied du dump brut ajouté.
-    footer: bool,
-    /// Condensé du contenu, connu à la fin du DFS (pied, DURABILITY_DESIGN.md §6.4).
+    /// Condensé du contenu, connu à la fin du parcours (pied, DURABILITY_DESIGN.md §6.4).
     digest: u32,
     phase: Phase,
     err: Option<Error>,
@@ -177,7 +282,7 @@ pub struct BgSave {
 }
 
 impl BgSave {
-    /// Ouvre la barrière de save ; le fichier temporaire de `target` est créé
+    /// Ouvre la barrière de save ; les fichiers temporaires de `target` sont créés
     /// hors de la boucle ([`take_fs`](Self::take_fs)).
     pub fn start(art: &mut OxidArt, zstd: Option<ZstdConf>, target: Target) -> Result<Self> {
         if art.save_busy() {
@@ -195,45 +300,35 @@ impl BgSave {
             rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC,
             rustix::fs::Mode::from_raw_mode(0o600),
         );
-        let mut comp = zstd.map(|c| Compress {
-            z: ZstdStream::new(c.level),
-            raw: Vec::with_capacity(CHUNK + CHUNK / 4),
-            pos: 0,
-            backlog: c.backlog,
-            crc: crc32fast::Hasher::new(),
-            finished: false,
-        });
-        let mut fill = Vec::with_capacity(CHUNK + CHUNK / 4);
-        let mut cur = match &mut comp {
-            Some(c) => {
-                let cur = art.save_start_at(&mut c.raw, &target.pos);
-                c.crc.update(&c.raw);
-                cur
-            }
-            None => art.save_start_at(&mut fill, &target.pos),
-        };
+        let mut stage = Vec::with_capacity(STAGE_LIMIT);
+        let mut cur = art.save_start_at(&mut stage, &target.pos);
         cur.hold_tail();
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&stage);
         let start_took = t0.elapsed();
         Ok(Self {
             id: 0,
             target,
             file: None,
             cow_file: None,
-            spill: Vec::new(),
+            bufs: Bufs::new(),
+            dump: None,
+            cow: None,
+            ready: VecDeque::with_capacity(SAVE_BUFS),
+            writing: None,
+            reading: None,
+            replay: None,
             cow_len: 0,
             cow_read: 0,
-            writing_cow: false,
-            reading: Vec::new(),
+            stage,
+            stage_pos: 0,
             fs_req: Some(create),
             fs_in_flight: false,
             pos: 0,
             cur: Some(cur),
-            comp,
-            fill,
-            spare: Vec::with_capacity(CHUNK + CHUNK / 4),
-            writing: Vec::new(),
-            crc: crc32fast::Hasher::new(),
-            footer: false,
+            z: zstd.map(|c| ZstdStream::new(c.level)),
+            z_done: false,
+            crc,
             digest: 0,
             phase: Phase::Walk,
             err: None,
@@ -256,22 +351,25 @@ impl BgSave {
         self.start
     }
 
-    /// Une tranche ferait avancer la save (sinon on attend seulement le disque).
-    pub fn wants_slice(&self) -> bool {
-        match self.phase {
-            // Morceau plein en attente du disque : le DFS ne produit plus, seule
-            // la compression peut avancer.
-            Phase::Walk if self.blocked() || self.tail_wait() => self.comp.as_ref().is_some_and(|c| c.pending() > 0),
-            Phase::Walk | Phase::Drain => true,
-            Phase::Flush => self.comp.as_ref().is_some_and(|c| c.pending() > 0 || !c.finished),
-            Phase::Sync | Phase::Finalize | Phase::Done => false,
-        }
+    /// Le tampon du dump a de la place, ou un tampon libre peut le remplacer.
+    fn dump_room(&self) -> bool {
+        self.dump.as_ref().is_some_and(|b| b.room() > 0) || !self.bufs.free.is_empty()
     }
 
-    /// Morceau plein qui attend le disque (écriture en vol, ou fichier pas
-    /// encore créé).
-    fn blocked(&self) -> bool {
-        (!self.writing.is_empty() || self.file.is_none()) && self.fill.len() >= CHUNK
+    /// Une tranche ferait avancer la save (sinon on attend seulement le disque).
+    pub fn wants_slice(&self) -> bool {
+        if self.err.is_some() {
+            return false;
+        }
+        let input = self.stage_pos < self.stage.len() || self.replay.is_some();
+        match self.phase {
+            // à la queue, en attente de la relecture : rien à produire
+            Phase::Walk if self.tail_wait() && !input => false,
+            Phase::Walk => self.dump_room(),
+            Phase::Drain => true,
+            Phase::Flush => self.dump_room() && (input || (self.z.is_some() && !self.z_done)),
+            Phase::Sync | Phase::Finalize | Phase::Done => false,
+        }
     }
 
     /// Arrêtée avant les derniers correctifs, en attente de la relecture des siens.
@@ -279,12 +377,100 @@ impl BgSave {
         self.cur.as_ref().is_some_and(|c| c.at_tail()) && !self.readback_done()
     }
 
-    /// Correctifs vidés sur disque tous écrits et relus.
+    /// Correctifs vidés sur disque tous écrits, relus et réinjectés, dernier tampon des
+    /// correctifs compris.
     fn readback_done(&self) -> bool {
-        self.spill.is_empty() && !self.writing_cow && self.reading.is_empty() && self.cow_read == self.cow_len
+        self.cow.is_none()
+            && self.replay.is_none()
+            && self.reading.is_none()
+            && self.cow_read == self.cow_len
+            && !self.ready.iter().any(|(_, s)| *s == Stream::Cow)
+            && !self.writing.as_ref().is_some_and(|(_, s)| *s == Stream::Cow)
     }
 
-    /// Une tranche de calcul : DFS, vidage ou compression.
+    /// Passe `src` au tampon du dump (compressé ou recopié) : octets consommés. S'arrête
+    /// quand plus aucun tampon n'a de place.
+    fn pump(&mut self, src: &[u8]) -> usize {
+        let mut used = 0;
+        while used < src.len() {
+            if self.dump_buf().is_none() {
+                break;
+            }
+            let b = self.dump.as_mut().unwrap();
+            let (i, o) = match &mut self.z {
+                Some(z) => z.compress_into(&src[used..], b.spare()),
+                None => {
+                    let n = (src.len() - used).min(b.room());
+                    b.spare()[..n].copy_from_slice(&src[used..used + n]);
+                    (n, n)
+                }
+            };
+            b.len += o;
+            used += i;
+            self.full_dump();
+        }
+        used
+    }
+
+    /// Tampon du dump avec de la place (un libre pris s'il le faut).
+    fn dump_buf(&mut self) -> Option<&mut Buf> {
+        if self.dump.as_ref().is_none_or(|b| b.room() == 0) {
+            self.full_dump();
+            self.dump = Some(self.bufs.take()?);
+        }
+        self.dump.as_mut()
+    }
+
+    /// Tampon du dump plein : à écrire.
+    fn full_dump(&mut self) {
+        if self.dump.as_ref().is_some_and(|b| b.room() == 0) {
+            self.ready.push_back((self.dump.take().unwrap(), Stream::Dump));
+        }
+    }
+
+    /// Entrée en attente (sortie du parcours, correctifs relus) passée au dump ; `true` si
+    /// tout est passé.
+    fn pump_pending(&mut self) -> bool {
+        if self.stage_pos < self.stage.len() {
+            let stage = core::mem::take(&mut self.stage);
+            self.stage_pos += self.pump(&stage[self.stage_pos..]);
+            self.stage = stage;
+            if self.stage_pos < self.stage.len() {
+                return false;
+            }
+            self.stage.clear();
+            self.stage_pos = 0;
+        }
+        if let Some(mut r) = self.replay.take() {
+            let n = self.pump(r.data());
+            r.start += n;
+            if r.start < r.len {
+                self.replay = Some(r);
+                return false;
+            }
+            self.bufs.give(r);
+        }
+        true
+    }
+
+    /// Correctifs d'oxidart passés à leur tampon ; plein, il part.
+    fn move_cow(&mut self, art: &mut OxidArt) {
+        while art.save_cow_len() > 0 {
+            if self.cow.is_none() {
+                match self.bufs.take() {
+                    Some(b) => self.cow = Some(b),
+                    None => return,
+                }
+            }
+            let b = self.cow.as_mut().unwrap();
+            b.len += art.save_cow_move(b.spare());
+            if b.room() == 0 {
+                self.ready.push_back((self.cow.take().unwrap(), Stream::Cow));
+            }
+        }
+    }
+
+    /// Une tranche de calcul : parcours, vidage ou compression.
     pub fn slice(&mut self, art: &mut OxidArt) {
         if self.err.is_some() {
             return;
@@ -292,51 +478,50 @@ impl BgSave {
         let t = Instant::now();
         match self.phase {
             Phase::Walk => {
-                // Disque en retard (morceau plein en attente) : on ne produit plus.
-                let room = self.comp.as_ref().is_none_or(|c| c.pending() < c.backlog);
-                let readback = self.readback_done();
-                let blocked = self.blocked();
-                let cur = self.cur.as_mut().expect("curseur pendant le DFS");
-                if cur.at_tail() && readback {
-                    cur.release_tail();
+                if self.cur.as_ref().is_some_and(|c| !c.at_tail()) {
+                    self.move_cow(art);
                 }
-                if !blocked && room && !cur.at_tail() {
-                    let done = match &mut self.comp {
-                        Some(c) => {
-                            let before = c.raw.len();
-                            let done = art.save_step(cur, &mut c.raw, TRANCHE_BUDGET);
-                            c.crc.update(&c.raw[before..]);
-                            done
+                if self.pump_pending() {
+                    let readback = self.readback_done();
+                    let room = self.dump_room();
+                    let cur = self.cur.as_mut().expect("curseur pendant le parcours");
+                    if cur.at_tail() && readback {
+                        cur.release_tail();
+                    }
+                    if !cur.at_tail() && room {
+                        let before = self.stage.len();
+                        let done = art.save_step_limited(cur, &mut self.stage, TRANCHE_BUDGET, STAGE_LIMIT);
+                        self.crc.update(&self.stage[before..]);
+                        if done {
+                            // Le curseur ne contient que des idx et des valeurs possédées :
+                            // libéré avant de fermer la barrière.
+                            self.digest = cur.digest().value();
+                            self.cur = None;
+                            art.end_save();
+                            self.walk = self.start.elapsed();
+                            let foot = format::footer(self.crc.clone().finalize(), self.digest);
+                            self.stage.extend_from_slice(&foot);
+                            self.phase = Phase::Drain;
                         }
-                        None => art.save_step(cur, &mut self.fill, TRANCHE_BUDGET),
-                    };
-                    if done {
-                        // Le curseur ne contient que des idx et des valeurs
-                        // possédées : libéré avant de fermer la barrière.
-                        self.digest = cur.digest().value();
-                        self.cur = None;
-                        art.end_save();
-                        self.walk = self.start.elapsed();
-                        if let Some(c) = &mut self.comp {
-                            let foot = format::footer(c.crc.clone().finalize(), self.digest);
-                            c.raw.extend_from_slice(&foot);
-                        }
-                        self.phase = Phase::Drain;
+                        self.pump_pending();
                     }
                 }
-                // correctifs au-delà de `SPILL_CHUNK` : sur disque (relus à la fin)
-                if self.cur.as_ref().is_some_and(|c| !c.at_tail()) && self.spill.is_empty() && art.save_cow_len() >= SPILL_CHUNK {
-                    self.spill = art.save_cow_take();
-                }
-                self.compress_slice();
             }
             Phase::Drain => {
+                self.pump_pending();
                 if art.drain_deferred(TRANCHE_BUDGET) {
                     self.phase = Phase::Flush;
                 }
-                self.compress_slice();
             }
-            Phase::Flush => self.compress_slice(),
+            Phase::Flush => {
+                if self.pump_pending() && !self.z_done && self.z.is_some() && self.dump_buf().is_some() {
+                    let b = self.dump.as_mut().unwrap();
+                    let (o, done) = self.z.as_mut().unwrap().finish_into(b.spare());
+                    b.len += o;
+                    self.z_done = done;
+                    self.full_dump();
+                }
+            }
             Phase::Sync | Phase::Finalize | Phase::Done => {}
         }
         let el = t.elapsed();
@@ -344,123 +529,92 @@ impl BgSave {
         self.max_slice = self.max_slice.max(el);
     }
 
-    fn compress_slice(&mut self) {
-        let Some(c) = &mut self.comp else { return };
-        if c.pending() > 0 {
-            let n = c.z.compress(&c.raw[c.pos..], &mut self.fill, COMPRESS_SLICE);
-            c.pos += n;
-            if c.pos == c.raw.len() {
-                c.raw.clear();
-                c.pos = 0;
-            } else if c.pos > CHUNK && c.pos > c.raw.len() / 2 {
-                c.raw.drain(..c.pos);
-                c.pos = 0;
-            }
-        } else if self.phase == Phase::Flush && !c.finished {
-            c.finished = c.z.finish(&mut self.fill, COMPRESS_SLICE);
-        }
-    }
-
-    /// Production terminée (DFS, vidage et compression) : tout est dans `fill`.
+    /// Production terminée (parcours, vidage et compression) : il ne reste qu'à écrire.
     fn produced(&self) -> bool {
-        self.phase == Phase::Flush && self.comp.as_ref().is_none_or(|c| c.pending() == 0 && c.finished)
+        self.phase == Phase::Flush && self.stage_pos == self.stage.len() && self.replay.is_none() && (self.z.is_none() || self.z_done)
     }
 
-    /// Prochaine opération de fichier à soumettre, s'il y en a une (au plus une
-    /// en vol). `None` aussi quand le BGSAVE est fini ou en erreur.
+    /// Prochaine opération de fichier à soumettre, s'il y en a une (au plus une en vol).
+    /// `None` aussi quand le BGSAVE est fini ou en erreur.
     pub fn next_file_op(&mut self) -> Option<FileOp> {
-        if !self.writing.is_empty() || !self.reading.is_empty() || matches!(self.phase, Phase::Sync | Phase::Finalize | Phase::Done) {
+        if self.writing.is_some() || self.reading.is_some() || matches!(self.phase, Phase::Sync | Phase::Finalize | Phase::Done) {
             return None;
         }
         let fd = self.file.as_ref()?.as_raw_fd();
+        let cfd = self.cow_file.as_ref()?.as_raw_fd();
         if self.err.is_some() {
             return None;
         }
-        let last = self.produced();
-        if last && self.comp.is_none() && !self.footer {
-            // Dump brut : le pied (crc de tout le flux, fin de `fill` comprise)
-            // ferme le fichier. En mode zstd, il est dans la frame compressée.
-            let mut h = self.crc.clone();
-            h.update(&self.fill);
-            let foot = format::footer(h.finalize(), self.digest);
-            self.fill.extend_from_slice(&foot);
-            self.footer = true;
-        }
-        if self.fill.len() >= CHUNK || (last && !self.fill.is_empty()) {
-            let buf = core::mem::replace(&mut self.fill, core::mem::take(&mut self.spare));
-            self.crc.update(&buf);
-            self.writing = buf;
-            return Some(FileOp::Write { fd, off: self.pos });
-        }
-        if let Some(cow) = &self.cow_file {
-            let cfd = cow.as_raw_fd();
-            if !self.spill.is_empty() {
-                self.writing = core::mem::take(&mut self.spill);
-                self.writing_cow = true;
-                return Some(FileOp::Write { fd: cfd, off: self.cow_len });
+        if self.produced()
+            && let Some(b) = self.dump.take()
+        {
+            // dernier tampon du dump, partiel
+            if b.len > 0 {
+                self.ready.push_back((b, Stream::Dump));
+            } else {
+                self.bufs.give(b);
             }
-            if self.cur.as_ref().is_some_and(|c| c.at_tail()) && self.cow_read < self.cow_len {
-                if self.cow_read == 0 {
-                    // écrit en `O_DIRECT` sous `maxmemory` (`direct.rs`) : relu à travers le
-                    // cache de pages, dans un tampon ordinaire
-                    let fl = rustix::fs::fcntl_getfl(cow).ok()?;
-                    let _ = rustix::fs::fcntl_setfl(cow, fl - rustix::fs::OFlags::DIRECT);
-                }
-                let n = (self.cow_len - self.cow_read).min(CHUNK as u64) as usize;
-                self.reading = vec![0; n];
+        }
+        if let Some((mut b, s)) = self.ready.pop_front() {
+            b.pad();
+            let off = if s == Stream::Dump { self.pos } else { self.cow_len };
+            self.writing = Some((b, s));
+            return Some(FileOp::Write { fd: if s == Stream::Dump { fd } else { cfd }, off });
+        }
+        if self.cur.as_ref().is_some_and(|c| c.at_tail()) && self.replay.is_none() {
+            if self.cow_read < self.cow_len {
+                let b = self.bufs.take()?;
+                self.reading = Some(b);
                 return Some(FileOp::Read { fd: cfd, off: self.cow_read });
             }
+            // fichier relu : le dernier tampon des correctifs suit (dans le crc comme les
+            // morceaux relus)
+            if let Some(b) = self.cow.take() {
+                self.crc.update(b.data());
+                self.replay = Some(b);
+            }
         }
-        if last {
+        if self.produced() && self.dump.is_none() {
             self.phase = Phase::Sync;
             return Some(FileOp::Sync { fd });
         }
         None
     }
 
-    /// Octets de l'écriture en vol.
+    /// Octets de l'écriture en vol. Le tampon est aligné sur [`BLOCK`] et complété de zéros
+    /// jusqu'au bloc suivant (écriture `O_DIRECT` sans recopie).
     pub fn writing(&self) -> &[u8] {
-        &self.writing
+        self.writing.as_ref().map_or(&[], |(b, _)| b.data())
     }
 
     /// Fin d'une écriture (`res` : octets écrits ou `-errno`).
     pub fn write_done(&mut self, res: i32) {
-        let len = self.writing.len();
+        let Some((mut b, s)) = self.writing.take() else { return };
         if res < 0 {
             self.err = Some(Error::from(radixox_lib::sys::OsError(-res)));
-        } else {
-            let n = res as usize;
-            if self.writing_cow {
-                self.cow_len += n as u64;
-            } else {
-                self.pos += n as u64;
-            }
-            if n < len {
-                // Écriture courte (disque plein…) : le reste repart.
-                self.writing.drain(..n);
-                return;
-            }
+            self.bufs.give(b);
+            return;
+        }
+        let n = res as usize;
+        match s {
+            Stream::Dump => self.pos += n as u64,
+            Stream::Cow => self.cow_len += n as u64,
+        }
+        b.start += n;
+        if b.start < b.len {
+            // Écriture courte (disque plein…) : le reste repart.
+            self.writing = Some((b, s));
+            return;
         }
         self.writes += 1;
-        let mut buf = core::mem::take(&mut self.writing);
-        if core::mem::take(&mut self.writing_cow) {
-            // tampon des correctifs : rendu (la mémoire est le but du vidage)
-            drop(buf);
-        } else {
-            buf.clear();
-            self.spare = buf;
-        }
+        self.bufs.give(b);
     }
 
-    /// Correctifs en mémoire que le disque rendra sans autre action : vidage en attente ou
-    /// en vol, et ce que le parcours prendra à sa prochaine tranche (`SPILL_CHUNK` atteint).
-    /// Une écriture refusée faute de place peut attendre qu'ils partent plutôt qu'évincer
-    /// (évincer viderait des nœuds : plus de correctifs encore).
+    /// Correctifs en mémoire (tas, comptés dans les données) que le parcours passera à
+    /// leur tampon dès qu'un sera libre. Une écriture refusée faute de place peut attendre
+    /// qu'ils partent plutôt qu'évincer (évincer viderait des nœuds : plus de correctifs).
     pub fn draining(&self, art: &OxidArt) -> u64 {
-        let queued = self.spill.len() + if self.writing_cow { self.writing.len() } else { 0 };
-        let next = art.save_cow_len();
-        let next = if next >= SPILL_CHUNK && self.cur.as_ref().is_some_and(|c| !c.at_tail()) { next } else { 0 };
-        (queued + next) as u64
+        if self.cur.as_ref().is_some_and(|c| !c.at_tail()) { art.save_cow_len() as u64 } else { 0 }
     }
 
     /// Correctifs vidés sur disque pendant cette save (octets).
@@ -468,44 +622,51 @@ impl BgSave {
         self.cow_len
     }
 
-    /// Une lecture des correctifs est en vol.
-    pub fn reading_in_flight(&self) -> bool {
-        !self.reading.is_empty()
+    /// Taille des tampons de cette save (diagnostic).
+    pub fn buf_size(&self) -> usize {
+        self.bufs.size
     }
 
-    /// Tampon de la lecture en vol.
+    /// Une lecture des correctifs est en vol.
+    pub fn reading_in_flight(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Tampon de la lecture en vol (multiple du bloc : les correctifs partent par tampons
+    /// pleins).
     pub fn reading_mut(&mut self) -> &mut [u8] {
-        &mut self.reading
+        let left = (self.cow_len - self.cow_read) as usize;
+        match &mut self.reading {
+            Some(b) => {
+                let n = left.min(b.cap);
+                &mut b.whole()[..n]
+            }
+            None => &mut [],
+        }
     }
 
     /// Fin d'une lecture des correctifs : réinjectés dans le flux (avant la fin du dump).
     pub fn read_done(&mut self, res: i32) {
-        let buf = core::mem::take(&mut self.reading);
+        let Some(mut b) = self.reading.take() else { return };
         if res <= 0 {
             let e = if res < 0 { -res } else { rustix::io::Errno::IO.raw_os_error() };
             self.err = Some(Error::from(radixox_lib::sys::OsError(e)));
+            self.bufs.give(b);
             return;
         }
-        let data = &buf[..res as usize];
-        match &mut self.comp {
-            Some(c) => {
-                c.raw.extend_from_slice(data);
-                c.crc.update(data);
-            }
-            None => self.fill.extend_from_slice(data),
-        }
-        self.cow_read += res as u64;
+        let n = (res as u64).min(self.cow_len - self.cow_read) as usize;
+        b.len = n;
+        self.crc.update(b.data());
+        self.cow_read += n as u64;
+        self.replay = Some(b);
     }
 
     /// Écriture partielle à reprendre : même tampon, offset avancé.
     pub fn resume_write(&self) -> Option<FileOp> {
-        if self.writing.is_empty() {
-            return None;
-        }
-        Some(if self.writing_cow {
-            FileOp::Write { fd: self.cow_file.as_ref()?.as_raw_fd(), off: self.cow_len }
-        } else {
-            FileOp::Write { fd: self.file.as_ref()?.as_raw_fd(), off: self.pos }
+        let (_, s) = self.writing.as_ref()?;
+        Some(match s {
+            Stream::Cow => FileOp::Write { fd: self.cow_file.as_ref()?.as_raw_fd(), off: self.cow_len },
+            Stream::Dump => FileOp::Write { fd: self.file.as_ref()?.as_raw_fd(), off: self.pos },
         })
     }
 
@@ -566,12 +727,14 @@ impl BgSave {
         }
         (self.phase == Phase::Done).then(|| {
             rx_eprintln!(
-                "[bgsave] {:.1} MB écrits en {:.2?} (DFS {:.2?}) ; {} écritures, CPU {:.2?} ; \
+                "[bgsave] {:.1} MB écrits en {:.2?} (parcours {:.2?}) ; {} écritures de {} Kio, correctifs {:.1} MB, CPU {:.2?} ; \
                  démarrage {:.2?}, tranche max {:.2?}, rename+fsync dossier (hors boucle) {:.2?}",
                 self.pos as f64 / 1e6,
                 self.start.elapsed(),
                 self.walk,
                 self.writes,
+                self.bufs.size >> 10,
+                self.cow_len as f64 / 1e6,
                 self.work,
                 self.start_took,
                 self.max_slice,
@@ -581,8 +744,8 @@ impl BgSave {
         })
     }
 
-    /// Abandon (erreur, arrêt du serveur) : barrière fermée si besoin, fichier
-    /// temporaire supprimé. Rien ne doit être en vol.
+    /// Abandon (erreur, arrêt du serveur) : barrière fermée si besoin, fichiers
+    /// temporaires supprimés. Rien ne doit être en vol.
     pub fn abort(&mut self, art: &mut OxidArt) {
         if self.cur.take().is_some() || art.is_saving() {
             art.finish_save();
@@ -597,9 +760,9 @@ impl BgSave {
         self.phase == Phase::Sync
     }
 
-    /// Une écriture, un fsync ou une suite de fichiers est en vol.
+    /// Une écriture, une lecture, un fsync ou une suite de fichiers est en vol.
     pub fn in_flight(&self) -> bool {
-        !self.writing.is_empty() || !self.reading.is_empty() || self.phase == Phase::Sync || self.fs_in_flight
+        self.writing.is_some() || self.reading.is_some() || self.phase == Phase::Sync || self.fs_in_flight
     }
 }
 

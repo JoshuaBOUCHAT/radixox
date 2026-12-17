@@ -328,9 +328,21 @@ impl Server {
                 Op::Close { slot } => Sqe::close(Target::Fixed(slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CLOSE, slot)),
                 // Numéro du BGSAVE dans le champ slot du user_data.
                 Op::FileWrite { fd, off, save } => {
-                    // Le tampon reste intact jusqu'au CQE (invariant du BGSAVE).
+                    // Le tampon reste intact jusqu'au CQE (invariant du BGSAVE) ; aligné et
+                    // complété de zéros jusqu'au bloc : en `O_DIRECT` sans recopie.
                     let buf = self.core.pending_file_write(save);
-                    let sqe = self.file_write(ud(K_FILE, save), fd, off, (buf.as_ptr(), buf.len()));
+                    let (ptr, len) = (buf.as_ptr(), buf.len());
+                    let user_data = ud(K_FILE, save);
+                    let sqe = if crate::exec::strict()
+                        // SAFETY: tampon du BGSAVE (`BgSave::writing`) : aligné, zéros après la
+                        // fin jusqu'au bloc, intact jusqu'au CQE.
+                        && let Some((p, n, at)) = unsafe { self.direct.prepare_padded(user_data, fd, off, ptr, len) }
+                    {
+                        self.core.file_cache_add(self.direct.held(user_data));
+                        Sqe::write(Target::Fd(fd), p, n, at).user_data(user_data)
+                    } else {
+                        self.file_write(user_data, fd, off, (ptr, len))
+                    };
                     // Sinon la copie dans le cache de pages se fait dans notre `enter`.
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }

@@ -949,11 +949,11 @@ fn writes_keep_evicting_during_a_save() {
     assert_eq!(m["rdb_last_bgsave_status"], "ok");
     let (oom, evicted) = (num(&m, "oom_rejected_commands") - oom0, num(&m, "evicted_keys") - ev0);
     assert!(evicted > 0, "éviction pendant la save");
-    // sans éviction pendant la save, presque toutes recevaient -OOM ; il en reste quand
-    // ce qu'elle a rendu est dans des blocs entamés que le GC n'a pas encore évacués. Les
-    // tampons de la save (morceaux de 2 Mio) sont pris sur les données : à 64 Mo, quelques
-    // milliers de clés évincées pour eux (pas de test de sur-éviction ici)
-    assert!(oom * 2 <= during, "{oom} -OOM sur {during} écritures pendant la save");
+    // tampons de la save prêtés par la réserve du GC : rien n'est pris sur les données, une
+    // clé évincée par clé écrite (mesuré 2026-12-17 : 0 à 2 -OOM sur 3 000 à 9 000, avant
+    // le prêt 0 à 42 % et ~27 clés évincées par écriture)
+    assert!(oom * 100 <= during, "{oom} -OOM sur {during} écritures pendant la save");
+    assert!(evicted <= 2 * during, "sur-éviction : {evicted} clés pour {during} écritures");
     assert_eq!(num(&m, "maxmemory_cap_violations"), 0);
     assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mo", server.peak_anon());
     let file = std::fs::read(dir.join("dump.rxd")).unwrap();

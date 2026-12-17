@@ -319,10 +319,20 @@ impl OxidArt {
         self.save.cow.len()
     }
 
-    /// Prend les correctifs en mémoire, pour les vider sur disque ; ils seront à
-    /// réinjecter dans le flux à [`SaveCursor::at_tail`]. Leur condensé reste compté.
-    pub fn save_cow_take(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.save.cow)
+    /// Déplace le début des correctifs en mémoire dans `dst` (tampon d'écriture du flux
+    /// des correctifs) : ils seront à réinjecter dans le flux à [`SaveCursor::at_tail`],
+    /// avant ceux restés en mémoire. Leur condensé reste compté. Rend les octets déplacés ;
+    /// vidé, le tampon des correctifs est rendu.
+    pub fn save_cow_move(&mut self, dst: &mut [u8]) -> usize {
+        let cow = &mut self.save.cow;
+        let n = cow.len().min(dst.len());
+        dst[..n].copy_from_slice(&cow[..n]);
+        if n == cow.len() {
+            *cow = Vec::new();
+        } else {
+            cow.drain(..n);
+        }
+        n
     }
 
     /// Chemin complet (clé) du nœud `idx` par ses `parent_idx`. `false` s'il n'est pas
@@ -674,7 +684,7 @@ pub struct SaveCursor {
     stack: Vec<Frame>,
     /// La pile décrit l'arbre actuel (faux après une pause du parcours).
     stack_valid: bool,
-    /// L'appelant vide les correctifs sur disque (`save_cow_take`) : la save s'arrête
+    /// L'appelant vide les correctifs sur disque (`save_cow_move`) : la save s'arrête
     /// avant d'écrire ceux restés en mémoire (`at_tail`), le temps qu'il réinjecte les
     /// siens dans le flux, puis `release_tail`.
     hold: bool,
@@ -725,7 +735,7 @@ impl SaveCursor {
     }
 
     /// Arrêtée avant les derniers correctifs : plus aucun vidage, ceux pris par
-    /// `save_cow_take` sont complets ; à réinjecter dans le flux, puis
+    /// `save_cow_move` sont complets ; à réinjecter dans le flux, puis
     /// [`release_tail`](Self::release_tail).
     pub fn at_tail(&self) -> bool {
         self.hold && self.phase == Phase::Tail

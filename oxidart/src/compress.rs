@@ -143,6 +143,30 @@ impl ZstdStream {
         consumed
     }
 
+    /// Compresse le début de `input` dans `out` (tampon fixe) : (entrée consommée,
+    /// sortie produite). S'arrête quand `out` est plein ou l'entrée consommée.
+    pub fn compress_into(&mut self, input: &[u8], out: &mut [u8]) -> (usize, usize) {
+        let mut ib = InBuffer::around(input);
+        let mut ob = OutBuffer::around(out);
+        while ib.pos() < input.len() && ob.pos() < ob.capacity() {
+            self.cctx
+                .compress_stream2(&mut ob, &mut ib, ZSTD_EndDirective::ZSTD_e_continue)
+                .expect("compression zstd");
+        }
+        (ib.pos(), ob.pos())
+    }
+
+    /// Termine la frame dans `out` (tampon fixe) : (sortie produite, frame complète).
+    pub fn finish_into(&mut self, out: &mut [u8]) -> (usize, bool) {
+        let mut ob = OutBuffer::around(out);
+        let mut ib = InBuffer::around(&[]);
+        let rem = self
+            .cctx
+            .compress_stream2(&mut ob, &mut ib, ZSTD_EndDirective::ZSTD_e_end)
+            .expect("fin de frame zstd");
+        (ob.pos(), rem == 0)
+    }
+
     /// Termine la frame (compresse ce que zstd garde en interne, au plus un
     /// bloc, puis l'épilogue). `true` quand la frame est complète.
     pub fn finish(&mut self, out: &mut Vec<u8>, max: Duration) -> bool {

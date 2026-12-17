@@ -63,7 +63,12 @@ struct Tail {
 
 /// Écriture en vol : son tampon doit vivre jusqu'au CQE.
 struct InFlight {
-    buf: AlignedBuf,
+    /// Copie alignée ; `None` : tampon du demandeur, déjà aligné (`prepare_padded`).
+    buf: Option<AlignedBuf>,
+    /// Début des octets écrits (copie, ou tampon du demandeur).
+    ptr: *const u8,
+    /// Octets soumis (arrondis au bloc).
+    total: usize,
     fd: RawFd,
     aligned: u64,
     prefix: usize,
@@ -104,15 +109,45 @@ impl Direct {
         }
         buf.as_mut()[prefix..prefix + data.len()].copy_from_slice(data);
         let ptr = buf.ptr.as_ptr() as *const u8;
-        self.inflight.insert(ud, InFlight { buf, fd, aligned, prefix, len: data.len() });
+        self.inflight.insert(ud, InFlight { buf: Some(buf), ptr, total, fd, aligned, prefix, len: data.len() });
         Some((ptr, total as u32, aligned))
+    }
+
+    /// Comme [`Self::prepare`] pour un tampon déjà aligné (BGSAVE, tampons prêtés par la
+    /// réserve du GC) : `ptr` et `off` alignés sur [`BLOCK`], et `ptr[len..]` jusqu'au bloc
+    /// suivant contient des zéros. Rien n'est recopié : le tampon part tel quel, arrondi au
+    /// bloc. Sinon, comme `prepare`.
+    ///
+    /// # Safety
+    /// `ptr[..len.next_multiple_of(BLOCK)]` est lisible et intact jusqu'au CQE.
+    pub unsafe fn prepare_padded(&mut self, ud: u64, fd: RawFd, off: u64, ptr: *const u8, len: usize) -> Option<(*const u8, u32, u64)> {
+        if off % BLOCK as u64 != 0 || ptr as usize % BLOCK != 0 {
+            // SAFETY: `len` octets lisibles (contrat).
+            return self.prepare(ud, fd, off, unsafe { core::slice::from_raw_parts(ptr, len) });
+        }
+        // SAFETY: descripteur tenu par le demandeur jusqu'au CQE.
+        let f = unsafe { BorrowedFd::borrow_raw(fd) };
+        let fl = rustix::fs::fcntl_getfl(f).ok()?;
+        if !fl.contains(OFlags::DIRECT) {
+            rustix::fs::fcntl_setfl(f, fl | OFlags::DIRECT).ok()?;
+        }
+        let total = len.next_multiple_of(BLOCK);
+        self.inflight.insert(ud, InFlight { buf: None, ptr, total, fd, aligned: off, prefix: 0, len });
+        Some((ptr, total as u32, off))
+    }
+
+    /// Copie alignée tenue par l'écriture en vol `ud` (0 sans copie) : comptée par le
+    /// demandeur jusqu'au CQE.
+    pub fn held(&self, ud: u64) -> u64 {
+        self.inflight.get(&ud).and_then(|w| w.buf.as_ref()).map_or(0, |b| b.len as u64)
     }
 
     /// CQE d'une écriture : le résultat vu du demandeur (octets de ses données écrits) et
     /// la taille du tampon rendu. `None` : pas une écriture directe.
     pub fn complete(&mut self, ud: u64, res: i32) -> Option<(i32, u64)> {
         let w = self.inflight.remove(&ud)?;
-        let held = w.buf.len as u64;
+        // la copie alignée est comptée jusqu'ici ; le tampon du demandeur, non
+        let held = w.buf.as_ref().map_or(0, |b| b.len as u64);
         if res < 0 {
             self.tails.remove(&w.fd);
             return Some((res, held));
@@ -121,7 +156,10 @@ impl Direct {
         if done >= w.prefix + w.len {
             let end = w.aligned + (w.prefix + w.len) as u64;
             let start = ((end & !(BLOCK as u64 - 1)) - w.aligned) as usize;
-            let bytes = w.buf.as_ref()[start..w.prefix + w.len].to_vec();
+            // SAFETY: `ptr[..total]` lisible (copie, ou tampon intact du demandeur jusqu'au CQE,
+            // qui est maintenant).
+            let written = unsafe { core::slice::from_raw_parts(w.ptr, w.total) };
+            let bytes = written[start..w.prefix + w.len].to_vec();
             self.tails.insert(w.fd, Tail { end, bytes });
             return Some((w.len as i32, held));
         }

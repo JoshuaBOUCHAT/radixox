@@ -253,7 +253,7 @@ fn compressed_bgsave_reloads() {
     let url = format!("redis://127.0.0.1:{}", *PORT_ZSTD);
     const N: usize = 50_000;
     {
-        let env = [("RADIXOX_SAVE_ZSTD", "3"), ("RADIXOX_SAVE_BACKLOG_MB", "1")];
+        let env = [("RADIXOX_SAVE_ZSTD", "3")];
         let _server = start_with(*PORT_ZSTD, &dir, &env);
         let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
         let mut pipe = redis::pipe();
