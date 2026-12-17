@@ -831,6 +831,9 @@ struct OutStats {
     input_let_through: u64,
     /// Connexions fermées (`-OOM`) pour frames coupées au-delà du budget d'entrée.
     input_evicted: u64,
+    /// Connexions fermées : réserve de sortie tenue sans progrès pendant que d'autres
+    /// attendaient.
+    out_stalled_closed: u64,
     /// Connexions dont les tampons ont été rendus au repos, depuis le démarrage.
     idle_releases: u64,
 }
@@ -870,6 +873,13 @@ pub struct Core {
     throttled: Vec<(Slot, u32)>,
     /// Connexions refusées par `maxmemory` au-delà de `min_clients`, depuis le démarrage.
     accept_oom_rejected: u64,
+    /// Somme des réserves de sortie (`ConnOut::out_res`) : jamais au-delà du budget de
+    /// sortie sous `maxmemory`.
+    out_reserved: u64,
+    /// Tirages refusés faute de réserve de sortie libre, depuis le démarrage.
+    out_res_waits: core::cell::Cell<u64>,
+    /// `out_res_waits` au dernier relevé.
+    out_waits_seen: u64,
     /// Recv arrêtés faute de tampon, réarmés quand un tampon revient.
     starved: Vec<Slot>,
     jobs: alloc::collections::VecDeque<FlushJob>,
@@ -942,6 +952,7 @@ pub struct Core {
 impl Core {
     pub fn new(cfg: Config, art: OxidArt) -> Self {
         crate::exec::jobs::set_keys_limit(cfg.client_output_limit);
+        crate::exec::set_big_reply(if cfg.maxmemory > 0 { crate::exec::BIG_REPLY_MAXMEM } else { crate::exec::BIG_REPLY });
         let n = cfg.max_conn as usize;
         let now = Instant::now();
         let mut timers = BinaryHeap::new();
@@ -974,6 +985,9 @@ impl Core {
             rx_total: 0,
             throttled: Vec::new(),
             accept_oom_rejected: 0,
+            out_reserved: 0,
+            out_res_waits: core::cell::Cell::new(0),
+            out_waits_seen: 0,
             starved: Vec::new(),
             jobs: Default::default(),
             conn_jobs: Default::default(),
@@ -1452,9 +1466,10 @@ impl Core {
     pub fn quiet(&self) -> bool {
         // Une connexion sale qui attend la fin de son send n'est pas du travail :
         // le CQE réveillera la boucle.
-        // De même pour une connexion prête arrêtée par son plafond de sortie.
+        // De même pour une connexion prête arrêtée par son plafond de sortie, ou qui attend
+        // une réserve de sortie (rendue au CQE d'un envoi, ou par le relevé).
         self.ops.is_empty()
-            && self.ready.iter().all(|&s| self.waits_on_output(s))
+            && self.ready.iter().all(|&s| self.waits_on_output(s) || !self.out_res_free(s))
             && self.dirty.iter().all(|&s| self.outs[s as usize].send_in_flight())
     }
 
@@ -2050,6 +2065,7 @@ impl Core {
                 o.dirty = true;
                 self.dirty.push(slot);
             }
+            self.release_out(slot);
             self.maybe_close(slot);
             return;
         }
@@ -2085,6 +2101,7 @@ impl Core {
             o.dirty = true;
             self.dirty.push(slot);
         }
+        self.release_out(slot);
         self.maybe_close(slot);
     }
 
@@ -2127,6 +2144,7 @@ impl Core {
                 idle_run += 1;
                 continue;
             }
+            self.reserve_out(first);
             picked.clear();
             picked.push(first);
             let mut k = 1;
@@ -2134,10 +2152,15 @@ impl Core {
                 let slot = self.ready[(pos + k) % n];
                 k += 1;
                 if self.drawable(slot) && self.prepare(slot) {
+                    self.reserve_out(slot);
                     picked.push(slot);
                 }
             }
             let done = self.exec_window(&picked, width.min(budget));
+            // rien produit (parquée, bloquée) : réserve rendue tout de suite
+            for &slot in picked.iter() {
+                self.release_out(slot);
+            }
             self.cmds_total += done as u64;
             if done == 0 {
                 pos += 1;
@@ -2314,7 +2337,7 @@ impl Core {
         let policies: Vec<&str> = crate::exec::maxmem::Policy::available().map(|p| p.name()).collect();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2328,6 +2351,9 @@ impl Core {
             self.cfg.min_clients,
             self.conn_reserve(),
             self.accept_oom_rejected,
+            self.out_reserved,
+            self.out_unit(),
+            self.out_res_waits.get(),
         );
     }
 
@@ -2339,6 +2365,7 @@ impl Core {
             (self.cfg.input_budget, self.cfg.output_budget) = (b, b);
         }
         self.cfg.derive_min_clients();
+        crate::exec::set_big_reply(if bytes > 0 { crate::exec::BIG_REPLY_MAXMEM } else { crate::exec::BIG_REPLY });
     }
 
     /// `maxmemory` à `max` laisse de la place aux données une fois les budgets d'entrée et
@@ -2460,6 +2487,52 @@ impl Core {
             && !self.waits_on_output(slot)
             // budget global dépassé : une réponse à la fois, celle d'avant envoyée d'abord
             && !(self.out_over && o.pending_out() > 0)
+            && self.may_produce(slot)
+    }
+
+    /// Sortie au plus d'une connexion tirée sous `maxmemory` : `out` jusqu'au plafond plus
+    /// une réponse recopiée (au plus `big_reply`, au-delà elle part de l'arbre), et autant
+    /// en vol (MEMORY_ARCH.md §10.6).
+    fn out_unit(&self) -> u64 {
+        2 * (self.cfg.out_backpressure + crate::exec::big_reply() + 512) as u64
+    }
+
+    /// Sous `maxmemory`, la connexion tient sa réserve de sortie ou il en reste une libre.
+    fn may_produce(&self, slot: Slot) -> bool {
+        let ok = self.out_res_free(slot);
+        if !ok {
+            self.out_res_waits.set(self.out_res_waits.get() + 1);
+        }
+        ok
+    }
+
+    fn out_res_free(&self, slot: Slot) -> bool {
+        self.cfg.maxmemory == 0
+            || self.outs[slot as usize].out_res > 0
+            || self.out_reserved + self.out_unit() <= self.cfg.output_budget as u64
+    }
+
+    /// Prend la réserve de sortie d'une connexion tirée (sous `maxmemory`).
+    fn reserve_out(&mut self, slot: Slot) {
+        if self.cfg.maxmemory == 0 || self.outs[slot as usize].out_res > 0 {
+            return;
+        }
+        let unit = self.out_unit();
+        let o = &mut self.outs[slot as usize];
+        o.out_res = unit;
+        o.out_progress = self.now;
+        self.out_reserved += unit;
+    }
+
+    /// Rend la réserve de sortie quand plus rien n'attend ni n'est en vol.
+    fn release_out(&mut self, slot: Slot) {
+        let now = self.now;
+        let o = &mut self.outs[slot as usize];
+        o.out_progress = now;
+        if o.out_res > 0 && o.pending_out() == 0 && !o.send_in_flight() {
+            self.out_reserved -= o.out_res;
+            o.out_res = 0;
+        }
     }
 
     /// Relevé des tampons de toutes les connexions (minuteur du GC, 100 ms ; ~10 µs pour
@@ -2526,6 +2599,7 @@ impl Core {
             self.input_progress();
         }
         self.out_over = total > self.cfg.output_budget;
+        self.out_stalled_check();
         let st = &mut self.out_stats;
         (st.total, st.max, st.input) = (total, max, input);
         st.paused = if self.out_over { with_out } else { 0 };
@@ -2643,6 +2717,30 @@ impl Core {
         // les relancées sortent de la liste ; les refusées y restent pour le relevé
         let (outs, ins) = (&self.outs, &self.ins);
         self.throttled.retain(|&(slot, epoch)| outs[slot as usize].epoch == epoch && ins[slot as usize].throttled);
+    }
+
+    /// Réserves de sortie épuisées et des connexions attendent : celles qui tiennent une
+    /// réserve sans que leur envoi ait avancé depuis `OUT_STALL` (client qui ne lit pas)
+    /// sont fermées, comme `maxmemory-clients` de Valkey. Sans ça, quelques clients qui ne
+    /// lisent jamais gardent toutes les réserves et plus personne n'est servi.
+    fn out_stalled_check(&mut self) {
+        const OUT_STALL: Duration = Duration::from_millis(500);
+        let waits = self.out_res_waits.get();
+        if self.cfg.maxmemory == 0 || waits == self.out_waits_seen {
+            return;
+        }
+        self.out_waits_seen = waits;
+        for s in 0..self.outs.len() {
+            let o = &self.outs[s];
+            if o.out_res > 0
+                && matches!(o.mode, Mode::Normal | Mode::Closing)
+                && !o.link
+                && self.now.saturating_duration_since(o.out_progress) >= OUT_STALL
+            {
+                self.out_stats.out_stalled_closed += 1;
+                self.drain(s as Slot);
+            }
+        }
     }
 
     /// Rend la tête de la connexion exécutable. `rx` passe avant les morceaux :
@@ -2821,9 +2919,9 @@ impl Core {
                         "clients_output_bytes:{}\r\nclients_output_max_bytes:{}\r\nclients_input_bytes:{}\r\n\
                          output_budget_exceeded:{}\r\noutput_budget_paused_clients:{}\r\noutput_budget_exceeded_checks:{}\r\n\
                          client_output_limit_closed:{}\r\ninput_budget_throttled_clients:{}\r\ninput_budget_throttle_events:{}\r\n\
-                         input_let_through:{}\r\ninput_evicted_clients:{}\r\nclients_idle_buffer_releases:{}\r\n",
+                         input_let_through:{}\r\ninput_evicted_clients:{}\r\noutput_stalled_closed:{}\r\nclients_idle_buffer_releases:{}\r\n",
                         st.total, st.max, st.input, self.out_over as u8, st.paused, st.over_checks, st.limit_closed,
-                        self.throttled.len(), st.throttle_events, st.input_let_through, st.input_evicted, st.idle_releases
+                        self.throttled.len(), st.throttle_events, st.input_let_through, st.input_evicted, st.out_stalled_closed, st.idle_releases
                     ),
                 );
                 let st = self.art.amac_stats;
@@ -3640,6 +3738,8 @@ impl Core {
             return;
         }
         o.mode = Mode::Free;
+        self.out_reserved -= o.out_res;
+        o.out_res = 0;
         o.out = Vec::new();
         o.holds.clear();
         o.sending = Vec::new();

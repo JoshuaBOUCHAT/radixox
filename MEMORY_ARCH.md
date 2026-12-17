@@ -950,13 +950,24 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   plus (avant : fermeture à 1,5 ×).
 - **Mesuré** (`memory.peak` de la scope systemd du serveur, `maxmemory 48mb`, tampons
   16 Kio) : 2 000 connexions sur un serveur plein 36 Mio ; 2 000 frames coupées 23 Mio ;
-  flot de `SET` de 300 connexions 47,4 Mio. **Reste : la sortie** — 400 clients qui
-  demandent des `GET` de 100 Ko sans lire : 141 Mio (85 Mo de sortie en attente pour un
-  budget de 4,8 Mo : ~4 Mo par client, budget relevé toutes les 100 ms). À faire : jetons
-  de sortie (une connexion ne s'exécute que si elle tient un droit à C octets de sortie,
-  budget / C jetons), plafond par client réduit sous `maxmemory`, et une seule réponse
-  bornée (`HGETALL`, `SMEMBERS`, `MGET`, `Z*` sans `STORE` : par tranches ou erreur) ;
-  puis l'AOF et les saves en `O_DIRECT` (le cache de pages compte dans le cgroup).
+  flot de `SET` de 300 connexions 47,4 Mio.
+- **Sortie (étape 2a, même jour)** : réserve de sortie par connexion tirée. Sous
+  `maxmemory`, une connexion ne tire de commandes que si elle a réservé
+  C = 2 × (plafond + plus grosse réponse recopiée + 512) dans le budget de sortie
+  (`ConnOut::out_res`, `Core::out_reserved`) ; rendue quand rien n'attend ni n'est en vol.
+  Plafond par client 64 Kio sous `maxmemory` (2 Mio sans) ; valeurs ≥ 16 Kio envoyées
+  depuis l'arbre sans copie (`exec::big_reply`, 1 Mio sans `maxmemory`) : une valeur
+  partagée est déjà au registre. C = 161 Kio, 29 connexions productrices sous 48 Mo.
+  Une connexion qui attend sa réserve n'est pas du travail (`quiet`) : réveillée par le
+  CQE d'un envoi. **Clients qui ne lisent pas** : ils gardaient toutes les réserves, plus
+  personne n'était servi ; quand quelqu'un attend, ceux dont l'envoi n'a pas avancé
+  depuis 500 ms sont fermés (`output_stalled_closed`, comme `maxmemory-clients`). Mesuré :
+  400 clients qui demandent des `GET` de 100 Ko sans lire, 141 → 19 Mio ; la connexion
+  d'administration servie. `INFO` : `output_reserved`, `output_reserve_unit`,
+  `output_reserve_waits`.
+- **Reste** : une seule réponse bornée (`HGETALL`, `SMEMBERS`, `MGET`, `Z*` sans `STORE` :
+  par tranches ou erreur) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
+  jobs) ; l'AOF et les saves en `O_DIRECT` (le cache de pages compte dans le cgroup).
 
 ### 10.3 Déclenchement
 

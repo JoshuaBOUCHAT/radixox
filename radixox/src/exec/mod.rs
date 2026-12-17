@@ -71,6 +71,21 @@ pub fn take_deferred() -> Option<Box<jobs::RangeJob>> {
 /// de sortie : seul son en-tête `$len\r\n` y est écrit, la valeur part ensuite directement
 /// depuis l'arbre (clone du `SharedByte`, sans copie), RUNTIME_ARCH.md §6.2 quater.
 pub const BIG_REPLY: usize = 1 << 20;
+/// Sous `maxmemory` : une valeur partagée est déjà au registre, l'envoyer sans copie ne
+/// coûte rien ; ce seuil borne la plus grosse réponse recopiée (réserve de sortie,
+/// MEMORY_ARCH.md §10.6).
+pub const BIG_REPLY_MAXMEM: usize = 16 << 10;
+static BIG_REPLY_MIN: Mono<Cell<usize>> = Mono::new(Cell::new(BIG_REPLY));
+
+/// Seuil des grandes valeurs envoyées sans copie ([`BIG_REPLY`] ou [`BIG_REPLY_MAXMEM`]).
+pub fn set_big_reply(n: usize) {
+    BIG_REPLY_MIN.set(n);
+}
+
+#[inline(always)]
+pub fn big_reply() -> usize {
+    BIG_REPLY_MIN.get()
+}
 
 /// Grande valeur laissée par la dernière commande, à envoyer après `out`.
 static BIG_TAIL: Mono<Cell<Option<SharedByte>>> = Mono::new(Cell::new(None));
@@ -92,7 +107,7 @@ pub fn with_big_tail<R>(f: impl FnOnce() -> R) -> (R, Option<SharedByte>) {
 #[inline(always)]
 fn encode_reply(out: &mut Vec<u8>, frame: Frame) {
     match frame {
-        Frame::BulkString(b) if b.len() >= BIG_REPLY && BIG_TAIL_ON.get() => {
+        Frame::BulkString(b) if b.len() >= big_reply() && BIG_TAIL_ON.get() => {
             out.push(b'$');
             out.extend_from_slice(b.len().to_string().as_bytes());
             out.extend_from_slice(b"\r\n");

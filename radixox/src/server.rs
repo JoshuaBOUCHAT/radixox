@@ -678,6 +678,8 @@ fn replicate_from_env(core: &mut Core) -> Result<()> {
 
 /// `SO_RCVBUF` / `SO_SNDBUF` par défaut sous `maxmemory` (sans : 256 Kio, `Config`).
 const SOCK_BUF_MAXMEM: u32 = 64 << 10;
+/// Plafond de sortie par client sous `maxmemory` (sans : 2 Mio, `Config`).
+const OUT_CAP_MAXMEM: usize = 64 << 10;
 
 /// Troisième valeur de `/proc/sys/net/ipv4/<name>` (taille maximale d'un tampon sous
 /// réglage automatique) ; 32 Mio si illisible (valeur courante des distributions).
@@ -1095,6 +1097,9 @@ pub fn main() -> Result<()> {
         cfg.sock_snd_cap = if cfg.sock_sndbuf > 0 { 2 * cfg.sock_sndbuf as u64 } else { tcp_mem_max("tcp_wmem") };
         cfg.derive_min_clients();
         if max > 0 {
+            // plafond de sortie par client : chaque connexion tirée réserve deux fois le sien
+            // dans le budget de sortie (MEMORY_ARCH.md §10.6)
+            cfg.out_backpressure = OUT_CAP_MAXMEM;
             cfg.backlog = crate::uring::MAXMEM_BACKLOG;
         }
     }

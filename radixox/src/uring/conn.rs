@@ -225,6 +225,11 @@ pub struct ConnOut {
     pub link: bool,
     /// `connect` en vol (lien sortant).
     pub connecting: bool,
+    /// Part du budget de sortie réservée sous `maxmemory` (`Core::out_unit`) : prise avant
+    /// de tirer des commandes, rendue quand tout est envoyé (MEMORY_ARCH.md §10.6).
+    pub out_res: u64,
+    /// Dernier progrès de la sortie tant que `out_res` est tenue (prise, envoi fini).
+    pub out_progress: Instant,
 }
 
 impl ConnOut {
@@ -258,6 +263,8 @@ impl ConnOut {
             over_soft: None,
             link: false,
             connecting: false,
+            out_res: 0,
+            out_progress: Instant::now(),
         }
     }
 

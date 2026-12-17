@@ -20,7 +20,7 @@ pub fn hget_reply(art: &mut OxidArt, key: &[u8], field: &[u8], out: &mut Vec<u8>
         Ok(Some(h)) => match h.get(field) {
             None => out.extend_from_slice(b"$-1\r\n"),
             // grande valeur (valart) : déposée pour l'envoi sans copie
-            Some(v) if v.len() >= super::BIG_REPLY => {
+            Some(v) if v.len() >= super::big_reply() => {
                 let v = h.get_owned(field).expect("champ présent");
                 super::encode_reply(out, Frame::BulkString(v));
             }
