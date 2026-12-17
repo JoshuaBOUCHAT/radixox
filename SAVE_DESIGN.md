@@ -751,11 +751,15 @@ SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plu
 - **PF1 (frame k + 4)** : avec le nœud, le mot du bitmap `intact` qui le concerne (save
   active seulement).
 - **PF2 (frame k + 2)** : le nœud est en cache ; si save active et bit à 1, préchargement des
-  valeurs sœurs, au plus `SISTER_PREFETCH_MAX` (≈ 4) par commande : Zen 4 tient ~22 défauts
-  en vol et abandonne les préchargements au-delà (reference_zen4_mab), un nœud large ne
-  doit pas évincer ceux des autres frames. Au-delà du plafond : défaut payé à l'exécution.
-- **Exécution (frame k)** : vidage = copie d'octets en cache dans le tampon COW (écriture
-  séquentielle), ou clone pour les grosses valeurs.
+  **premières** valeurs sœurs seulement (`SISTER_PREFETCH_HEAD`, 1 ou 2) : Zen 4 tient ~22
+  défauts en vol (reference_zen4_mab), un nœud large ne doit pas évincer les préchargements
+  des autres frames.
+- **Exécution (frame k), vidage en pipeline dans le nœud** (décision utilisateur
+  2026-12-17) : en sérialisant la sœur i, on précharge la sœur i + `SISTER_PREFETCH_AHEAD`
+  (les pointeurs sont dans le nœud, déjà en cache), comme l'écriture différée du parcours
+  (`PIPE_DEPTH`, §4bis). Un nœud énorme ne paie ainsi qu'un défaut d'amorçage, pas un par
+  sœur, sans jamais avoir plus de quelques préchargements en vol. Copie d'octets dans le
+  tampon COW (écriture séquentielle), ou clone pour les grosses valeurs.
 - Hors des séries AMAC (`exec_normal`) : défauts payés directement, cas rares.
 - Plus aucun rc + 1 sur toutes les sœurs ni rc − 1 en fin de save (coût de la COW actuelle).
 
@@ -795,12 +799,12 @@ SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plu
 2. Parcours lexicographique + format (séries) + chargeur fusionnant.
 3. Vidage des nœuds + 4 tampons `O_DIRECT` + préallocation ; retrait des images.
 4. Liste des objets lourds ; enregistrement borné ; admission avant la fenêtre.
-5. Préchargements PF1/PF2 pendant une save, mesurés (débit pendant la save vs sans save).
+5. Préchargements PF1/PF2 et pipeline du vidage, mesurés (débit pendant la save vs sans save).
 6. Éviction et GC actifs pendant la save ; mesure `same_limit.sh` tendu contre la save actuelle.
 7. Conteneurs ; réécriture de l'AOF par le même mécanisme (décidé).
 
 ### Questions ouvertes
 
 - `COW_SERIALIZE_MAX` (16 Kio = `POOL_MAX_LEN` ?), `COW_FLUSH_MAX_BYTES`, plafond de la liste
-  des objets lourds, `SISTER_PREFETCH_MAX`.
+  des objets lourds, `SISTER_PREFETCH_HEAD`, `SISTER_PREFETCH_AHEAD`.
 - Flux COW compressé (zstd comme le principal) ou brut (~1 % du dump) ?
