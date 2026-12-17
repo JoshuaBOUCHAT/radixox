@@ -1003,6 +1003,21 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   `everysec` / `no` : 37 / 43 Mio pour 48. Les 11 scénarios du banc (connexions, frames
   coupées, clients qui ne lisent pas, flot, collections, Pub/Sub, KEYS, AOF) restent sous
   48 Mio.
+- **Taille de `SO_*BUF` sous `maxmemory` (mesuré le même jour)** : `maxmemory 256mb`,
+  `allkeys-random`, boucle locale, 5 s par point, deux tours alternés, débit compté
+  côté serveur (machine chargée par un autre processus : ordres de grandeur).
+
+  | `SO_*BUF` | 100 o p32 1:10 | 100 o p1 1:10 | 100 Ko p8 1:1 | `min_clients` | données |
+  |---|---|---|---|---|---|
+  | 16 Kio | 2,26–2,29 M | 204–207 k | 2–3 k | 198 | 175 Mo |
+  | 32 Kio | 2,18–2,29 M | 202–205 k | 5–7 k | 133 | 175 Mo |
+  | 64 Kio | 2,27–2,33 M | 205–206 k | 40–42 k | 80 | 174 Mo |
+  | 128 Kio | 2,24–2,28 M | 204–209 k | 37–48 k | 45 | 172 Mo |
+  | 256 Kio | 2,27–2,33 M | 182–208 k | 46–47 k | 23 | 169 Mo |
+
+  64 Kio est le coude, gardé par défaut : en dessous, les grosses valeurs s'effondrent
+  (moins d'un segment de 64 Kio en vol sur la boucle locale), au-dessus +10 % au plus sur
+  100 Ko contre 2 à 3,5 fois moins de connexions garanties.
 - **Reste** : `MGET`, `HMGET`, `Z*` / `S*` multi-clés sans `STORE`, `SRANDMEMBER` /
   `HRANDFIELD` avec compte (réponses d'une seule commande, non bornées) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
   jobs).
