@@ -161,12 +161,13 @@ impl Persistence {
             out,
             "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
              rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\nrdb_last_bgsave_time_sec:{}\r\n\
-             rdb_current_bgsave_time_sec:{}\r\nrdb_saves:{}\r\n",
+             rdb_last_bgsave_time_ms:{}\r\nrdb_current_bgsave_time_sec:{}\r\nrdb_saves:{}\r\n",
             self.dirty,
             u8::from(self.current.is_some()),
             self.last_save_unix,
             if self.last_ok { "ok" } else { "err" },
             self.last_duration.map_or(-1, secs),
+            self.last_duration.map_or(-1, |d| d.as_millis() as i64),
             self.current.map_or(-1, |t| secs(now.saturating_duration_since(t))),
             self.saves,
         );

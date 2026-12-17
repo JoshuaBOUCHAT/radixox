@@ -96,7 +96,11 @@ run() {
   local save=""
   if [ "$mode" = tendu ]; then
     for _ in $(seq 600); do [ "$(info rdb_bgsave_in_progress)" = 0 ] && break; sleep 0.1; done
-    save="  save $(info rdb_last_bgsave_status) $(info rdb_last_bgsave_time_sec) s"
+    if [ "$srv" = rx ]; then
+      save="  save $(info rdb_last_bgsave_status) $(info rdb_last_bgsave_time_ms) ms"
+    else
+      save="  save $(info rdb_last_bgsave_status) $(info rdb_last_bgsave_time_sec) s"
+    fi
   fi
   kill "$SAMPLER" 2>/dev/null || true; SAMPLER=""
   local peak anon hits ops p99 keys extra=""
