@@ -1176,6 +1176,14 @@ pub fn reusable_bytes() -> u64 {
     })
 }
 
+/// Suites libres sales (tenues) : au registre, mais rendues au système avant toute
+/// nouvelle charge au-delà du plafond (`alloc_granules_z`). Seule place que l'admission
+/// stricte de `maxmemory` déduit du registre (MEMORY_ARCH.md §10.6).
+pub fn dirty_bytes() -> u64 {
+    #[allow(static_mut_refs)]
+    unsafe { LARGE.as_ref() }.map_or(0, |l| l.dirty * GRANULE as u64)
+}
+
 /// Voir [`Large::resident`] ; 0 sans tas.
 pub fn resident() -> u64 {
     #[allow(static_mut_refs)]

@@ -92,10 +92,10 @@ fn settle(c: &mut redis::Connection) -> HashMap<String, String> {
     }
 }
 
-/// Cible de l'éviction de fond : limite des données − 5 %.
+/// Cible de l'éviction de fond : limite des données − 2 %.
 fn target(m: &HashMap<String, String>) -> u64 {
     let limit = num(m, "maxmemory_data_limit");
-    limit - limit / 20
+    limit - limit / 50
 }
 
 /// L'éviction s'arrête à la cible, pas loin en dessous : elle voit ce qu'elle rend.
@@ -378,7 +378,13 @@ fn frames_larger_than_the_input_budget() {
     }
     assert!(t.elapsed() < Duration::from_secs(5), "refus en {:?}", t.elapsed());
     let _: String = redis::cmd("PING").query(&mut c).unwrap();
-    assert!(num(&info(&mut c), "oom_rejected_commands") >= 1);
+    let m = info(&mut c);
+    assert!(
+        num(&m, "oom_rejected_commands") >= 1,
+        "aucun -OOM compté : rejected_connections_oom {}, total_connections_received {}",
+        m["rejected_connections_oom"],
+        m.get("total_connections_received").map_or("?", |s| s.as_str())
+    );
     assert!(server.peak_anon() <= 48 * MB, "pic {} o pour 48 Mo", server.peak_anon());
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
@@ -423,8 +429,11 @@ fn evictions_reach_the_aof_and_the_replica() {
     let replica = spawn(REPLICA, &rdir, &[]);
     let target = format!("127.0.0.1:{REPLICA}");
     let aof = [("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_APPENDFSYNC", "always")];
+    // AOF, réplica et trois types : backlog, tampons et une tranche de slab par structure
+    // touchée (2 Mio chacune) sont comptés au plafond strict ; à 48 Mo il ne restait rien
+    // aux données
     let mut env = vec![
-        ("RADIXOX_MAXMEMORY", "48mb"),
+        ("RADIXOX_MAXMEMORY", "64mb"),
         ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random"),
         ("RADIXOX_REPLICATE", target.as_str()),
         // le backlog par défaut (64 Mo) prendrait à lui seul toute la limite
@@ -475,7 +484,7 @@ fn lowering_maxmemory_at_runtime() {
     fill(&mut c, 30, |p, i| {
         p.cmd("SET").arg(format!("k{i}")).arg(&val).ignore();
     });
-    let _: () = redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("32mb").query(&mut c).unwrap();
+    let _: () = redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("40mb").query(&mut c).unwrap();
     let err = redis::cmd("SET").arg("new").arg(&val).query::<()>(&mut c).unwrap_err();
     assert!(err.to_string().contains("OOM"), "{err}");
     let v: Vec<u8> = redis::cmd("GET").arg("k1").query(&mut c).unwrap();
@@ -495,7 +504,7 @@ fn lowering_maxmemory_at_runtime() {
         .arg("maxmemory-policy")
         .arg("volatile-random")
         .arg("maxmemory")
-        .arg("24mb")
+        .arg("32mb")
         .query(&mut c)
         .unwrap();
     let evicted = num(&info(&mut c), "evicted_keys");

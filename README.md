@@ -169,7 +169,10 @@ the server, 3 alternated runs, 2026-10-29):
   subscriber is closed once it holds a sixteenth of the output budget. AOF and snapshot
   files are written with `O_DIRECT` and read without keeping their page cache, which the
   cgroup would count; free memory still resident is returned to the kernel before the
-  limit is reached.
+  limit is reached. Writes are admitted against every byte the process holds (free but
+  resident memory counts as used, freed 64 KiB blocks are returned on demand), and a write
+  whose room the compacting GC is about to free waits for it (up to 200 ms) instead of
+  failing.
 - **Binary-safe ordered keys**, compared like `memcmp`.
 - **A real bitset type**: `SETBIT` / `GETBIT` / `BITCOUNT` / `BITPOS` with Redis's bit
   numbering and answers, but on a type of its own (`TYPE` says `bitset`, `GET` is a

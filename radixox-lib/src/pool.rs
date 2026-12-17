@@ -65,6 +65,10 @@ pub enum PageKind {
 #[derive(Clone, Copy)]
 struct PageState {
     free_mask: u32,
+    /// Blocs libres rendus au système un par un (sous-ensemble de `free_mask`, page
+    /// active seulement) : recomptés au registre quand `take_block` les reprend
+    /// (MEMORY_ARCH.md §10.6).
+    gone: u32,
     state: PageKind,
     /// Voisines dans la liste des pages actives trouées de même nombre de blocs libres.
     prev: u32,
@@ -197,6 +201,8 @@ pub struct Pool {
     /// Registre des pages (MEMORY_ARCH.md §10.4) : pages de données comptées (prises neuves
     /// ou rendues, jusqu'à leur rendu), et tables par bloc.
     charged_pages: u64,
+    /// Blocs rendus un par un dans des pages comptées (somme des `gone`) : hors registre.
+    gone_blocks: u64,
     meta_pages: [crate::pages::Tranches; 5],
     pages: Vec<PageState>,
     next_page: u32,
@@ -238,6 +244,8 @@ pub struct Pool {
     nursery_victim: [u8; NURSERY_SIZES.len()],
     /// `RADIXOX_NURSERY=0` : les classes passent par le curseur des structures (mesures).
     nursery_on: bool,
+    /// [`no_huge_pages`] : rendre des blocs un par un libère vraiment.
+    no_thp: bool,
 }
 
 /// `mmap` anonyme `MAP_NORESERVE` : rien n'est engagé avant d'être touché.
@@ -293,6 +301,7 @@ impl Pool {
             meta_pages: core::array::from_fn(|i| crate::pages::Tranches::new(maps[i + 1].0 as usize, crate::pages::PAGE)),
             maps,
             charged_pages: 0,
+            gone_blocks: 0,
             pages: Vec::new(),
             next_page: 0,
             by_free: [NONE; BLOCKS_PER_PAGE as usize],
@@ -319,6 +328,7 @@ impl Pool {
             nursery_avail: [0; NURSERY_SIZES.len()],
             nursery_victim: [0; NURSERY_SIZES.len()],
             nursery_on: true,
+            no_thp: false,
         })
     }
 
@@ -329,9 +339,9 @@ impl Pool {
             .iter()
             .map(|&p| &self.pages[p as usize])
             .filter(|ps| ps.evacuating)
-            .map(|ps| ps.free_mask.count_ones() as u64)
+            .map(|ps| (ps.free_mask & !ps.gone).count_ones() as u64)
             .sum();
-        (self.charged_pages * BLOCKS_PER_PAGE as u64 - self.held_blocks - evac) * BLOCK as u64
+        (self.charged_pages * BLOCKS_PER_PAGE as u64 - self.held_blocks - self.gone_blocks - evac) * BLOCK as u64
     }
 
     pub fn stats(&self) -> Stats {
@@ -823,6 +833,11 @@ impl Pool {
             let ps = &mut self.pages[p as usize];
             let bit = ps.free_mask.trailing_zeros();
             ps.free_mask &= !(1 << bit);
+            if ps.gone & (1 << bit) != 0 {
+                ps.gone &= !(1 << bit);
+                self.gone_blocks -= 1;
+                crate::pages::charge(BLOCK);
+            }
             if n > 1 {
                 self.list_insert(p);
             }
@@ -835,7 +850,7 @@ impl Pool {
             p
         } else if self.next_page < self.nb_pages {
             self.page_fault();
-            self.pages.push(PageState { free_mask: 0, state: PageKind::Active, prev: NONE, next: NONE, evacuating: false });
+            self.pages.push(PageState { free_mask: 0, gone: 0, state: PageKind::Active, prev: NONE, next: NONE, evacuating: false });
             self.next_page += 1;
             self.charge_meta();
             self.next_page - 1
@@ -844,6 +859,12 @@ impl Pool {
             return None;
         };
         let ps = &mut self.pages[p as usize];
+        if ps.state != PageKind::Empty && self.no_thp {
+            // sans THP, une page neuve ou rendue se compte bloc par bloc : 64 Kio au
+            // registre (`page_fault`), chaque autre bloc à sa première prise
+            ps.gone = !1;
+            self.gone_blocks += BLOCKS_PER_PAGE as u64 - 1;
+        }
         ps.state = PageKind::Active;
         ps.free_mask = !1;
         self.list_insert(p);
@@ -862,7 +883,7 @@ impl Pool {
 
     /// Une page de données va être écrite : neuve, ou rendue au système avant.
     fn page_fault(&mut self) {
-        crate::pages::charge(PAGE);
+        crate::pages::charge(if self.no_thp { BLOCK } else { PAGE });
         self.charged_pages += 1;
         self.sync_faults += 1;
         if self.gc.running {
@@ -898,7 +919,19 @@ impl Pool {
         }
         let ps = &mut self.pages[p as usize];
         ps.free_mask |= 1 << (b % BLOCKS_PER_PAGE);
-        if ps.free_mask == u32::MAX {
+        if ps.free_mask == u32::MAX && ps.gone != 0 {
+            // déjà en partie rendue : le reste tout de suite, la page repart comme rendue
+            let gone = ps.gone.count_ones() as u64;
+            ps.gone = 0;
+            ps.state = PageKind::Released;
+            ps.evacuating = false;
+            let a = self.block_addr(p * BLOCKS_PER_PAGE);
+            unsafe { crate::sys::advise(a as *mut u8, PAGE, crate::sys::Advice::LinuxDontNeed) };
+            crate::pages::credit(PAGE - gone as usize * BLOCK);
+            self.gone_blocks -= gone;
+            self.charged_pages -= 1;
+            self.released_pages.push(p);
+        } else if ps.free_mask == u32::MAX {
             ps.state = PageKind::Empty;
             ps.evacuating = false;
             self.empty_pages.push_back((p, Instant::now()));
@@ -916,6 +949,46 @@ impl Pool {
     /// Rend tout de suite les pages vides au-delà de la réserve (plafond du registre).
     pub fn release_now(&mut self) {
         self.release(None, u32::MAX);
+    }
+
+    fn set_no_thp(&mut self) {
+        unsafe { crate::sys::advise(self.base as *mut u8, self.nb_pages as usize * PAGE, crate::sys::Advice::LinuxNoHugepage) };
+        self.no_thp = true;
+    }
+
+    /// Plafond strict (MEMORY_ARCH.md §10.6) : rend au système des blocs libres de pages
+    /// actives, un par un, des pages les plus trouées d'abord, jusqu'à `want` octets.
+    /// Ce qu'il rend reste servi par `take_block` (recompté à la reprise). Rend ce qui a
+    /// été rendu.
+    pub fn release_blocks(&mut self, want: u64) -> u64 {
+        let mut freed = 0u64;
+        if !self.no_thp {
+            // dans une page huge, rien ne serait libéré avant le shrinker du noyau
+            return 0;
+        }
+        for n in (1..BLOCKS_PER_PAGE as usize).rev() {
+            let mut p = self.by_free[n];
+            while p != NONE && freed < want {
+                let ps = &mut self.pages[p as usize];
+                let next = ps.next;
+                let mut todo = ps.free_mask & !ps.gone;
+                while todo != 0 && freed < want {
+                    let bit = todo.trailing_zeros();
+                    todo &= todo - 1;
+                    self.pages[p as usize].gone |= 1 << bit;
+                    let a = self.block_addr(p * BLOCKS_PER_PAGE + bit);
+                    unsafe { crate::sys::advise(a as *mut u8, BLOCK, crate::sys::Advice::LinuxDontNeed) };
+                    crate::pages::credit(BLOCK);
+                    self.gone_blocks += 1;
+                    freed += BLOCK as u64;
+                }
+                p = next;
+            }
+            if freed >= want {
+                break;
+            }
+        }
+        freed
     }
 
     fn release(&mut self, now: Option<Instant>, budget: u32) -> bool {
@@ -1127,7 +1200,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        crate::pages::credit(self.charged_pages as usize * PAGE);
+        crate::pages::credit(self.charged_pages as usize * PAGE - self.gone_blocks as usize * BLOCK);
         for (p, len) in self.maps {
             unsafe { crate::sys::unmap(p, len) };
         }
@@ -1157,6 +1230,9 @@ pub(crate) fn init() -> Option<&'static mut Pool> {
             return None;
         };
         pool.nursery_on = env("RADIXOX_NURSERY", 1) != 0;
+        if NO_THP {
+            pool.set_no_thp();
+        }
         pool.set_nursery_window(env("RADIXOX_NURSERY_WINDOW", NURSERY_WINDOW));
         (*&raw mut POOL).insert(pool).into()
     }
@@ -1380,6 +1456,33 @@ pub fn release_now() {
     }
 }
 
+/// Plafond strict : pages vides au-delà de la réserve, puis blocs libres un par un, jusqu'à
+/// `want` octets rendus au registre. Rend ce qui a été rendu. Hors de l'allocateur
+/// seulement (pas depuis `large`).
+pub fn release_for(want: u64) -> u64 {
+    let Some(p) = global() else { return 0 };
+    let c0 = crate::pages::charged();
+    p.release_now();
+    let mut freed = c0.saturating_sub(crate::pages::charged());
+    if freed < want {
+        freed += p.release_blocks(want - freed);
+    }
+    freed
+}
+
+/// Plafond strict (MEMORY_ARCH.md §10.6) : plus de THP sur les données du pool. Un
+/// `MADV_DONTNEED` de 64 Kio dans une page huge la coupe en différé : le noyau garde les
+/// 2 Mio, comptés au cgroup, jusqu'à son shrinker (mesuré : 20 Mo au-delà de 64). Les
+/// pages huge déjà en place se découpent à leur premier rendu partiel.
+pub fn no_huge_pages() {
+    unsafe { NO_THP = true };
+    if let Some(p) = global() {
+        p.set_no_thp();
+    }
+}
+
+static mut NO_THP: bool = false;
+
 /// Voir [`Pool::gc_want`] (`None` sans pool).
 pub fn gc_want(idle: bool, now: Instant) -> Option<Mark> {
     global().and_then(|p| p.gc_want(idle, now))
@@ -1396,6 +1499,36 @@ pub fn gc_press() {
         p.suspended_until = None;
         p.pressed = true;
     }
+}
+
+/// Le GC rendra au moins `need` octets sous peu : une passe tourne, ou les blocs entamés
+/// tiennent assez de place libre pour que [`gc_press`] en lance une. L'admission stricte
+/// fait alors attendre l'écriture plutôt que la refuser.
+pub fn gc_can_recover(need: u64) -> bool {
+    global().is_some_and(|p| {
+        let free = (p.held_blocks * BLOCK as u64).saturating_sub(p.live_bytes);
+        free >= need && (p.gc.running || free >= WEAK_PASS)
+    })
+}
+
+/// Place des blocs entamés que le GC rendra (assez pour qu'une passe pressée démarre,
+/// [`gc_press`]) ; en dessous, 0 : elle reste tenue. O(1).
+pub fn gc_recoverable_bytes() -> u64 {
+    let f = fragment_free_bytes();
+    if f >= WEAK_PASS { f } else { 0 }
+}
+
+/// Pages vides gardées pour les évacuations du GC ([`Pool::reserve`]) : résidentes, jamais
+/// rendues par [`release_for`]. 0 sans pool.
+pub fn reserve_bytes() -> u64 {
+    global().map_or(0, |p| p.reserve())
+}
+
+/// Pages vides tenues au titre de la réserve (au plus [`reserve_bytes`]) : au registre,
+/// mais déjà retirées de la limite des données. L'admission stricte les déduit (sinon
+/// comptées deux fois).
+pub fn reserve_held_bytes() -> u64 {
+    global().map_or(0, |p| ((p.empty_pages.len() * PAGE) as u64).min(p.reserve()))
 }
 
 /// Voir [`Pool::gc_begin`] (0 sans pool).

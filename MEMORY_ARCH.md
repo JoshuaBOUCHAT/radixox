@@ -1024,6 +1024,38 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   démarrage. Le dimensionnement dynamique (surplus prêté aux sockets, réduit sous pression
   avec `SO_MEMINFO`) a été étudié puis écarté : gain limité aux petites limites avec
   beaucoup de connexions, complexité forte, surtout avec les threads I/O.
+- **Étape 4, admission sur le registre brut (2026-12-17)** : zéro infraction au plafond
+  du registre sur tous les scénarios, garantie et non plus marge.
+  - *Admission* : `registre + admis + coût ≤ limite + suites sales + pages vides de la
+    réserve du GC`. Le reste du réutilisable (trous du pool, emplacements libres des
+    slabs) est résident : compté comme utilisé. Avant, l'admission le comptait libre ;
+    une croissance du slab des nœuds ou du grand allocateur dépassait alors le plafond
+    (`large.rs:462`, 255 k charges en trop au remplissage pipeliné à 64 Mo).
+  - *Pool par blocs* : sous `maxmemory`, plus de THP sur ses données (`no_huge_pages`).
+    Un `MADV_DONTNEED` de 64 Kio dans une page huge la coupe en différé et le noyau garde
+    les 2 Mio, comptés au cgroup, jusqu'à son shrinker : mesuré 20 Mo au-delà de 64.
+    Une page neuve ou rendue se compte bloc par bloc (`PageState::gone`). Les blocs
+    libres se rendent un par un à la demande (`pool::release_for`), depuis l'admission ou
+    la fin de tour au-delà du plafond, et sont recomptés quand `take_block` les reprend.
+  - *Grain* : la limite des données retire aussi une tranche de slab (2 Mio) et un bloc
+    (`STRICT_GRAIN`), le plus gros que charge d'un coup une écriture admise, et la réserve
+    du GC (au moins 4 Mio).
+  - *Attente du GC* : si la place manquante tient dans des trous qu'une passe rendra
+    (`gc_can_recover` : au moins 2 Mio, ou passe en cours), l'écriture attend, parquée
+    comme un écrivain AOF : réveil toutes les 1 ms, `-OOM` après 200 ms. Elle n'évince
+    plus (les trous ne rendraient rien tout de suite) et n'est plus refusée : au
+    remplissage pipeliné à 64 Mo, 685 k `-OOM` → 16 k. Le plancher d'éviction à
+    l'admission (¾ de la limite) n'a plus ce rôle : ¼, simple garde-fou.
+  - *Estimation des vivants* : sous `maxmemory`, ne déduit que ce qui peut être rendu
+    (suites sales, blocs et pages libres du pool) et les trous qu'une passe rendra. En
+    dessous de ce seuil, les trous comptent : sinon l'éviction s'arrête plus bas que ce
+    qu'exige l'admission, et une écriture seule reçoit `-OOM` à la cible.
+  - *Budgets d'E/S* : 1/32 de `maxmemory` chacun, entre 2 et 64 Mio (avant : 1/10). Ils
+    sont retirés de la place des données même vides : à 64 Mo, 13 Mo perdus → 4. Cible
+    de l'éviction de fond : limite − 2 % (avant 5 %).
+  - Prix de la garantie, visible à petite limite : chaque structure touchée prend une
+    tranche de 2 Mio. Avec AOF, réplica et trois types sous 48 Mo, rien ne restait aux
+    données (le test est passé à 64 Mo).
 - **Reste** : `MGET`, `HMGET`, `Z*` / `S*` multi-clés sans `STORE`, `SRANDMEMBER` /
   `HRANDFIELD` avec compte (réponses d'une seule commande, non bornées) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
   jobs).

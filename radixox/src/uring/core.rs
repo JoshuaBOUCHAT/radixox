@@ -582,6 +582,8 @@ enum Timer {
     Block(u64),
     /// Tranche de l'éviction de fond `maxmemory` (MEMORY_ARCH.md §10.3).
     MaxMem,
+    /// Écrivains en attente du GC sous `maxmemory` : nouvel essai (MEMORY_ARCH.md §10.6).
+    MemWait,
 }
 
 /// Suite à donner après l'exécution d'une frame.
@@ -902,6 +904,7 @@ pub struct Core {
     evicted_keys: u64,
     /// Une tranche d'éviction de fond est programmée.
     maxmem_armed: bool,
+    mem_wait_armed: bool,
     out_stats: OutStats,
     /// Total de `rx` compté par écart (`account_rx`), resynchronisé par `out_check`.
     rx_total: usize,
@@ -1022,6 +1025,7 @@ impl Core {
             oom_rejected: 0,
             evicted_keys: 0,
             maxmem_armed: false,
+            mem_wait_armed: false,
             out_stats: OutStats::default(),
             rx_total: 0,
             throttled: Vec::new(),
@@ -1112,8 +1116,8 @@ impl Core {
             radixox_lib::pages::set_cap(self.cfg.maxmemory.saturating_sub(self.conn_reserve()).max(1));
         }
         if self.cfg.maxmemory > 0 && radixox_lib::pages::over_cap(STRICT_MARGIN) {
-            radixox_lib::pool::release_now();
             radixox_lib::large::release_now();
+            radixox_lib::pool::release_for(radixox_lib::pages::over_cap_by(STRICT_MARGIN));
         }
     }
 
@@ -1333,6 +1337,26 @@ impl Core {
         }
     }
 
+    /// Les écrivains en attente du GC repassent l'admission (MEMORY_ARCH.md §10.6) : une
+    /// nouvelle attente réarme le réveil, `MEM_WAIT_MAX` passé c'est `-OOM`.
+    fn mem_unpark(&mut self) {
+        let outs = &mut self.outs;
+        let (ins, ready) = (&self.ins, &mut self.ready);
+        self.aof_waiting.retain(|&slot| {
+            let s = slot as usize;
+            let o = &mut outs[s];
+            if !o.aof_wait || o.mem_wait_since.is_none() {
+                return o.aof_wait;
+            }
+            o.aof_wait = false;
+            if ins[s].has_work() && !o.ready && matches!(o.mode, Mode::Normal | Mode::Closing) {
+                o.ready = true;
+                ready.push(slot);
+            }
+            false
+        });
+    }
+
     /// Prochaine échéance : borne l'attente dans `enter` (sinon l'horloge et
     /// l'évicteur gèleraient au repos).
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -1377,6 +1401,10 @@ impl Core {
                 Timer::MaxMem => {
                     self.maxmem_armed = false;
                     self.maxmem_step();
+                }
+                Timer::MemWait => {
+                    self.mem_wait_armed = false;
+                    self.mem_unpark();
                 }
                 Timer::Gc => {
                     self.out_check();
@@ -1868,6 +1896,7 @@ impl Core {
         o.last_active = self.now;
         o.job_pending = false;
         o.aof_wait = false;
+        o.mem_wait_since = None;
         o.repl_wait = false;
         o.block_wait = None;
         o.write_mark = 0;
@@ -2282,7 +2311,7 @@ impl Core {
         let system_used = self.system_used().min(system);
         Some(
             (self.cfg.maxmemory + io_used.min(io_budget) + system_used)
-                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + system + conns),
+                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes()),
         )
     }
 
@@ -2328,7 +2357,7 @@ impl Core {
     /// pool, suites libres de `large`, trous des HiSlab), en O(1). Après des suppressions,
     /// le registre ne descend qu'au rendu des pages : sans ce terme, plus rien ne s'écrirait.
     fn mem_reusable(&self) -> u64 {
-        radixox_lib::pool::reusable_bytes() + radixox_lib::large::reusable_bytes() + self.art.slab_reusable_bytes()
+        window::reusable_bytes(&self.art)
     }
 
     /// Mémoire utilisée au sens de `maxmemory` : le registre moins le réutilisable, plus les
@@ -2350,8 +2379,18 @@ impl Core {
     /// Données vivantes estimées : l'usage moins la place libérée dans des blocs entamés du
     /// pool (que le GC rendra). Ce que regarde l'éviction : sinon, évincer des valeurs dans
     /// des blocs entamés ne ferait rien baisser et elle viderait la base.
+    ///
+    /// Sous `maxmemory`, seule la place qu'une passe du GC rendra est déduite : en dessous
+    /// de son seuil, les trous restent tenus et l'admission stricte les compte ; l'éviction
+    /// doit les compter aussi, sinon une écriture seule reçoit `-OOM` une fois la cible
+    /// atteinte (MEMORY_ARCH.md §10.6).
     fn live_estimate(&self) -> u64 {
-        self.used_memory().saturating_sub(radixox_lib::pool::fragment_free_bytes())
+        let frag = if crate::exec::strict() {
+            radixox_lib::pool::gc_recoverable_bytes()
+        } else {
+            radixox_lib::pool::fragment_free_bytes()
+        };
+        self.used_memory().saturating_sub(frag)
     }
 
     /// Éviction de fond (MEMORY_ARCH.md §10.3) : au-delà de `limite − 5 %` de données
@@ -2364,7 +2403,7 @@ impl Core {
         if self.cfg.maxmemory_policy == Policy::NoEviction || self.art.save_busy() {
             return;
         }
-        let target = limit - limit / 20;
+        let target = limit - limit / 50;
         if self.live_estimate() <= target {
             return;
         }
@@ -2425,11 +2464,12 @@ impl Core {
         );
     }
 
-    /// `maxmemory` réglé (démarrage ou `CONFIG SET`) : budgets d'E/S dérivés, 10 % chacun.
+    /// `maxmemory` réglé (démarrage ou `CONFIG SET`) : budgets d'E/S dérivés
+    /// ([`io_budget_for`]).
     pub fn set_maxmemory(&mut self, bytes: u64) {
         self.cfg.maxmemory = bytes;
         if self.cfg.io_budgets_auto {
-            let b = if bytes == 0 { 1 << 30 } else { (bytes / 10) as usize };
+            let b = if bytes == 0 { 1 << 30 } else { io_budget_for(bytes) };
             (self.cfg.input_budget, self.cfg.output_budget) = (b, b);
         }
         self.cfg.derive_min_clients();
@@ -2444,7 +2484,7 @@ impl Core {
             return Ok(());
         }
         let io = if self.cfg.io_budgets_auto {
-            2 * (max / 10)
+            2 * io_budget_for(max) as u64
         } else {
             self.cfg.input_budget as u64 + self.cfg.output_budget as u64
         };
@@ -4171,6 +4211,18 @@ fn evict_round(
 /// frame (valeurs, clés, en-têtes, chemins) plus 512 o par élément écrit (un à deux nœuds
 /// de 128 o, ou un nœud valart). Ce que la commande calcule depuis les données s'ajoute à
 /// part ([`zset_store_cost`]).
+/// Budget d'entrée (et de sortie) dérivé de `maxmemory` : 1/32, entre 2 et 64 Mio. Il
+/// est retiré de la place des données même vide ; à 1/10, 64 Mio en perdaient 13
+/// (MEMORY_ARCH.md §10.6).
+pub fn io_budget_for(max: u64) -> usize {
+    (max / 32).clamp(2 << 20, 64 << 20).min(max / 8) as usize
+}
+
+/// Plus gros grain qu'une écriture admise peut charger d'un coup au registre : une tranche
+/// du slab des nœuds (2 Mio) ; le pool compte par blocs de 64 Kio sous `maxmemory`.
+/// Retiré de la limite des données (MEMORY_ARCH.md §10.6).
+const STRICT_GRAIN: u64 = radixox_lib::pages::TRANCHE as u64 + radixox_lib::pool::BLOCK as u64;
+
 fn write_cost(cmd: &Cmd<'_>, raw: usize) -> u64 {
     2 * raw as u64 + 512 * cmd.write_weight().max(1)
 }

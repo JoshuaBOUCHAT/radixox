@@ -1127,10 +1127,10 @@ pub fn main() -> Result<()> {
         cfg.io_budgets_auto = !input_set && !output_set;
         if max > 0 {
             if !input_set {
-                cfg.input_budget = (max / 10) as usize;
+                cfg.input_budget = crate::uring::io_budget_for(max);
             }
             if !output_set {
-                cfg.output_budget = (max / 10) as usize;
+                cfg.output_budget = crate::uring::io_budget_for(max);
             }
             let parts = cfg.input_budget as u64 + cfg.output_budget as u64 + cfg.save_reserve;
             if parts >= max {

@@ -22,6 +22,7 @@ use oxidart::OxidArt;
 use radixox_lib::cmd::{Cmd, Parse};
 use radixox_lib::shared_frame::{SharedFrame as Frame, extend_encode};
 use radixox_lib::small_vec::SmallVec;
+use core::time::Duration;
 use radixox_lib::sys::Instant;
 
 use crate::exec::autosave::Persistence;
@@ -101,11 +102,15 @@ struct Gate {
 struct MemBudget {
     /// Limite des données (`Core::oom_limit`).
     limit: u64,
-    /// Ce que le registre compte mais qu'une écriture réutilise sans nouvelle page.
+    /// Ce que le registre compte mais qui est rendu au système avant toute nouvelle charge
+    /// au-delà du plafond : les suites sales du grand allocateur. Le reste du réutilisable
+    /// (trous du pool, emplacements libres des slabs) est résident : une écriture peut ne
+    /// pas tomber dedans, la garantie stricte le compte comme utilisé.
     reusable: u64,
     /// Coût déjà admis dans la fenêtre : il a pu consommer du réutilisable sans faire
     /// monter le registre (compté deux fois sinon : prudent).
     admitted: u64,
+    now: Instant,
 }
 
 impl MemBudget {
@@ -117,8 +122,15 @@ impl MemBudget {
     }
 }
 
-/// Réutilisable sans nouvelle page, comme `Core::mem_reusable`.
-fn reusable_bytes(art: &OxidArt) -> u64 {
+/// Réutilisable sans nouvelle page (`Core::mem_reusable`). Sous `maxmemory`, ce qui peut
+/// être rendu au système à la demande seulement : suites sales du grand allocateur, blocs
+/// et pages libres du pool. Les emplacements libres des slabs (nœuds, petits objets) sont
+/// résidents et ne servent qu'à leur taille : comptés comme utilisés, comme le fait
+/// l'admission stricte (MEMORY_ARCH.md §10.6).
+pub(super) fn reusable_bytes(art: &OxidArt) -> u64 {
+    if crate::exec::strict() {
+        return radixox_lib::pool::reusable_bytes() + radixox_lib::large::dirty_bytes();
+    }
     radixox_lib::pool::reusable_bytes() + radixox_lib::large::reusable_bytes() + art.slab_reusable_bytes()
 }
 
@@ -133,11 +145,13 @@ struct Outcome {
     /// grande valeur) : (connexion, octets consommés du morceau de tête, frame comprise) ;
     /// leurs frames suivantes restent à lire.
     park_stops: Window<(Slot, u32)>,
+    /// Un écrivain attend le GC (dans `aof_stops`) : réveil à armer.
+    mem_wait: bool,
 }
 
 impl Outcome {
     fn new() -> Self {
-        Self { afters: Fixed::new(), aof_stops: SmallVec::new(), park_stops: SmallVec::new() }
+        Self { afters: Fixed::new(), aof_stops: SmallVec::new(), park_stops: SmallVec::new(), mem_wait: false }
     }
 
     fn parked(&self, slot: Slot) -> bool {
@@ -162,7 +176,7 @@ impl Core {
         let mut outcome = Outcome::new();
         {
             let gate = self.window_gate();
-            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: self.mem_reusable(), admitted: 0 });
+            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, now: self.now });
             let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, .. } =
                 self;
             // Les frames ne bougent plus une fois découpées : l'AMAC garde des pointeurs
@@ -185,6 +199,10 @@ impl Core {
                 mem,
             };
             exec.run(&mut frames, &gate, &mut outcome);
+        }
+        if outcome.mem_wait && !self.mem_wait_armed {
+            self.mem_wait_armed = true;
+            self.timers.push(core::cmp::Reverse((self.now + MEM_WAIT_POLL, super::Timer::MemWait)));
         }
         self.commit_window(&mut plans, &mut outcome)
     }
@@ -757,12 +775,24 @@ impl Exec<'_> {
             out.aof_stops.push((slot, at.start()));
             return false;
         }
-        if cmd.may_grow() && !self.admit_memory(cmd, at.raw.len(), gate) {
-            // la place à récupérer doit l'être maintenant, pas après la pause
-            radixox_lib::pool::gc_press();
-            self.reply(slot, &Frame::Error(crate::exec::maxmem::OOM.into()), out);
-            *self.oom_rejected += 1;
-            return false;
+        if cmd.may_grow() {
+            match self.admit_memory(cmd, at.raw.len(), slot, gate) {
+                Admit::Yes => {}
+                Admit::Wait => {
+                    // la frame reste à lire ; elle repasse l'admission au réveil
+                    radixox_lib::pool::gc_press();
+                    out.aof_stops.push((slot, at.start()));
+                    out.mem_wait = true;
+                    return false;
+                }
+                Admit::No => {
+                    // la place à récupérer doit l'être maintenant, pas après la pause
+                    radixox_lib::pool::gc_press();
+                    self.reply(slot, &Frame::Error(crate::exec::maxmem::OOM.into()), out);
+                    *self.oom_rejected += 1;
+                    return false;
+                }
+            }
         }
         // FLUSHDB : toutes les clés changent (le `dirty` de Redis).
         self.persist.note_writes(if matches!(cmd, Cmd::FlushDb) { self.art.len() as u64 } else { weight });
@@ -772,12 +802,29 @@ impl Exec<'_> {
     /// `maxmemory` : coût borné avant d'exécuter, refus sans exécution partielle. Évince
     /// une petite tranche si la politique le permet. `true` : l'écriture tient (son coût
     /// est admis).
-    fn admit_memory(&mut self, cmd: &Cmd<'_>, raw_len: usize, gate: &Gate) -> bool {
+    fn admit_memory(&mut self, cmd: &Cmd<'_>, raw_len: usize, slot: Slot, gate: &Gate) -> Admit {
         let Some(mem) = &mut self.mem else {
-            return true;
+            return Admit::Yes;
         };
         let cost = write_cost(cmd, raw_len) + zset_store_cost(self.art, cmd);
-        let mut fits = radixox_lib::pages::charged() + mem.admitted + cost <= mem.limit + mem.reusable;
+        let need = |mem: &MemBudget| (radixox_lib::pages::charged() + mem.admitted + cost).saturating_sub(mem.limit + mem.reusable);
+        if need(mem) > 0 {
+            // admission sur le registre brut (garantie stricte, MEMORY_ARCH.md §10.6) : les
+            // blocs libres du pool, résidents, sont d'abord rendus au système
+            radixox_lib::pool::release_for(need(mem));
+        }
+        let mut fits = need(mem) == 0;
+        let o = &mut self.outs[slot as usize];
+        if fits {
+            o.mem_wait_since = None;
+        } else if radixox_lib::pool::gc_can_recover(need(mem))
+            && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX)
+        {
+            // le manque tient dans des blocs entamés : le GC le rend, l'écriture attend
+            // plutôt qu'évincer (les trous ne rendraient rien tout de suite) ou refuser
+            o.mem_wait_since.get_or_insert(mem.now);
+            return Admit::Wait;
+        }
         // Plancher : données vivantes estimées (comme `live_estimate`) au-dessus de ¾ de la
         // limite. Évincer rend souvent de la place réutilisable tout de suite (nœuds valart,
         // grands objets), mais celle des blocs entamés du pool n'attend que le GC : sans
@@ -785,20 +832,24 @@ impl Exec<'_> {
         // base se vidait (MEMORY_ARCH.md §10.5).
         let over_floor = |art: &OxidArt| {
             let used = radixox_lib::pages::charged().saturating_sub(reusable_bytes(art));
-            used.saturating_sub(radixox_lib::pool::fragment_free_bytes()) > mem.limit / 4 * 3
+            used.saturating_sub(radixox_lib::pool::fragment_free_bytes()) > mem.limit / 4
         };
         if !fits && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
             // Une petite tranche tout de suite, puis la même vérification stricte : ce
             // qu'elle libère dans des blocs entamés ne compte qu'après le GC.
             let journal = self.journal.as_mut().filter(|_| !gate.read_only);
             *self.evicted_keys += evict_round(self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, 64).evicted as u64;
-            mem.reusable = reusable_bytes(self.art);
-            fits = radixox_lib::pages::charged() + mem.admitted + cost <= mem.limit + mem.reusable;
+            mem.reusable = admission_reusable();
+            radixox_lib::pool::release_for(need(mem));
+            fits = need(mem) == 0;
         }
+        self.outs[slot as usize].mem_wait_since = None;
         if fits {
             mem.admitted += cost;
+            Admit::Yes
+        } else {
+            Admit::No
         }
-        fits
     }
 
     /// Réponse sans exécution (écriture refusée).
@@ -807,6 +858,26 @@ impl Exec<'_> {
         out.afters.push((slot, After::Continue));
     }
 }
+
+/// Ce que l'admission stricte déduit du registre : suites sales du grand allocateur
+/// (rendues avant toute charge au-delà du plafond) et pages vides de la réserve du GC
+/// (déjà retirées de la limite, `Core::oom_limit`).
+fn admission_reusable() -> u64 {
+    radixox_lib::large::dirty_bytes() + radixox_lib::pool::reserve_held_bytes()
+}
+
+/// Issue de l'admission `maxmemory` d'une écriture.
+enum Admit {
+    Yes,
+    /// Le GC peut rendre la place : la connexion attend, la frame reste à lire.
+    Wait,
+    No,
+}
+
+/// Attente du GC au plus, puis `-OOM` (MEMORY_ARCH.md §10.6).
+pub(super) const MEM_WAIT_MAX: Duration = Duration::from_millis(200);
+/// Réveil des écrivains en attente du GC.
+pub(super) const MEM_WAIT_POLL: Duration = Duration::from_millis(1);
 
 /// LRANGE / ZRANGE trop longue pour la fenêtre : réponse effacée, la connexion est
 /// parquée sur le job de plage. `true` : la frame est traitée.

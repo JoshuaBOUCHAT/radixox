@@ -33,6 +33,12 @@ pub fn set_cap(bytes: u64) {
     CAP.store(if bytes == 0 { u64::MAX } else { bytes }, Relaxed);
 }
 
+/// Octets à rendre pour que `extra` de plus tiennent sous le plafond (0 : ils tiennent).
+#[inline]
+pub fn over_cap_by(extra: usize) -> u64 {
+    CHARGED.load(Relaxed).saturating_add(extra as u64).saturating_sub(CAP.load(Relaxed))
+}
+
 /// Charger `extra` octets de plus franchirait le plafond.
 #[inline]
 pub fn over_cap(extra: usize) -> bool {

@@ -94,6 +94,9 @@ static STRICT: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 /// dès [`BIG_REPLY_MAXMEM`], lectures de collections en flux.
 pub fn set_strict(on: bool) {
     STRICT.set(on);
+    if on {
+        radixox_lib::pool::no_huge_pages();
+    }
     BIG_REPLY_MIN.set(if on { BIG_REPLY_MAXMEM } else { BIG_REPLY });
 }
 

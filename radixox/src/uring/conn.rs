@@ -201,6 +201,9 @@ pub struct ConnOut {
     /// (DURABILITY_DESIGN.md §7.6). Comme `job_pending` : plus tirée, ce
     /// qu'elle reçoit attend dans `rx`.
     pub aof_wait: bool,
+    /// Écriture en attente du GC sous `maxmemory` depuis cet instant (parquée comme un
+    /// écrivain AOF) : `-OOM` passé `MEM_WAIT_MAX` (MEMORY_ARCH.md §10.6).
+    pub mem_wait_since: Option<Instant>,
     /// `WAIT` : parquée jusqu'à ce que assez de réplicas aient acquitté sa
     /// dernière écriture (DURABILITY_DESIGN.md §10.6), comme `aof_wait`.
     pub repl_wait: bool,
@@ -255,6 +258,7 @@ impl ConnOut {
             last_active: Instant::now(),
             job_pending: false,
             aof_wait: false,
+            mem_wait_since: None,
             repl_wait: false,
             block_wait: None,
             write_mark: 0,
