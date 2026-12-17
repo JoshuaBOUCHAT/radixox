@@ -1015,9 +1015,15 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   | 128 Kio | 2,24–2,28 M | 204–209 k | 37–48 k | 45 | 172 Mo |
   | 256 Kio | 2,27–2,33 M | 182–208 k | 46–47 k | 23 | 169 Mo |
 
-  64 Kio est le coude, gardé par défaut : en dessous, les grosses valeurs s'effondrent
-  (moins d'un segment de 64 Kio en vol sur la boucle locale), au-dessus +10 % au plus sur
-  100 Ko contre 2 à 3,5 fois moins de connexions garanties.
+  64 Kio est le coude : en dessous, les grosses valeurs s'effondrent (moins d'un segment
+  de 64 Kio en vol sur la boucle locale), au-dessus +10 % au plus sur 100 Ko contre 2 à
+  3,5 fois moins de connexions garanties. Mais la réserve pire cas pèse sous une petite
+  limite : bench d'éviction du README (48 Mo, 60 clients), 59 k clés à 64 Kio (RSS 23 Mo,
+  19 Mo réservés jamais utilisés) contre 142 k à 16 Kio. Défaut retenu : `maxmemory / 4096`
+  entre 16 et 256 Kio (48 Mo → 16, 256 Mo → 64, 1 Go → 256), décidé une fois au
+  démarrage. Le dimensionnement dynamique (surplus prêté aux sockets, réduit sous pression
+  avec `SO_MEMINFO`) a été étudié puis écarté : gain limité aux petites limites avec
+  beaucoup de connexions, complexité forte, surtout avec les threads I/O.
 - **Reste** : `MGET`, `HMGET`, `Z*` / `S*` multi-clés sans `STORE`, `SRANDMEMBER` /
   `HRANDFIELD` avec compte (réponses d'une seule commande, non bornées) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
   jobs).

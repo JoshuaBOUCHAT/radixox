@@ -722,8 +722,14 @@ fn replicate_from_env(core: &mut Core) -> Result<()> {
     Ok(())
 }
 
-/// `SO_RCVBUF` / `SO_SNDBUF` par défaut sous `maxmemory` (sans : 256 Kio, `Config`).
-const SOCK_BUF_MAXMEM: u32 = 64 << 10;
+/// `SO_RCVBUF` / `SO_SNDBUF` par défaut sous `maxmemory` (sans : 256 Kio, `Config`) :
+/// taille des tampons de socket sous `maxmemory`, par défaut : `maxmemory / 4096`, entre
+/// 16 et 256 Kio (48 Mo → 16 Kio, 256 Mo → 64 Kio, 1 Go → 256 Kio). Chaque connexion en
+/// réserve le pire cas ; sous 64 Kio les grosses valeurs ralentissent, mesuré
+/// (MEMORY_ARCH.md §10.6).
+fn sock_buf_maxmem(max: u64) -> u32 {
+    ((max / 4096) as u32).clamp(16 << 10, 256 << 10) & !4095
+}
 /// Plafond de sortie par client sous `maxmemory` (sans : 2 Mio, `Config`).
 const OUT_CAP_MAXMEM: usize = 64 << 10;
 
@@ -1134,7 +1140,7 @@ pub fn main() -> Result<()> {
             }
         }
         cfg.maxmemory = max;
-        let dflt = if max > 0 { SOCK_BUF_MAXMEM } else { cfg.sock_rcvbuf };
+        let dflt = if max > 0 { sock_buf_maxmem(max) } else { cfg.sock_rcvbuf };
         cfg.sock_rcvbuf = rcv_set.unwrap_or(dflt);
         cfg.sock_sndbuf = snd_set.unwrap_or(dflt);
         // Plafonds noyau d'un socket pour la réserve : le noyau double la valeur posée ;
