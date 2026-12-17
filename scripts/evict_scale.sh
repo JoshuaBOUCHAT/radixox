@@ -7,6 +7,7 @@
 #   scripts/evict_scale.sh                       # 64 Mio, 256 Mio, 1 Gio, 4 Gio : ~15 min
 #   SIZES="64 256" scripts/evict_scale.sh         # tailles en Mio
 #   VK_MEM_64=40 scripts/evict_scale.sh           # maxmemory Valkey imposé (Mio), sans recherche
+#   RX_ONLY=1 scripts/evict_scale.sh              # RadixOx seul (Valkey inchangé) : ~6 min
 #
 # SLOW_SIZES (défaut 512) : à ces tailles, une passe de plus pour chacun, avec le même
 # maxmemory, et 7 clients lents en plus des 60 (scripts/slow_readers.py : GET en continu
@@ -106,6 +107,13 @@ for size in $SIZES; do
   say "== $size Mio"
   run rx "$size" "$size"; say "$LINE"
   [ "$PEAK" -le "$size" ] || say "!! RadixOx au-delà de sa limite"
+  if [ -n "${RX_ONLY:-}" ]; then
+    if [[ " $SLOW_SIZES " == *" $size "* ]]; then
+      say "-- $size Mio avec 7 clients lents"
+      SLOW=1 run rx "$size" "$size"; say "$LINE"
+    fi
+    continue
+  fi
   forced="VK_MEM_$size"
   if [ -n "${!forced:-}" ]; then
     run vk "$size" "${!forced}"; say "$LINE"

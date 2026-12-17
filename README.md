@@ -437,18 +437,22 @@ whose real peak still fits (the cgroup's `memory.peak`, everything counted), fou
 and error: what one would have to set in production. Load: a pipelined fill of 1.2 × the
 capacity in 100-byte values, then Zipf 0.99 over 4 × the capacity, 1:4 SET:GET, 60 clients
 without pipeline, 10 s of warm-up then 8 s of measurement (`scripts/evict_scale.sh`).
+RadixOx's peak and keys were measured again after it stopped reserving room for clients
+that are not connected (`RX_ONLY=1`); its hit rate, ops/s and p99 are from the first run (a
+side-by-side run at 1 GiB showed them unchanged, on a machine too busy to compare with
+Valkey's figures).
 
 | Size | Server, `maxmemory` | Peak | Keys held | GET hits | ops/s | p99 |
 |---|---|---|---|---|---|---|
-| 64 MiB | RadixOx, 64 MiB | **50 MiB** | 254 k | 76.1 % | **236,993** | **0.49 ms** |
+| 64 MiB | RadixOx, 64 MiB | **54 MiB** | 284 k | 76.1 % | **236,993** | **0.49 ms** |
 | | Valkey, 54 MiB | 63 MiB | **390 k** | **77.2 %** | 213,446 | 0.54 ms |
-| 256 MiB | RadixOx, 256 MiB | **210 MiB** | 1.30 M | 70.7 % | 196,997 | **0.43 ms** |
+| 256 MiB | RadixOx, 256 MiB | **229 MiB** | 1.35 M | 70.7 % | 196,997 | **0.43 ms** |
 | | Valkey, 238 MiB | 253 MiB | **1.76 M** | **72.4 %** | **207,226** | 0.54 ms |
-| 512 MiB | RadixOx, 512 MiB | **423 MiB** | 2.68 M | 68.6 % | **220,359** | **0.46 ms** |
+| 512 MiB | RadixOx, 512 MiB | **469 MiB** | 2.96 M | 68.6 % | **220,359** | **0.46 ms** |
 | | Valkey, 486 MiB | 509 MiB | **3.60 M** | **70.0 %** | 205,734 | 0.56 ms |
-| 1 GiB | RadixOx, 1 GiB | **848 MiB** | 5.44 M | 67.2 % | **248,591** | **0.35 ms** |
+| 1 GiB | RadixOx, 1 GiB | **949 MiB** | 6.17 M | 67.2 % | **248,591** | **0.35 ms** |
 | | Valkey, 983 MiB | 1,022 MiB | **7.30 M** | **67.9 %** | 208,665 | 0.54 ms |
-| 4 GiB | RadixOx, 4 GiB | **3,687 MiB** | 23.9 M | 62.9 % | **230,718** | **0.41 ms** |
+| 4 GiB | RadixOx, 4 GiB | **3,960 MiB** | 26.3 M | 62.9 % | **230,718** | **0.41 ms** |
 | | Valkey, 3,896 MiB | 4,035 MiB | **28.9 M** | **63.5 %** | 204,933 | 0.56 ms |
 
 The same 512 MiB run with 7 slow clients added (they send `GET`s on hot keys non-stop and
@@ -456,16 +460,20 @@ read 32 KiB/s each), same settings:
 
 | | Peak | Keys held | GET hits | ops/s | p99 |
 |---|---|---|---|---|---|
-| RadixOx, 512 MiB | **434 MiB** | **2.68 M** | 67.5 % | **235,708** | **0.38 ms** |
+| RadixOx, 512 MiB | **469 MiB** | **2.96 M** | 67.5 % | **235,708** | **0.38 ms** |
 | Valkey, 486 MiB | 797 MiB | 1.82 M | 67.5 % | 179,628 | 1.13 ms |
 
 - **RadixOx never goes over its limit**, and the limit needs no tuning. Each charge is
   admitted against everything the process holds: not one charge over the cap in these runs.
-- **Valkey holds 20 to 53 % more keys**, but only once its limit has been tuned under the
-  real budget, which it overshoots by 9 MiB to 4 % (fragmentation, buffers).
-- The price of the guarantee: RadixOx leaves 10 to 22 % of its limit unused, reserved for
-  the worst case (every guaranteed client's kernel buffers full, the compaction reserve,
-  the I/O budgets).
+- **Valkey holds 10 to 37 % more keys**, but only once its limit has been tuned under the
+  real budget, which it overshoots by 9 MiB to 4 % (fragmentation, buffers). The gap
+  narrows with size: the rest comes from the I/O budgets and from the tree's nodes on
+  these sparse numeric keys (dense keys favour RadixOx, see
+  [Throughput and latency](#throughput-and-latency)).
+- The price of the guarantee: RadixOx leaves 3 to 16 % of its limit unused, reserved for
+  the worst case (the open clients' kernel buffers full, the compaction reserve, the I/O
+  budgets). Under an eviction policy, a client that connects to a full server makes room
+  by evicting, instead of having it reserved in advance.
 - The hit rate stays within 0.6 to 1.7 points of Valkey's, with a p99 9 to 35 % lower.
 - **Slow readers**: Valkey's output buffers are unbounded by default and count in its
   `maxmemory`. It ends 56 % above its limit, evicts half of the dataset to make room, and
