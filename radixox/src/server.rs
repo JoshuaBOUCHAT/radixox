@@ -278,6 +278,8 @@ impl Server {
         for op in core::mem::take(&mut self.ops) {
             let sqe = match op {
                 Op::AcceptMulti => Sqe::accept_multi(Target::Fd(self.listener.as_raw_fd())).user_data(ud(K_ACCEPT, 0)),
+                Op::AcceptOne => Sqe::accept(Target::Fd(self.listener.as_raw_fd())).user_data(ud(K_ACCEPT, 0)),
+                Op::CancelAccept => Sqe::cancel(ud(K_ACCEPT, 0)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CANCEL, 0)),
                 Op::Install { slot, fd } => {
                     // Accept classique (§4.1) : réglages sur le fd, puis le socket
                     // passe dans la table des fichiers enregistrés et le fd est fermé.

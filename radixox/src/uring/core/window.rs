@@ -200,9 +200,8 @@ impl Core {
             };
             exec.run(&mut frames, &gate, &mut outcome);
         }
-        if outcome.mem_wait && !self.mem_wait_armed {
-            self.mem_wait_armed = true;
-            self.timers.push(core::cmp::Reverse((self.now + MEM_WAIT_POLL, super::Timer::MemWait)));
+        if outcome.mem_wait {
+            self.arm_mem_wait();
         }
         self.commit_window(&mut plans, &mut outcome)
     }
@@ -862,7 +861,7 @@ impl Exec<'_> {
 /// Ce que l'admission stricte déduit du registre : suites sales du grand allocateur
 /// (rendues avant toute charge au-delà du plafond) et pages vides de la réserve du GC
 /// (déjà retirées de la limite, `Core::oom_limit`).
-fn admission_reusable() -> u64 {
+pub(super) fn admission_reusable() -> u64 {
     radixox_lib::large::dirty_bytes() + radixox_lib::pool::reserve_held_bytes()
 }
 

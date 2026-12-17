@@ -141,7 +141,8 @@ impl Fake {
         }
         for op in std::mem::take(&mut self.ops) {
             match op {
-                Op::AcceptMulti => {}
+                Op::AcceptMulti | Op::AcceptOne => {}
+                Op::CancelAccept => self.completions.push(Completion::Accept { fd: -ECANCELED, more: false }),
                 Op::Install { slot, fd } => {
                     self.fd_slot.insert(fd, slot);
                     self.peers.insert(slot, Peer { armed: true, ..Peer::default() });

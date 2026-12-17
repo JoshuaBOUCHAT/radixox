@@ -144,6 +144,11 @@ impl Sqe {
         Self { ioprio: ACCEPT_MULTISHOT, ..Self::new(IoringOp::Accept, fd) }
     }
 
+    /// Accept d'une seule connexion.
+    pub fn accept(fd: Target) -> Self {
+        Self::new(IoringOp::Accept, fd)
+    }
+
     /// Annule l'opération de `user_data`.
     pub fn cancel(user_data: u64) -> Self {
         Self { addr: user_data, ..Self::new(IoringOp::AsyncCancel, Target::Fd(-1)) }

@@ -177,11 +177,30 @@ impl Config {
         KERNEL_CONN_BYTES + self.sock_rcv_cap + self.sock_snd_cap + SND_SLACK_BYTES
     }
 
-    /// Voir `Core::conn_reserve`, pour `open` connexions ouvertes.
-    pub fn conn_reserve(&self, open: u64) -> u64 {
-        let min = self.min_clients as u64;
-        let backlog = self.backlog as u64 * (KERNEL_CONN_BYTES + self.sock_rcv_cap);
-        open.max(min) * self.conn_cost() + min.saturating_sub(open) * SLOT_BYTES + backlog + KERNEL_FIXED_BYTES
+    /// Voir `Core::conn_reserve` : `open` connexions ouvertes, place gardée pour `room`
+    /// connexions de plus (`accept_room`).
+    pub fn conn_reserve(&self, open: u64, room: u64) -> u64 {
+        let queued = (self.backlog as u64 + self.accept_pending_max()) * (KERNEL_CONN_BYTES + self.sock_rcv_cap);
+        open * self.conn_cost() + room * (self.conn_cost() + SLOT_BYTES) + queued + KERNEL_FIXED_BYTES
+    }
+
+    /// Connexions dont la place est gardée hors de la limite des données, `open` ouvertes et
+    /// `pending` en attente de place (MEMORY_ARCH.md §10.6). Sans éviction, tout le minimum
+    /// garanti : rien ne pourrait libérer la place à l'arrivée. Avec éviction, celles en
+    /// attente plus une marge de `ACCEPT_SPARE` : une connexion qui arrive au-delà fait
+    /// évincer.
+    pub fn accept_room(&self, open: u64, pending: u64) -> u64 {
+        let short = (self.min_clients as u64).saturating_sub(open);
+        if self.maxmemory_policy == crate::exec::maxmem::Policy::NoEviction {
+            short
+        } else {
+            pending + short.saturating_sub(pending).min(ACCEPT_SPARE)
+        }
+    }
+
+    /// Connexions acceptées gardées en attente de place au plus (aucune sans éviction).
+    fn accept_pending_max(&self) -> u64 {
+        if self.maxmemory_policy == crate::exec::maxmem::Policy::NoEviction { 0 } else { ACCEPT_PENDING_MAX as u64 }
     }
 
     /// `min_clients` non posé : autant de connexions que 10 % de `maxmemory` en couvre
@@ -279,6 +298,12 @@ pub enum Completion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     AcceptMulti,
+    /// Accept d'une seule connexion : sous `maxmemory` avec éviction, où une connexion
+    /// peut attendre sa place (au plus une en vol, l'attente reste bornée).
+    AcceptOne,
+    /// Arrêter l'accept multishot (connexions en attente de place : les suivantes restent
+    /// dans la file d'accept du noyau, réservée) ; sa fin arrive en `Accept` sans `more`.
+    CancelAccept,
     /// Socket accepté : réglages (`TCP_NODELAY`…), installation dans `slot`
     /// (`FilesUpdate`) chaînée au premier `RecvMulti`, puis fermeture du fd.
     Install { slot: Slot, fd: i32 },
@@ -481,6 +506,16 @@ pub const MAXMEM_BACKLOG: u32 = 16;
 /// pages du binaire. Mesuré : `memory.current` du cgroup − registre = 1 à 2 Mo, à vide comme
 /// plein sous `maxmemory 48mb`.
 const KERNEL_FIXED_BYTES: u64 = 3 << 20;
+/// Sous `maxmemory` avec éviction : connexions sous `min_clients` dont la place est gardée
+/// d'avance (les suivantes font évincer à l'arrivée).
+const ACCEPT_SPARE: u64 = 8;
+/// Connexions acceptées en attente de place (éviction puis GC), au plus ; leur socket est
+/// réservé comme une place de la file d'accept. L'accept s'arrête à la moitié : l'autre
+/// reçoit celles déjà prises par le noyau avant que l'annulation ne passe.
+const ACCEPT_PENDING_MAX: usize = 16;
+const ACCEPT_PAUSE_AT: usize = ACCEPT_PENDING_MAX / 2;
+/// Attente de place d'une connexion acceptée sous `min_clients`, au plus, puis `-OOM`.
+const ACCEPT_WAIT_MAX: Duration = Duration::from_secs(1);
 /// Slot d'une connexion dans les tables `ins` / `outs`.
 const SLOT_BYTES: u64 = (size_of::<ConnOut>() + size_of::<ConnIn>()) as u64;
 /// Rendu au système des pages vides du pool (MEMORY_ARCH.md §16.3) : par timer et non
@@ -912,6 +947,18 @@ pub struct Core {
     throttled: Vec<(Slot, u32)>,
     /// Connexions refusées par `maxmemory` au-delà de `min_clients`, depuis le démarrage.
     accept_oom_rejected: u64,
+    /// Connexions acceptées sous `min_clients` qui attendent leur place (file circulaire,
+    /// fd et arrivée), `accept_wait`.
+    pending: [(i32, Instant); ACCEPT_PENDING_MAX],
+    pending_head: usize,
+    pending_len: usize,
+    /// Connexions installées après avoir attendu leur place, depuis le démarrage.
+    accept_waited: u64,
+    /// Un accept est en vol (sa fin pas encore reçue) ; `accept_multi` : en multishot.
+    accept_live: bool,
+    accept_multi: bool,
+    /// Accept arrêté tant que des connexions attendent leur place (`ACCEPT_PAUSE_AT`).
+    accept_paused: bool,
     /// Somme des réserves de sortie (`ConnOut::out_res`) : jamais au-delà du budget de
     /// sortie sous `maxmemory`.
     out_reserved: u64,
@@ -1017,7 +1064,7 @@ impl Core {
             fresh: 0,
             epoch_seq: 0,
             bufs: BufPool::new(cfg.bufs, cfg.buf_size),
-            ops: vec![Op::AcceptMulti],
+            ops: vec![if Self::accept_waits(&cfg) { Op::AcceptOne } else { Op::AcceptMulti }],
             ready: Vec::new(),
             dirty: Vec::new(),
             closing: Vec::new(),
@@ -1030,6 +1077,13 @@ impl Core {
             rx_total: 0,
             throttled: Vec::new(),
             accept_oom_rejected: 0,
+            pending: [(-1, now); ACCEPT_PENDING_MAX],
+            pending_head: 0,
+            pending_len: 0,
+            accept_waited: 0,
+            accept_live: true,
+            accept_multi: !Self::accept_waits(&cfg),
+            accept_paused: false,
             out_reserved: 0,
             out_res_waits: core::cell::Cell::new(0),
             out_waits_seen: 0,
@@ -1113,7 +1167,7 @@ impl Core {
         // son délai (MEMORY_ARCH.md §10.6)
         // plafond : la limite moins la mémoire noyau des connexions (hors registre)
         if self.cfg.maxmemory > 0 {
-            radixox_lib::pages::set_cap(self.cfg.maxmemory.saturating_sub(self.conn_reserve()).max(1));
+            radixox_lib::pages::set_cap(self.cfg.maxmemory.saturating_sub(self.conn_reserve_held()).max(1));
         }
         if self.cfg.maxmemory > 0 && radixox_lib::pages::over_cap(STRICT_MARGIN) {
             radixox_lib::large::release_now();
@@ -1405,6 +1459,7 @@ impl Core {
                 Timer::MemWait => {
                     self.mem_wait_armed = false;
                     self.mem_unpark();
+                    self.accept_wait();
                 }
                 Timer::Gc => {
                     self.out_check();
@@ -1592,7 +1647,8 @@ impl Core {
         match c {
             Completion::Accept { fd, more } => {
                 if !more {
-                    self.ops.push(Op::AcceptMulti);
+                    self.accept_live = false;
+                    self.accept_resume();
                 }
                 if fd >= 0 {
                     self.accept(fd);
@@ -1815,16 +1871,104 @@ impl Core {
             self.ops.push(Op::Reject { fd, oom: false });
             return;
         }
-        // Sous pression mémoire, au-delà du minimum garanti : refus (MEMORY_ARCH.md §10.5).
-        // En dessous, la place est déjà gardée par `conn_reserve`.
-        if self.open_conns() >= self.cfg.min_clients as usize
-            && let Some(limit) = self.oom_limit()
-            && self.used_memory() + self.conn_cost() + SLOT_BYTES > limit
-        {
-            self.accept_oom_rejected += 1;
-            self.ops.push(Op::Reject { fd, oom: true });
-            return;
+        if self.cfg.maxmemory > 0 {
+            let below_min = self.open_conns() + self.pending_len < self.cfg.min_clients as usize;
+            let reserved = below_min && self.cfg.maxmemory_policy == crate::exec::maxmem::Policy::NoEviction;
+            // Sous le minimum garanti : place gardée (sans éviction), ou faite en évinçant,
+            // au besoin après le GC (la connexion attend, `accept_wait`). Au-delà, refus sous
+            // pression mémoire (MEMORY_ARCH.md §10.5).
+            if !reserved && (self.pending_len > 0 || !self.accept_fits(below_min)) {
+                if below_min && self.pending_len < ACCEPT_PENDING_MAX {
+                    let i = (self.pending_head + self.pending_len) % ACCEPT_PENDING_MAX;
+                    self.pending[i] = (fd, self.now);
+                    self.pending_len += 1;
+                    if self.pending_len >= ACCEPT_PAUSE_AT && !self.accept_paused {
+                        self.accept_paused = true;
+                        if self.accept_live && self.accept_multi {
+                            self.ops.push(Op::CancelAccept);
+                        }
+                    }
+                    self.maxmem_step();
+                    self.arm_mem_wait();
+                } else {
+                    self.accept_oom_rejected += 1;
+                    self.ops.push(Op::Reject { fd, oom: true });
+                }
+                return;
+            }
         }
+        self.install(fd);
+    }
+
+    /// La place d'une connexion de plus tient sous la limite stricte (registre brut, comme
+    /// l'admission des écritures, sans la marge `accept_room` qui lui est destinée) ; `evict` :
+    /// une tranche d'éviction d'abord si elle manque.
+    fn accept_fits(&mut self, evict: bool) -> bool {
+        let Some(limit) = self.strict_limit() else { return true };
+        let need = |core: &Self| {
+            (radixox_lib::pages::charged() + core.file_cache + core.conn_cost() + SLOT_BYTES)
+                .saturating_sub(limit + window::admission_reusable())
+        };
+        if need(self) > 0 {
+            radixox_lib::pool::release_for(need(self));
+        }
+        if need(self) > 0 && evict && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && !self.art.save_busy() {
+            let journal = self.journal.as_mut().filter(|_| self.follow.is_none());
+            self.evicted_keys += evict_round(&mut self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, MAXMEM_KEYS).evicted as u64;
+            radixox_lib::pool::release_for(need(self));
+        }
+        need(self) == 0
+    }
+
+    /// Connexions en attente de place : installées dans l'ordre d'arrivée dès qu'elle tient,
+    /// `-OOM` après `ACCEPT_WAIT_MAX`.
+    fn accept_wait(&mut self) {
+        while self.pending_len > 0 {
+            let (fd, since) = self.pending[self.pending_head];
+            let fits = self.accept_fits(true);
+            if !fits && self.now.saturating_duration_since(since) < ACCEPT_WAIT_MAX {
+                self.maxmem_step();
+                self.arm_mem_wait();
+                return;
+            }
+            self.pending_head = (self.pending_head + 1) % ACCEPT_PENDING_MAX;
+            self.pending_len -= 1;
+            if fits {
+                self.accept_waited += 1;
+                self.install(fd);
+            } else {
+                self.accept_oom_rejected += 1;
+                self.ops.push(Op::Reject { fd, oom: true });
+            }
+        }
+        self.accept_paused = false;
+        self.accept_resume();
+    }
+
+    /// Réarme l'accept s'il est fini et pas arrêté.
+    fn accept_resume(&mut self) {
+        if !self.accept_live && !self.accept_paused {
+            self.accept_live = true;
+            self.accept_multi = !Self::accept_waits(&self.cfg);
+            self.ops.push(if self.accept_multi { Op::AcceptMulti } else { Op::AcceptOne });
+        }
+    }
+
+    /// Une connexion peut attendre sa place (`maxmemory` avec éviction) : accept à un coup.
+    /// Le multishot vide toute la file du noyau avant qu'une annulation ne passe, au-delà
+    /// de la place réservée aux connexions en attente.
+    fn accept_waits(cfg: &Config) -> bool {
+        cfg.maxmemory > 0 && cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction
+    }
+
+    pub(super) fn arm_mem_wait(&mut self) {
+        if !self.mem_wait_armed {
+            self.mem_wait_armed = true;
+            self.timers.push(Reverse((self.now + window::MEM_WAIT_POLL, Timer::MemWait)));
+        }
+    }
+
+    fn install(&mut self, fd: i32) {
         let slot = self.take_slot().expect("slot libre");
         self.open_slot(slot);
         let o = &mut self.outs[slot as usize];
@@ -2302,10 +2446,19 @@ impl Core {
     /// les tampons n'utilisent pas encore, moins la réserve de save hors save. Comparée au
     /// registre des pages (qui compte aussi les tampons en usage). `None` : sans limite.
     pub fn oom_limit(&self) -> Option<u64> {
+        self.data_limit(self.conn_reserve())
+    }
+
+    /// La limite des données sans la place gardée pour les connexions à venir : ce qu'une
+    /// connexion de plus ne doit pas dépasser (`accept_fits`).
+    fn strict_limit(&self) -> Option<u64> {
+        self.data_limit(self.conn_reserve_held())
+    }
+
+    fn data_limit(&self, conns: u64) -> Option<u64> {
         if self.cfg.maxmemory == 0 {
             return None;
         }
-        let conns = self.conn_reserve();
         let io_budget = (self.cfg.input_budget as u64).saturating_add(self.cfg.output_budget as u64);
         let io_used = (self.out_stats.total + self.rx_total) as u64;
         let reserve = if self.art.save_busy() { 0 } else { self.cfg.save_reserve };
@@ -2332,7 +2485,14 @@ impl Core {
     /// registre, `VirtualVec`) ; la file d'accept pleine ; le fixe noyau. Les `min_clients`
     /// premières connexions ont ainsi toujours leur place.
     fn conn_reserve(&self) -> u64 {
-        self.cfg.conn_reserve(self.open_conns() as u64)
+        let open = self.open_conns() as u64;
+        self.cfg.conn_reserve(open, self.cfg.accept_room(open, self.pending_len as u64))
+    }
+
+    /// La même, sans la place gardée pour les connexions à venir : ce que tiennent vraiment
+    /// les connexions ouvertes et les files d'accept (plafond du registre).
+    fn conn_reserve_held(&self) -> u64 {
+        self.cfg.conn_reserve(self.open_conns() as u64, 0)
     }
 
     /// Ce que tient la mémoire système, par défaut : le plus grand de l'AOF en attente et du
@@ -2446,7 +2606,7 @@ impl Core {
         let policies: Vec<&str> = crate::exec::maxmem::Policy::available().map(|p| p.name()).collect();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2460,6 +2620,7 @@ impl Core {
             self.cfg.min_clients,
             self.conn_reserve(),
             self.accept_oom_rejected,
+            self.accept_waited,
             self.out_reserved,
             self.out_unit(),
             self.out_res_waits.get(),
@@ -2497,7 +2658,8 @@ impl Core {
         let mut cfg = self.cfg.clone();
         cfg.maxmemory = max;
         cfg.derive_min_clients();
-        let parts = io.saturating_add(self.cfg.save_reserve).saturating_add(cfg.conn_reserve(self.open_conns() as u64));
+        let open = self.open_conns() as u64;
+        let parts = io.saturating_add(self.cfg.save_reserve).saturating_add(cfg.conn_reserve(open, cfg.accept_room(open, 0)));
         if parts >= max {
             return Err(format!(
                 "maxmemory {max} : input and output budgets, save reserve and client reserve ({parts} bytes) leave nothing for data"
@@ -2589,7 +2751,6 @@ impl Core {
                 );
             }
         }
-        radixox_lib::rx_eprintln!("DBG flush_early {} backpressure {}", self.cfg.flush_early, self.cfg.out_backpressure);
     }
 
     /// La connexion peut donner des frames à ce tour-ci.

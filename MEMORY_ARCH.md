@@ -939,8 +939,24 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
 | file d'accept (`listen`) | par place : socket + réception | `MAXMEM_BACKLOG` (16) × (4 Kio + 2v) |
 | fixe (anneaux io_uring, tables de pages, binaire) | `memory.current` − registre : 1 à 2 Mo | 3 Mio |
 
-- **Connexions** : `Core::conn_reserve` = `max(ouvertes, min_clients)` × pire cas + file
-  d'accept + fixe, retiré de la limite des données. `min_clients` non posé : autant que
+- **Connexions** : `Core::conn_reserve` = ouvertes × pire cas + place gardée
+  (`Config::accept_room`) + file d'accept + fixe, retiré de la limite des données. Place
+  gardée : sans éviction (`noeviction`), tout le minimum garanti (`min_clients` − ouvertes :
+  rien ne libérerait la place à l'arrivée) ; **avec éviction (2026-12-17)**, seulement les
+  connexions en attente plus une marge de `ACCEPT_SPARE` (8). Une connexion qui arrive sous
+  le minimum et ne tient pas sous la limite stricte (sans la marge, `Core::strict_limit`)
+  fait évincer une tranche tout de suite ; si la place est dans des blocs entamés, elle
+  attend le GC (file de `ACCEPT_PENDING_MAX` = 16 connexions, réservées comme des places de
+  la file d'accept ; reprise au réveil `MEM_WAIT_POLL`, `-OOM` après `ACCEPT_WAIT_MAX` = 1 s ;
+  `accepted_after_wait` dans `INFO`). L'accept est alors **à un coup** (`Op::AcceptOne`) et
+  s'arrête à 8 en attente : le multishot vidait toute la file du noyau avant que son
+  annulation ne passe (24 connexions sur 39 refusées dans le test). Les suivantes attendent
+  dans la file d'accept du noyau, déjà réservée. Le plafond du registre ne retire que ce que
+  tiennent vraiment les connexions ouvertes (`conn_reserve_held`). Mesuré à 1 Gio
+  (`allkeys-lru`, 60 clients, clés éparses) : réserve 86 → 10 Mio, limite des données 853 →
+  928 Mio, 5,74 → 6,17 M clés, pic 950 Mio, 0 infraction. Test
+  `min_clients_make_room_by_evicting` (39 connexions d'un coup sur un serveur plein).
+  `min_clients` non posé : autant que
   10 % de `maxmemory` en couvre (1 à 256) ; posé : respecté, refus de démarrer s'il ne
   tient pas. Tampons noyau par défaut 64 Kio sous `maxmemory` (256 sans) : 324 Kio réservés
   par connexion, 14 garanties sous 48 Mo. **Fixés au démarrage** (posés sur le socket

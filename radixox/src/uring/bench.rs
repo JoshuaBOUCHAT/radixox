@@ -427,7 +427,7 @@ impl Bench {
         let mut ops = core::mem::take(&mut self.ops);
         for &op in &ops {
             match op {
-                Op::AcceptMulti => {}
+                Op::AcceptMulti | Op::AcceptOne | Op::CancelAccept => {}
                 Op::Install { slot, fd } => {
                     self.fd_slot[(fd - 100) as usize] = slot;
                     let p = self.peer(slot);

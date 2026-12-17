@@ -92,6 +92,9 @@ fn settle(c: &mut redis::Connection) -> HashMap<String, String> {
     }
 }
 
+/// Bloc du pool (64 Kio) : grain de l'estimation des vivants sous `maxmemory` strict.
+const POOL_BLOCK: u64 = 64 << 10;
+
 /// Cible de l'éviction de fond : limite des données − 2 %.
 fn target(m: &HashMap<String, String>) -> u64 {
     let limit = num(m, "maxmemory_data_limit");
@@ -495,7 +498,9 @@ fn lowering_maxmemory_at_runtime() {
     let _: () = redis::cmd("CONFIG").arg("SET").arg("maxmemory-policy").arg("allkeys-random").query(&mut c).unwrap();
     let m = settle(&mut c);
     assert!(num(&m, "evicted_keys") > 0);
-    assert!(num(&m, "mem_live_estimate") <= target(&m), "pas redescendu sous la cible");
+    // l'éviction s'arrête à la cible ; la réponse à `INFO` peut prendre un bloc du pool de plus
+    let live = num(&m, "mem_live_estimate");
+    assert!(live <= target(&m) + POOL_BLOCK, "pas redescendu sous la cible : {live} > {}", target(&m));
     assert_not_over_evicted(&m);
     let _: () = redis::cmd("SET").arg("new").arg(&val).query(&mut c).unwrap();
     // rien d'évinçable (aucune clé avec TTL) sous une limite plus basse
@@ -653,6 +658,54 @@ fn min_clients_are_always_accepted_then_oom() {
     held.pop();
     std::thread::sleep(Duration::from_millis(100));
     assert!(ping_raw(PORT).1.starts_with("+PONG"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Avec éviction, la place des `min_clients` n'est plus gardée d'avance : seulement celle des
+/// connexions ouvertes plus une petite marge. Une connexion qui arrive sur un serveur plein,
+/// sous le minimum, fait évincer (au besoin après le GC) puis est servie ; le plafond n'est
+/// jamais dépassé.
+#[test]
+fn min_clients_make_room_by_evicting() {
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("minclients_evict");
+    let _server = spawn(
+        PORT,
+        &dir,
+        &[
+            ("RADIXOX_MAXMEMORY", "48mb"),
+            ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random"),
+            ("RADIXOX_MAXMEMORY_MIN_CLIENTS", "40"),
+            // connexions chères (~330 Kio de pire cas noyau) : une tranche d'éviction
+            // synchrone ne suffit pas, il faut attendre le GC
+            ("RADIXOX_SOCKET_RCVBUF_KB", "64"),
+            ("RADIXOX_SOCKET_SNDBUF_KB", "64"),
+        ],
+    );
+    let mut c = common::conn(PORT);
+    let val = vec![b'v'; 1000];
+    fill(&mut c, 120, |p, i| {
+        p.cmd("SET").arg(format!("k{i}")).arg(&val);
+    });
+    let m = info(&mut c);
+    let (evicted, reserve) = (num(&m, "evicted_keys"), num(&m, "conn_reserve"));
+    assert!(evicted > 0, "le serveur doit être plein");
+    // `c` est la 1re des 40 : les 39 suivantes, arrivées ensemble (plus que la marge et
+    // l'attente : l'accept s'arrête, les autres patientent dans la file du noyau), passent
+    let burst: Vec<_> = (0..39).map(|_| std::thread::spawn(move || ping_raw(PORT))).collect();
+    let mut held = Vec::new();
+    for (i, t) in burst.into_iter().enumerate() {
+        let (s, r) = t.join().unwrap();
+        assert!(r.starts_with("+PONG"), "connexion {i} : {r:?}");
+        held.push(s);
+    }
+    let m = info(&mut c);
+    assert!(num(&m, "evicted_keys") > evicted, "la place des connexions vient de l'éviction");
+    assert!(num(&m, "conn_reserve") > reserve, "la réserve suit les connexions ouvertes");
+    assert!(num(&m, "accepted_after_wait") > 0, "aucune n'a attendu sa place : marge trop large pour le test");
+    assert_eq!(num(&m, "rejected_connections_oom"), 0);
+    assert_eq!(num(&m, "maxmemory_cap_violations"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
