@@ -276,6 +276,12 @@ impl Pool {
         }
         let base = (maps[0].0 as usize).next_multiple_of(PAGE);
         unsafe { crate::sys::advise(base as *mut u8, virt, crate::sys::Advice::LinuxHugepage) };
+        // Tables par bloc : 2 o ou 1 bit par bloc de 64 Kio, quelques Kio pour des Gio de
+        // données. Sous THP `always`, la première écriture de chacune prendrait 2 Mio
+        // (4 Mio résidents et 10 Mio comptés pour ~2 Kio utiles) : pages de 4 Kio.
+        for &(p, len) in &maps[1..] {
+            unsafe { crate::sys::advise(p, len, crate::sys::Advice::LinuxNoHugepage) };
+        }
         Some(Self {
             base,
             nb_pages,
@@ -284,7 +290,7 @@ impl Pool {
             marked: maps[3].0 as *mut u64,
             handled: maps[4].0 as *mut u64,
             fill: maps[5].0 as *mut u16,
-            meta_pages: core::array::from_fn(|i| crate::pages::Tranches::new(maps[i + 1].0 as usize, crate::pages::TRANCHE)),
+            meta_pages: core::array::from_fn(|i| crate::pages::Tranches::new(maps[i + 1].0 as usize, crate::pages::PAGE)),
             maps,
             charged_pages: 0,
             pages: Vec::new(),
