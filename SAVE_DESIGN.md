@@ -570,7 +570,7 @@ plusieurs nœuds, `URING_SEEDS=3000`), trois défauts se cachaient :
 
 Passe longue `URING_SEEDS=3000 cargo test -p radixox --lib` : 75/75 (avant : 5 à 10 échecs).
 
-## COW dans une arène de save, réserve du GC prêtée (conception 2026-12-17, non implémentée)
+## COW dans une arène de save, réserve du GC prêtée (conception 2026-12-17, REMPLACÉE le même jour par la save sans COW ci-dessous ; mesures toujours valables)
 
 ### Mesure de l'existant (2026-12-17, `scripts/same_limit.sh`, `INFO` `save_cow_*`)
 
@@ -692,3 +692,91 @@ parent) : borne de chacun.
 - GC du pool entièrement arrêté pendant la save, ou seulement les blocs de l'arène exclus ?
 - Enregistrement de feuille compacté (40 o aujourd'hui) ?
 - Débit avec `RADIXOX_SAVE_RESERVE` élevé (voir plus haut).
+
+## Save sans COW : nœuds modifiés écrits tout de suite (conception 2026-12-17, non implémentée)
+
+Décision de l'utilisateur, 2026-12-17 : plus d'images en mémoire. Une écriture qui touche un
+nœud intact **écrit son contenu T0 dans un second flux** (flux COW) au lieu de le copier, et
+le marque fait. But : plus de pic mémoire pendant une save, quelle que soit la charge.
+
+### Même idée que Valkey 9.2 (save sans fork), en mieux adaptée à l'arbre
+
+Valkey 9.2 (`forkless-policy prefer-forkless`, blog « Fork()-less Save and Full Sync »,
+issue valkey-io/valkey#2878) : une écriture sur une clé pas encore sauvegardée la fait
+sauvegarder d'abord ; chaînes ≤ 512 o copiées en mémoire, au-delà client bloqué jusqu'à
+l'écriture (jusqu'à ~75 ms mesurés sur de grosses listes) ; suivi par « époque » de 4 o par
+clé ; clés écrites dans le désordre dans le même RDB ; itération dans un thread de fond
+(file sous mutex) ; aucune borne mémoire décrite si le disque est lent. Mesuré (synchro
+complète 6 Go) : pic 12,4 → 6,3 Go, COW 5,9 Go → 0, p99 écritures +50 %, synchro +20 %.
+
+Ici :
+- suivi **par nœud** avec le bit `intact` existant : 0 o par clé ;
+- **pas d'attente pour les grosses chaînes** : au-delà de `COW_CLONE_MIN`, clone (rc + 1)
+  gardé jusqu'à la fin de la save, total borné (`COW_CLONE_BUDGET`, au-delà : écrites) ;
+- **mémoire bornée si le disque est lent** : double tampon `O_DIRECT` par flux, attente
+  bornée des écrivains ;
+- mono-thread, save progressive déjà en place : évolution de l'existant.
+
+### Capture d'un nœud = écriture de ses feuilles T0
+
+- Unité : **le nœud entier**, pas la seule clé écrite (le parcours relirait sinon le nœud
+  vivant, avec les clés ajoutées ou sans celles supprimées). Mesuré : 1,4 feuille par nœud
+  capturé.
+- Enregistrement COW : clé complète (préfixe de la clé en cours jusqu'à la profondeur du
+  nœud, la descente le connaît ; + radix + suffixe de chaque feuille), valeur, échéance ;
+  self-val du nœud comprise ; clés expirées à T0 sautées comme dans le flux principal.
+- En mémoire ne reste que le **squelette** : enfants T0 `(radix, idx)` du nœud (le parcours
+  doit descendre dans ses enfants restés intacts ; un slot libéré peut être réutilisé),
+  dans des blocs du pool pris pour la save, index par hachage extensible (section
+  précédente) — beaucoup plus petits (~8 o par enfant).
+- Valeur ≥ `COW_CLONE_MIN` : clone gardé dans le squelette, sérialisée par le parcours.
+- Conteneurs (Hash, Set, ZSet, List, bitset) : même principe au niveau de leurs propres
+  nœuds, enregistrement (clé, champ, valeur) fusionné au chargement ; seconde étape.
+
+### Tampons
+
+Deux flux (principal, COW), chacun **deux tampons `O_DIRECT` alignés** : l'un se remplit
+pendant que l'autre est écrit. Les deux pleins : une écriture qui doit capturer attend son
+tampon (comme les écrivains de l'AOF, DURABILITY_DESIGN.md §7.6), bornée ; débit mesuré à
+la charge tendue ~10 Mio/s pour le flux COW. Le disque (SSD SATA ici) fixe déjà la durée
+d'une save (3–4 s à 1 Gio sous charge, insensible à la part de CPU : 10 % ou 20 %, A/B
+2026-12-17).
+
+### Format : section de correctifs
+
+Le dump compte sur l'ordre du parcours (préfixes contigus, rechargement en masse) : les
+enregistrements COW vont dans une **section de correctifs à la fin du même fichier**,
+recopiée depuis le flux COW à la fin de la save, puis fsync et renommage (un seul fichier
+atomique, pas de fusion). Chargement : section principale en masse, puis correctifs
+insérés clé par clé. Section principale = feuilles T0 des nœuds intacts, correctifs =
+feuilles T0 des nœuds capturés : disjoints, union = T0.
+
+### Conséquences sous `maxmemory`
+
+- **Éviction reprise pendant la save** : évincer une clé d'un nœud intact l'écrit dans le
+  flux COW puis libère la valeur tout de suite. Fin des `-OOM` de save dus à l'éviction en
+  pause (cause mesurée).
+- **GC du pool actif pendant la save** : plus de valeurs retenues ni d'objets épinglés par
+  des images (seuls les clones ≥ `COW_CLONE_MIN`, dans le grand allocateur). Compactage
+  des nœuds toujours gelé (le parcours suit des indices).
+- **Réserve de save presque fixe** : 4 tampons + squelette + budget des clones, au lieu
+  d'une réserve proportionnelle au débit d'écriture.
+
+### Ordre
+
+1. Tests : contenu d'une save sous écritures (insertions, écrasements, suppressions,
+   évictions, sous-arbres supprimés) identique à T0, contre l'existant (`test_save`,
+   `test_diff`) ; rechargement avec correctifs ; disque lent (écrivains en attente, mémoire
+   bornée).
+2. Format : section de correctifs + chargement.
+3. Flux COW + double tampon `O_DIRECT` ; capture = écriture + squelette.
+4. Éviction et GC actifs pendant la save.
+5. Mesure `same_limit.sh` tendu (`-OOM`, pic du registre, débit, durée) contre la save
+   actuelle.
+6. Conteneurs.
+
+### Questions ouvertes
+
+- `COW_CLONE_MIN` (16 Kio comme le zéro copie sous `maxmemory` ?) et `COW_CLONE_BUDGET`.
+- Compression du flux COW (zstd comme le principal) ou brut (petit, ~1 % du dump) ?
+- AOF (réécriture) : même mécanisme ?
