@@ -457,6 +457,11 @@ impl OxidArt {
         bitset::save::begin();
     }
 
+    /// Coût du COW de la dernière save terminée.
+    pub fn last_save_cow(&self) -> save::SaveCow {
+        self.save.last_cow
+    }
+
     /// Termine la save (fin normale ou abandon) : images libérées, liste
     /// différée valart vidée d'un coup. Côté serveur, préférer
     /// [`end_save`](Self::end_save) puis [`drain_deferred`](Self::drain_deferred)
@@ -650,11 +655,21 @@ impl OxidArt {
     #[inline]
     fn before_write(&mut self, idx: u32) {
         let Self { map, save, cow_off, .. } = self;
-        let OxidSave { barrier, childs, leaves, .. } = save;
+        let OxidSave { barrier, childs, leaves, captures, cow_alloc, .. } = save;
+        if !barrier.is_active() {
+            return;
+        }
+        // mesure du COW (SAVE_DESIGN.md) : tas (images, tampons, index) et pool (suffixes,
+        // copies des petits conteneurs) alloués par la capture
+        let before = cow_alloc_now();
         barrier.before_write_or_forget(idx, *cow_off, || {
+            *captures += 1;
             let node = map.get(idx).expect("intact à T0 ⇒ encore occupé");
             NodeImage::capture(node, childs, leaves)
         });
+        let after = cow_alloc_now();
+        cow_alloc.0 += after.0.wrapping_sub(before.0) as i64;
+        cow_alloc.1 += after.1.wrapping_sub(before.1) as i64;
     }
 
     /// Parent et radix ne sont pas sérialisés : pas de barrière.
@@ -1936,4 +1951,9 @@ impl Detached {
     pub fn is_done(&self) -> bool {
         self.stack.is_empty()
     }
+}
+
+/// Tas et pool vivants (mesure du COW de la save).
+fn cow_alloc_now() -> (u64, u64) {
+    (radixox_lib::raw_alloc::heap::bytes(), radixox_lib::pool::live_bytes())
 }

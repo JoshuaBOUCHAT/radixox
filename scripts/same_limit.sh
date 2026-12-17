@@ -6,6 +6,7 @@
 #   scripts/same_limit.sh                 # 512 Mio et 1 Gio : ~7 min
 #   SIZES="512 1024 4096" scripts/same_limit.sh
 #   SIZES=1024 MODES=tendu SRVS=rx scripts/same_limit.sh   # une seule passe
+#   RX_ENV="RADIXOX_SAVE_RESERVE=256mb" …                  # variables de plus pour RadixOx
 #
 # Par taille, deux scénarios pour chacun :
 #   normal  : remplissage pipeliné (1,2 × la capacité en clés de 100 o), puis Zipf 0,99 sur
@@ -64,7 +65,8 @@ run() {
   space=$(( cap * 4 ))
   rm -rf "$DIR/data"; mkdir -p "$DIR/data"
   if [ "$srv" = rx ]; then
-    start rx "$(( size * 2 + 256 ))" env RADIXOX_PORT=$PORT RADIXOX_DIR="$DIR/data" RADIXOX_CPU_PIN=0 \
+    # shellcheck disable=SC2086
+    start rx "$(( size * 2 + 256 ))" env ${RX_ENV:-} RADIXOX_PORT=$PORT RADIXOX_DIR="$DIR/data" RADIXOX_CPU_PIN=0 \
       RADIXOX_MAXMEMORY="${size}mb" RADIXOX_MAXMEMORY_POLICY=$POLICY "$RX_BIN"
   else
     start vk "$(( size * 2 + 256 ))" taskset -c 0,1 valkey-server --port $PORT --bind 127.0.0.1 --save "" \
@@ -106,6 +108,7 @@ run() {
   keys=$(redis-cli -p $PORT DBSIZE)
   if [ "$srv" = rx ]; then
     extra="  -OOM $(info oom_rejected_commands)  infractions $(info maxmemory_cap_violations)"
+    [ "$mode" = tendu ] && extra="$extra  COW : $(redis-cli -p $PORT INFO | tr -d '\r' | awk -F: '/^save_cow_/ {sub("save_cow_", "", $1); printf "%s=%s ", $1, $2}')"
   else
     extra="  évincées $(info evicted_keys)"
   fi

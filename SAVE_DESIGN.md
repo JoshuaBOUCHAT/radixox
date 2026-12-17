@@ -569,3 +569,126 @@ plusieurs nœuds, `URING_SEEDS=3000`), trois défauts se cachaient :
   progress »), comme Redis. Pour un seul arbre (production), rien ne change.
 
 Passe longue `URING_SEEDS=3000 cargo test -p radixox --lib` : 75/75 (avant : 5 à 10 échecs).
+
+## COW dans une arène de save, réserve du GC prêtée (conception 2026-12-17, non implémentée)
+
+### Mesure de l'existant (2026-12-17, `scripts/same_limit.sh`, `INFO` `save_cow_*`)
+
+1 Gio `allkeys-lru`, 60 clients Zipf 1:4 + 7 lecteurs lents, BGSAVE au début de la mesure,
+`RADIXOX_SAVE_RESERVE=256mb` (pour que les écritures passent), trois passes :
+
+| | A | B | C |
+|---|---|---|---|
+| save | 4 s | 3 s | 4 s |
+| SET/s | – | 12 k | 16 k |
+| nœuds capturés | 31,1 k | 29,5 k | 43,5 k |
+| feuilles / enfants copiés | 40,6 k / 147 k | 39,3 k / 138 k | 59,2 k / 196 k |
+| tas alloué par les captures (net) | 7,3 Mio | 7,2 Mio | 8,5 Mio |
+| pool alloué par les captures | 0 | 0 | 0 |
+| valeurs tenues par la seule image à la fin | 88 Ko | 88 Ko | 135 Ko |
+| pic du tas / du registre pendant la save | +9,2 / +11,2 Mio | +11,8 / +21,5 Mio | +10,4 / +22,1 Mio |
+
+Save sans trafic : +2,1 Mio de tas (écrivain), +0 au registre.
+
+- **~200–245 o par nœud capturé, ~0,7 capture par SET** : `Vec` d'images (capacité 4,5 Mio,
+  puissances de deux) + `BTreeMap` (2,5–3,8 Mio, ~87 o par image). Moins de 1 % de la limite.
+- **Anciennes valeurs retenues négligeables** : les SET vont surtout à des clés neuves, une
+  clé chaude n'est capturée qu'une fois.
+- **Le reste de la hausse du registre (~+12 Mio) = données neuves** écrites pendant la save
+  (éviction en pause). Avec `save_reserve` 0, c'est lui qui faisait refuser presque toutes
+  les écritures de la save (54 à 65 k `-OOM` à 1 Gio), plus que le COW.
+- **Défauts** : capacité des `Vec` gardée après chaque save (`clear_images`, `truncate` de
+  `leftover`) ; doublement des `Vec` (pic caché à la réallocation) ; `BTreeMap` et `Vec` dans
+  le tas, hors de toute borne propre à la save.
+- Non expliqué : avec la réserve de 256 Mio, 60–80 k ops/s contre ~240 k sans (à voir).
+
+### Décisions (utilisateur, 2026-12-17)
+
+1. **Arène de save** : ce qui meurt avec la save est alloué en bump dans des blocs du pool
+   (64 Kio) pris pour elle ; ce qui lui survit (valeurs et nœuds neufs) est alloué
+   normalement. À la fin, objets relâchés, puis les blocs rendus d'un coup.
+2. **GC mort pendant la save** ; sa réserve lui est prise (sauf `GC_MIN`, 2 pages) et sert
+   aux écritures et à l'arène. Copies et données neuves épuisent la place → `-OOM`
+   jusqu'à la fin de la save, sans attente ni éviction (déjà le cas, 73ca08c).
+3. Pas de pré-éviction ni de GC avant la save pour la faire tenir : la réserve du GC est
+   déjà faite de pages vides.
+
+### Arène
+
+- Blocs pris dans les pages vides du pool (la réserve prêtée), **jamais marqués par le GC**,
+  comptés au registre à la prise (garantie stricte inchangée). Bump par bloc, pas de
+  libération individuelle.
+- Y vont : enregistrements d'image, suffixes copiés (> 7 o), copies des petits Hash/Set
+  (`HashSmall`, `SetSmall`), segments de l'index. Les **valeurs** n'y vont pas : l'image en
+  garde un clone (rc + 1), l'ancienne valeur reste dans son bloc d'origine.
+- **Enregistrement d'image**, contigu : en-tête (préfixe, tag, self-val, échéance, nombre
+  d'enfants, nombre de feuilles), puis les enfants `(radix, idx)`, puis les feuilles
+  (radix, tag, valeur, échéance, suffixe). Remplace `childs` / `leaves` aplatis : plus de
+  doublement, plus de capacité gardée. Un enregistrement ne chevauche pas deux blocs
+  (le plus gros, nœud de 256 entrées, tient dans un bloc).
+
+### Index : table de hachage extensible
+
+Besoins (`SaveBarrier`) : une insertion par nœud capturé (jamais deux, le bit `intact` le
+garantit), `peek` et `take` quand le parcours atteint le nœud, vidage à la fin ; **aucun
+parcours ordonné** (le `BTreeMap` trie pour rien).
+
+- Entrée 8 o : indice du nœud (`u32`), position de l'image (`u32` : bloc + décalage en
+  unités de 8 o).
+- Segments d'un bloc (8 192 entrées), adressage ouvert, hachage multiplicatif, sondage
+  linéaire : un défaut de cache par recherche en général.
+- Répertoire de 2^p segments ; segment rempli à ~75 % → coupé en deux sur le bit de hachage
+  suivant (un bloc neuf, la moitié des entrées y passe ; l'ancien segment est réécrit sur
+  place). Pas de rehachage global. ~23 segments pour 140 k images.
+- `take` : entrée marquée consommée, sans pierre tombale (rien n'est rendu avant la fin, un
+  nœud n'est pris qu'une fois) ; compteur à part pour `pending_images`.
+- ~11 o par image (8 o à 75 %) contre ~87 o mesurés pour le `BTreeMap`.
+- Écartés : table directe par indice de nœud (pages touchées presque toutes par des
+  écritures aléatoires, ~24 Mio à 6 M nœuds) ; position rangée dans le nœud (un slot libéré
+  pendant la save est réutilisé, l'image doit se retrouver par l'indice) ; journal trié (ni
+  les captures ni le parcours ne suivent l'ordre des indices).
+
+### Admission : une capture n'échoue jamais au milieu d'une écriture
+
+Pendant une save, le coût d'une écriture inclut la borne de l'image du nœud qu'elle
+touchera s'il est encore intact. Le nœud est connu par l'indice AMAC avant l'exécution de la
+commande (l'admission se fait commande par commande après `amac_descend`) : borne exacte
+`image_bound(nœud)` (en-tête + enfants + feuilles + suffixes). Sans place dans l'arène :
+`-OOM` avant toute modification. Une écriture qui touche plusieurs nœuds (split, nœud
+parent) : borne de chacun.
+
+### Fin de save
+
+- `barrier.finish` : plus aucun accès aux images.
+- Par tranches (comme aujourd'hui, `drain_deferred` : relâcher 480 k valeurs d'un coup
+  prenait ~9 ms) : rc − 1 des valeurs `Bytes` des feuilles d'image et des clones gardés par
+  les copies de petits conteneurs.
+- Compteur d'objets vivants à 0 → **tous les blocs de l'arène rendus d'un coup** au pool :
+  sa réserve du GC est reconstituée sans compactage. Ne restent que les trous des anciennes
+  valeurs (0,1 Mio mesuré), que le GC reprend avec ses 2 pages.
+
+### Gains attendus (à vérifier)
+
+- Mémoire du COW : ~8 → ~4 Mio à 1 Gio (index ~3,8 → ~0,5 Mio, capacité perdue des `Vec`),
+  0 gardé après la save, 0 trou.
+- `-OOM` pendant la save : ~0 à la charge mesurée (pic +22 Mio contre ~28 Mio de réserve du
+  GC à 1 Gio), sans clé en moins (réserve déjà payée).
+- Recherche en une ligne au lieu de 4–5 niveaux de `BTreeMap`.
+
+### Ordre
+
+1. Tests : écritures qui dépassent la place pendant une save (`-OOM` sans attente, 0
+   infraction) ; fin de save (écritures reprises, blocs de l'arène rendus, réserve du GC
+   reconstituée) ; capacité rendue après la save ; fuzz des images contre l'existant
+   (`test_diff`, `test_save`).
+2. Arène + enregistrements + index pour oxidart (barrière générique sur la position).
+3. Admission avec `image_bound` via l'indice AMAC.
+4. Prêt de la réserve du GC pendant la save (`oom_limit` : `GC_MIN` seulement).
+5. Mesure `same_limit.sh` tendu (`-OOM` pendant et après la save, débit, `save_cow_*`).
+6. Puis valart, ZSet, List, bitset (chacun a son COW de save).
+
+### Questions ouvertes
+
+- GC du pool entièrement arrêté pendant la save, ou seulement les blocs de l'arène exclus ?
+- Enregistrement de feuille compacté (40 o aujourd'hui) ?
+- Débit avec `RADIXOX_SAVE_RESERVE` élevé (voir plus haut).

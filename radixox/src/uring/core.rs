@@ -516,6 +516,14 @@ const ACCEPT_PENDING_MAX: usize = 16;
 const ACCEPT_PAUSE_AT: usize = ACCEPT_PENDING_MAX / 2;
 /// Attente de place d'une connexion acceptée sous `min_clients`, au plus, puis `-OOM`.
 const ACCEPT_WAIT_MAX: Duration = Duration::from_secs(1);
+/// Tas et registre au début d'une save, et leurs pics depuis.
+struct SaveMem {
+    heap0: u64,
+    charged0: u64,
+    heap_peak: u64,
+    charged_peak: u64,
+}
+
 /// Slot d'une connexion dans les tables `ins` / `outs`.
 const SLOT_BYTES: u64 = (size_of::<ConnOut>() + size_of::<ConnIn>()) as u64;
 /// Rendu au système des pages vides du pool (MEMORY_ARCH.md §16.3) : par timer et non
@@ -954,6 +962,10 @@ pub struct Core {
     pending_len: usize,
     /// Connexions installées après avoir attendu leur place, depuis le démarrage.
     accept_waited: u64,
+    /// Save en cours : tas et registre à son début, et leurs pics depuis (mesure du COW).
+    save_mem: Option<SaveMem>,
+    /// Pics (au-dessus du début) de la dernière save terminée : tas, registre.
+    last_save_mem: (u64, u64),
     /// Un accept est en vol (sa fin pas encore reçue) ; `accept_multi` : en multishot.
     accept_live: bool,
     accept_multi: bool,
@@ -1081,6 +1093,8 @@ impl Core {
             pending_head: 0,
             pending_len: 0,
             accept_waited: 0,
+            save_mem: None,
+            last_save_mem: (0, 0),
             accept_live: true,
             accept_multi: !Self::accept_waits(&cfg),
             accept_paused: false,
@@ -1169,6 +1183,7 @@ impl Core {
         if self.cfg.maxmemory > 0 {
             radixox_lib::pages::set_cap(self.cfg.maxmemory.saturating_sub(self.conn_reserve_held()).max(1));
         }
+        self.track_save_mem();
         if self.cfg.maxmemory > 0 && radixox_lib::pages::over_cap(STRICT_MARGIN) {
             radixox_lib::large::release_now();
             radixox_lib::pool::release_for(radixox_lib::pages::over_cap_by(STRICT_MARGIN));
@@ -1945,6 +1960,25 @@ impl Core {
         self.accept_resume();
     }
 
+    /// Pics du tas et du registre pendant une save, relevés à chaque tour (mesure du COW,
+    /// `INFO` `save_cow_*`).
+    fn track_save_mem(&mut self) {
+        let heap = if cfg!(not(radixox_sysalloc)) { radixox_lib::raw_alloc::heap::bytes() } else { 0 };
+        let charged = radixox_lib::pages::charged();
+        match (&mut self.save_mem, self.art.save_busy()) {
+            (Some(m), true) => {
+                m.heap_peak = m.heap_peak.max(heap);
+                m.charged_peak = m.charged_peak.max(charged);
+            }
+            (None, true) => self.save_mem = Some(SaveMem { heap0: heap, charged0: charged, heap_peak: heap, charged_peak: charged }),
+            (Some(m), false) => {
+                self.last_save_mem = (m.heap_peak - m.heap0, m.charged_peak.saturating_sub(m.charged0));
+                self.save_mem = None;
+            }
+            (None, false) => {}
+        }
+    }
+
     /// Réarme l'accept s'il est fini et pas arrêté.
     fn accept_resume(&mut self) {
         if !self.accept_live && !self.accept_paused {
@@ -2604,9 +2638,10 @@ impl Core {
     fn maxmemory_info(&self, out: &mut String) {
         use core::fmt::Write as _;
         let policies: Vec<&str> = crate::exec::maxmem::Policy::available().map(|p| p.name()).collect();
+        let cow = self.art.last_save_cow();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_childs:{}\r\nsave_cow_vec_bytes:{}\r\nsave_cow_index_bytes:{}\r\nsave_cow_retained_values:{}\r\nsave_cow_retained_bytes:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2627,6 +2662,17 @@ impl Core {
             self.file_cache,
             radixox_lib::pages::cap_violations().0,
             radixox_lib::pages::cap_violations().1,
+            cow.captures,
+            cow.leaves,
+            cow.childs,
+            cow.vec_bytes,
+            cow.index_bytes,
+            cow.retained_values,
+            cow.retained_bytes,
+            cow.heap_bytes,
+            cow.pool_bytes,
+            self.last_save_mem.0,
+            self.last_save_mem.1,
         );
     }
 

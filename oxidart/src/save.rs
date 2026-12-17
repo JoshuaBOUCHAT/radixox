@@ -144,12 +144,62 @@ pub(crate) struct OxidSave {
     pub(crate) leftover: Vec<ImgLeaf>,
     /// `now` au begin : une clé expirée à T0 n'est pas écrite.
     pub(crate) t0: u64,
+    /// Nœuds capturés pendant la save en cours.
+    pub(crate) captures: u64,
+    /// Tas et pool alloués par les captures de la save en cours (net).
+    pub(crate) cow_alloc: (i64, i64),
+    /// Coût du COW de la dernière save terminée (relevé à `end_save`).
+    pub(crate) last_cow: SaveCow,
+}
+
+/// Coût du COW d'oxidart pendant une save (mesure, SAVE_DESIGN.md) : images capturées,
+/// leurs feuilles et enfants copiés, capacité des tampons d'images, valeurs que seule une
+/// image retenait à la fin (écrasées, supprimées ou évincées pendant la save).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SaveCow {
+    pub captures: u64,
+    pub leaves: u64,
+    pub childs: u64,
+    /// Capacité de `leaves` et `childs` (octets).
+    pub vec_bytes: u64,
+    /// Estimation du `BTreeMap` des images : entrées × (clé + image) / remplissage ⅔.
+    pub index_bytes: u64,
+    /// Valeurs `Bytes` tenues par la seule image (rc = 1) à la fin.
+    pub retained_bytes: u64,
+    pub retained_values: u64,
+    /// Alloué (net) par les captures : tas (images, tampons, index), pool (suffixes,
+    /// copies des petits conteneurs).
+    pub heap_bytes: i64,
+    pub pool_bytes: i64,
 }
 
 impl OxidSave {
     /// Fin de save : les enfants (sans destructeur) sont vidés tout de suite,
     /// les feuilles mises de côté pour une libération par tranches.
     pub(crate) fn clear_images(&mut self) {
+        let mut cow = SaveCow {
+            captures: self.captures,
+            leaves: self.leaves.len() as u64,
+            childs: self.childs.len() as u64,
+            vec_bytes: (self.leaves.capacity() * size_of::<ImgLeaf>() + self.childs.capacity() * size_of::<(u8, u32)>()) as u64,
+            index_bytes: self.captures * (size_of::<u32>() + size_of::<NodeImage>()) as u64 * 3 / 2,
+            ..SaveCow::default()
+        };
+        for l in &self.leaves {
+            if l.tag == Tag::Bytes {
+                // SAFETY: tag Bytes ⇒ `val.bytes` initialisé (clone pris à la capture).
+                let b = unsafe { &*l.val.bytes };
+                if b.rc() == 1 {
+                    cow.retained_values += 1;
+                    cow.retained_bytes += b.len() as u64;
+                }
+            }
+        }
+        cow.heap_bytes = self.cow_alloc.0;
+        cow.pool_bytes = self.cow_alloc.1;
+        self.last_cow = cow;
+        self.captures = 0;
+        self.cow_alloc = (0, 0);
         self.childs.clear();
         if self.leftover.is_empty() {
             core::mem::swap(&mut self.leaves, &mut self.leftover);
