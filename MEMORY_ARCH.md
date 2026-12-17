@@ -976,6 +976,14 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   `maxmemory` : inchangé (réponse entière, plages géantes en `BigBuf`). Mesuré
   (10 clients qui lisent en même temps une collection de 100 000 éléments, 48 Mo) :
   `HGETALL` 97 → 41 Mio, `SMEMBERS` 132 → 42 Mio, `ZRANGE 0 -1` 146 → 28 Mio.
+- **Sorties hors tirage (étape 2c, même jour)** : `KEYS` en flux sous `maxmemory` (une
+  passe compte, la suivante émet `*N` puis les clés par tranches ; disparues → nil,
+  apparues → pas émises ; avant, la réponse entière dans un `BigBuf` : 30 `KEYS *` sur
+  400 000 clés = 118 Mio pour 48 Mo, après 36 Mio). Pub/Sub : limite dure d'un abonné
+  ramenée de 32 Mo à un seizième du budget de sortie (au moins le plafond par client) ;
+  les trames sont partagées, la mémoire réelle suit (60 abonnés qui ne lisent pas,
+  1 000 messages de 16 Ko : 48,6 → 16,2 Mio). Réveil des bloqués : un élément par
+  réponse, borné par la taille d'un élément.
 - **Reste** : `MGET`, `HMGET`, `Z*` / `S*` multi-clés sans `STORE`, `SRANDMEMBER` /
   `HRANDFIELD` avec compte (réponses d'une seule commande, non bornées) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
   jobs) ; l'AOF et les saves en `O_DIRECT` (le cache de pages compte dans le cgroup).

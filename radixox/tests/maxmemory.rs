@@ -781,3 +781,65 @@ fn a_stream_cut_short_is_padded_with_nils() {
     assert_eq!(&buf[..k], b"+PONG\r\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sous `maxmemory`, KEYS part en flux (une passe compte, la suivante émet) : réponse
+/// exacte, motif et préfixe, dans l'ordre du pipeline.
+#[test]
+fn keys_is_streamed_whole() {
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("keysstream");
+    let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = common::conn(PORT);
+    let n = 30_000usize;
+    fill(&mut c, n / 1000, |p, i| {
+        p.cmd("SET").arg(format!("user:{i:06}")).arg("x");
+        if i % 3 == 0 {
+            p.cmd("SET").arg(format!("other:{i:06}")).arg("y");
+        }
+    });
+    let (all, users, fives, pong): (Vec<String>, Vec<String>, Vec<String>, String) = redis::pipe()
+        .cmd("KEYS")
+        .arg("*")
+        .cmd("KEYS")
+        .arg("user:*")
+        .cmd("KEYS")
+        .arg("*5")
+        .cmd("PING")
+        .query(&mut c)
+        .unwrap();
+    assert_eq!(all.len(), n + n / 3);
+    let mut users = users;
+    users.sort();
+    assert_eq!(users, (0..n).map(|i| format!("user:{i:06}")).collect::<Vec<_>>());
+    let expect = all.iter().filter(|k| k.ends_with('5')).count();
+    assert_eq!(fives.len(), expect);
+    assert!(fives.iter().all(|k| k.ends_with('5')));
+    assert_eq!(pong, "PONG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sous `maxmemory`, un abonné qui ne lit pas est fermé dès qu'il tient un seizième du
+/// budget de sortie (32 Mo sans `maxmemory`) ; l'éditeur continue.
+#[test]
+fn a_slow_subscriber_is_closed_early_under_maxmemory() {
+    use std::io::{Read, Write};
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("slowsub");
+    let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb")]);
+    let mut sub = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    sub.write_all(b"*2\r\n$9\r\nSUBSCRIBE\r\n$2\r\nch\r\n").unwrap();
+    let mut buf = [0u8; 256];
+    let _ = sub.read(&mut buf).unwrap();
+    let mut c = common::conn(PORT);
+    let msg = vec![b'm'; 16 << 10];
+    // 8 Mo publiés, l'abonné ne lit plus
+    for _ in 0..512 {
+        let _: i64 = redis::cmd("PUBLISH").arg("ch").arg(&msg).query(&mut c).unwrap();
+    }
+    let subs: i64 = redis::cmd("PUBLISH").arg("ch").arg("fin").query(&mut c).unwrap();
+    assert_eq!(subs, 0, "l'abonné lent doit être fermé");
+    assert!(server.peak_anon() <= 48 * MB, "pic {} o pour 48 Mo", server.peak_anon());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -652,7 +652,15 @@ fn bulk(out: &mut Vec<u8>, b: &[u8]) {
 /// Ajoute `msg` à l'`out` de chaque abonné vivant de `list` ; rend le nombre atteint. Les
 /// abonnés au-delà de leurs limites de sortie sont notés dans `over` (fermés après le
 /// parcours : aucun retrait pendant qu'on lit la liste).
-fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list: &[u64], msg: &[u8], over: &mut Window<Slot>) -> usize {
+fn deliver(
+    outs: &mut Slots<ConnOut>,
+    dirty: &mut Vec<Slot>,
+    now: Instant,
+    list: &[u64],
+    msg: &[u8],
+    hard: usize,
+    over: &mut Window<Slot>,
+) -> usize {
     // Trame construite une fois, chaque abonné en tient un clone dans sa file de segments
     // (RUNTIME_ARCH.md §6.2 quinquies) : un abonné en retard ne tient que des références.
     // À l'envoi, les petites sont recopiées d'un bloc (`flatten_head`), les grosses
@@ -676,7 +684,7 @@ fn deliver(outs: &mut Slots<ConnOut>, dirty: &mut Vec<Slot>, now: Instant, list:
         sent += 1;
         // limites de l'abonné : tout ce qu'il tient, partagé ou pas
         let pending = o.pending_out();
-        if pending > PUBSUB_HARD {
+        if pending > hard {
             over.push(slot);
         } else if pending > PUBSUB_SOFT {
             let since = *o.over_soft.get_or_insert(now);
@@ -749,6 +757,31 @@ enum ConnJob {
 }
 
 impl ConnJob {
+    /// Réponse écrite tranche par tranche dans la sortie (sous `maxmemory`).
+    fn is_stream(&self) -> bool {
+        match self {
+            ConnJob::Keys(k) => k.is_stream(),
+            ConnJob::Range(r) => r.is_stream(),
+            ConnJob::Unlink(_) => false,
+        }
+    }
+
+    fn started(&self) -> bool {
+        match self {
+            ConnJob::Keys(k) => k.started(),
+            ConnJob::Range(r) => r.started(),
+            ConnJob::Unlink(_) => false,
+        }
+    }
+
+    fn step_stream(&mut self, art: &mut OxidArt, out: &mut Vec<u8>, max: usize, budget: usize) -> Step {
+        match self {
+            ConnJob::Keys(k) => k.step_stream(art, out, max, budget),
+            ConnJob::Range(r) => r.step_stream(art, out, max),
+            ConnJob::Unlink(_) => unreachable!(),
+        }
+    }
+
     fn step(&mut self, art: &mut OxidArt, budget: usize) -> Step {
         match self {
             ConnJob::Keys(job) => job.step(art, budget),
@@ -3148,6 +3181,13 @@ impl Core {
             return 0;
         }
         let mut over: Window<Slot> = SmallVec::new();
+        // sous `maxmemory`, un abonné ne tient pas plus d'un seizième du budget de sortie
+        // (les trames sont partagées entre abonnés, MEMORY_ARCH.md §10.6)
+        let hard = if self.cfg.maxmemory > 0 {
+            (self.cfg.output_budget / 16).max(self.cfg.out_backpressure)
+        } else {
+            PUBSUB_HARD
+        };
         let Self { art, outs, dirty, now, .. } = self;
         let list = art.subs_get::<Channels>(channel);
         let mut sent = 0;
@@ -3157,7 +3197,7 @@ impl Core {
             bulk(&mut msg, b"message");
             bulk(&mut msg, channel);
             bulk(&mut msg, message);
-            sent += deliver(outs, dirty, *now, list, &msg, &mut over);
+            sent += deliver(outs, dirty, *now, list, &msg, hard, &mut over);
         }
         if !art.space_is_empty::<Patterns>() {
             let mut msg = Vec::new();
@@ -3168,7 +3208,7 @@ impl Core {
                 bulk(&mut msg, pattern);
                 bulk(&mut msg, channel);
                 bulk(&mut msg, message);
-                sent += deliver(outs, dirty, *now, list, &msg, &mut over);
+                sent += deliver(outs, dirty, *now, list, &msg, hard, &mut over);
             });
         }
         for slot in over {
@@ -3474,9 +3514,7 @@ impl Core {
 
     fn conn_job_step(&mut self) -> bool {
         let Some((slot, epoch, mut job)) = self.conn_jobs.pop_front() else { return false };
-        if let ConnJob::Range(r) = &mut job
-            && r.is_stream()
-        {
+        if job.is_stream() {
             self.stream_step(slot, epoch, job);
             return true;
         }
@@ -3491,7 +3529,7 @@ impl Core {
     /// Tranche d'une lecture en flux (MEMORY_ARCH.md §10.6) : seulement si la sortie de la
     /// connexion est sous son plafond et qu'elle tient (ou obtient) sa réserve ; sinon le
     /// job attend dans `stream_wait`, relancé par la fin d'un envoi ou le relevé.
-    fn stream_step(&mut self, slot: Slot, epoch: u32, job: ConnJob) {
+    fn stream_step(&mut self, slot: Slot, epoch: u32, mut job: ConnJob) {
         let s = slot as usize;
         let o = &self.outs[s];
         if o.epoch != epoch || !o.job_pending || !matches!(o.mode, Mode::Normal | Mode::Closing) {
@@ -3503,10 +3541,14 @@ impl Core {
             return;
         }
         self.reserve_out(slot);
-        let ConnJob::Range(mut r) = job else { unreachable!() };
-        let first = self.outs[s].out.is_empty() && !r.started();
+        let first = !job.started();
         let start = self.outs[s].out_pos();
-        let step = r.step_stream(&mut self.art, &mut self.outs[s].out, cap);
+        let step = job.step_stream(&mut self.art, &mut self.outs[s].out, cap, self.cfg.job_budget);
+        if !job.started() {
+            // passe de comptage de KEYS : rien d'écrit
+            self.conn_jobs.push_back((slot, epoch, job));
+            return;
+        }
         if first {
             // `appendfsync always` : rien de la réponse ne part avant le fsync qui couvre ce
             // qu'elle a pu lire (comme `unpark`)
@@ -3526,9 +3568,9 @@ impl Core {
             self.dirty.push(slot);
         }
         if step == Step::Done {
-            self.unpark(slot, epoch, ConnJob::Range(r));
+            self.unpark(slot, epoch, job);
         } else {
-            self.conn_jobs.push_back((slot, epoch, ConnJob::Range(r)));
+            self.conn_jobs.push_back((slot, epoch, job));
         }
     }
 
@@ -3579,16 +3621,16 @@ impl Core {
             (Some(durable), Some(j)) => Some(j.end_mark()).filter(|&mark| mark > durable),
             _ => None,
         };
-        let hold = hold.filter(|_| !matches!(&job, ConnJob::Range(r) if r.is_stream()));
+        let hold = hold.filter(|_| !job.is_stream());
         match job {
+            // en flux : déjà écrite tranche par tranche, hold compris
+            job if job.is_stream() => {}
             // Grosse réponse partie de son tampon, sans copie dans `out` : segment
             // de la file, à sa place dans le flux.
             ConnJob::Keys(keys) => {
                 let (b, at) = keys.into_response();
                 o.push_seg(Seg::Big(b, at));
             }
-            // en flux : déjà écrite tranche par tranche, hold compris
-            ConnJob::Range(r) if r.is_stream() => {}
             ConnJob::Range(r) => {
                 let (b, at) = r.into_response();
                 o.push_seg(Seg::Big(b, at));
@@ -4119,12 +4161,13 @@ fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
         // Une première tranche tout de suite : un petit KEYS ou un UNLINK de clés
         // exactes répond sans parquer la connexion.
         Cmd::Keys(pattern) => {
-            let mut job = ConnJob::Keys(KeysJob::new(pattern));
+            let mut job = KeysJob::new(pattern);
             if job.step(art, job_budget) == Step::Done {
-                job.respond(&mut o.out);
+                ConnJob::Keys(job).respond(&mut o.out);
                 return After::Continue;
             }
-            After::Park(job)
+            // sous `maxmemory` : en flux, la réponse n'est jamais tenue entière
+            After::Park(ConnJob::Keys(if crate::exec::strict() { job.into_stream() } else { job }))
         }
         Cmd::Unlink(keys) => {
             let mut job = ConnJob::Unlink(UnlinkJob::start(art, &keys));

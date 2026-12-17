@@ -68,13 +68,91 @@ pub struct KeysJob {
     out: BigBuf,
     count: usize,
     done: bool,
+    /// En flux (sous `maxmemory`, MEMORY_ARCH.md §10.6) : une passe compte, la suivante
+    /// émet `*N` puis les clés tranche par tranche ; ce qui a disparu entre-temps est
+    /// complété par des nil, ce qui est apparu n'est pas émis.
+    stream: Option<KeysStream>,
+}
+
+struct KeysStream {
+    total: usize,
+    counting: bool,
+    started: bool,
 }
 
 impl KeysJob {
     pub fn new(pattern: SharedByte) -> Self {
         let mut out = BigBuf::new();
         out.extend_from_slice(&[0; HEADER_ROOM]);
-        Self { pattern, too_big: false, from: None, out, count: 0, done: false }
+        Self { pattern, too_big: false, from: None, out, count: 0, done: false, stream: None }
+    }
+
+    /// Repart de zéro en flux (la première tranche, faite d'un bloc, n'a pas suffi).
+    pub fn into_stream(mut self) -> Self {
+        self.out = BigBuf::new();
+        self.from = None;
+        self.count = 0;
+        self.done = false;
+        self.stream = Some(KeysStream { total: 0, counting: true, started: false });
+        self
+    }
+
+    pub fn is_stream(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    pub fn started(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.started)
+    }
+
+    /// Une tranche en flux : une page comptée, ou des clés écrites dans `out` jusqu'à
+    /// `max` octets.
+    pub fn step_stream(&mut self, art: &mut OxidArt, out: &mut Vec<u8>, max: usize, budget: usize) -> Step {
+        use radixox_lib::shared_frame::encode_bulk;
+        let st = self.stream.as_mut().expect("flux");
+        let pat = self.pattern.as_slice();
+        let (prefix, exact) = match glob_kind(pat) {
+            // jamais en flux (répond à la première tranche)
+            GlobKind::Exact(_) => unreachable!(),
+            GlobKind::Prefix(p) => (p, true),
+            GlobKind::Pattern => (glob_literal_prefix(pat), false),
+        };
+        let budget = budget.max(KEYS_BUDGET);
+        if st.counting {
+            let from = self.from.as_deref().unwrap_or(b"");
+            let page = art.scan_keys(prefix, from, budget, budget, |key, _| exact || glob_match(pat, key));
+            st.total += page.len();
+            self.from = page.next;
+            if self.from.is_none() {
+                st.counting = false;
+            }
+            return Step::More;
+        }
+        if !st.started {
+            st.started = true;
+            encode_array_len(out, st.total);
+        }
+        // pages examinées par tranche : un motif creux ne retient pas la boucle
+        let mut pages = 0;
+        while !self.done && out.len() < max && self.count < st.total && pages < 8 {
+            let from = self.from.as_deref().unwrap_or(b"");
+            let n = STREAM_STEP.min(st.total - self.count);
+            let page = art.scan_keys(prefix, from, n, budget, |key, _| exact || glob_match(pat, key));
+            for key in page.iter() {
+                encode_bulk(out, key);
+                self.count += 1;
+            }
+            self.from = page.next;
+            self.done = self.from.is_none();
+            pages += 1;
+        }
+        if self.done {
+            while self.count < st.total && out.len() < max {
+                out.extend_from_slice(b"$-1\r\n");
+                self.count += 1;
+            }
+        }
+        Step::from_done(self.count >= st.total)
     }
 
     pub fn step(&mut self, art: &mut OxidArt, budget: usize) -> Step {
