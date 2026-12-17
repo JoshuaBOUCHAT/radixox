@@ -20,6 +20,7 @@ pub(crate) mod prelude {
 #[allow(unused_imports)]
 use prelude::*;
 
+pub mod direct;
 pub mod error;
 pub mod exec;
 pub mod fs;

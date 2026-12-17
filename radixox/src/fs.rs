@@ -146,12 +146,24 @@ pub fn read_dir(dir: &str) -> Result<Vec<String>> {
 /// fenêtre de lecture est celle d'oxidart.
 pub struct FdSource(pub OwnedFd);
 
+/// Le cache de pages de `[off, off + len)` (`len` 0 : jusqu'à la fin) quitte la mémoire :
+/// il compte dans le cgroup du serveur (MEMORY_ARCH.md §10.6). Les fichiers lus (dump,
+/// base et segments de l'AOF au démarrage, dump envoyé à un réplica) ne sont relus qu'à
+/// la prochaine reprise : rien à garder.
+pub fn forget_cache<Fd: rustix::fd::AsFd>(fd: Fd, off: u64, len: u64) {
+    let _ = rustix::fs::fadvise(fd, off, core::num::NonZeroU64::new(len), rustix::fs::Advice::DontNeed);
+}
+
 impl oxidart::Source for FdSource {
     fn read_some(&mut self, buf: &mut [u8]) -> core::result::Result<usize, oxidart::LoadError> {
         loop {
             match rustix::io::read(&self.0, &mut *buf) {
                 Err(Errno::INTR) => {}
-                r => return r.map_err(|e| oxidart::LoadError::Os(e.into())),
+                r => {
+                    // lecture séquentielle : ce qui précède ne sert plus
+                    forget_cache(&self.0, 0, 0);
+                    return r.map_err(|e| oxidart::LoadError::Os(e.into()));
+                }
             }
         }
     }
@@ -180,7 +192,10 @@ impl BufReader {
                 if out.len() - got >= self.buf.len() {
                     match rustix::io::read(&self.fd, &mut out[got..]) {
                         Ok(0) => break,
-                        Ok(n) => got += n,
+                        Ok(n) => {
+                            got += n;
+                            forget_cache(&self.fd, 0, 0);
+                        }
                         Err(Errno::INTR) => {}
                         Err(e) => return Err(e),
                     }
@@ -188,7 +203,10 @@ impl BufReader {
                 }
                 match rustix::io::read(&self.fd, &mut self.buf[..]) {
                     Ok(0) => break,
-                    Ok(n) => (self.pos, self.end) = (0, n),
+                    Ok(n) => {
+                        (self.pos, self.end) = (0, n);
+                        forget_cache(&self.fd, 0, 0);
+                    }
                     Err(Errno::INTR) => continue,
                     Err(e) => return Err(e),
                 }

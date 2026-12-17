@@ -697,6 +697,9 @@ impl Core {
                 let start = o.out.len();
                 o.out.resize(start + n, 0);
                 let got = fs::pread_full(&*file, &mut o.out[start..], *off);
+                if let Ok(n) = got {
+                    fs::forget_cache(&*file, *off, n as u64);
+                }
                 if let Err(e) = got.map_err(|e| OsError::from(e).to_string()).and_then(|got| {
                     if got == n { Ok(()) } else { Err("fin de fichier inattendue".into()) }
                 }) {

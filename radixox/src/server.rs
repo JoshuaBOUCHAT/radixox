@@ -53,6 +53,9 @@ const K_JWRITE: u64 = 8;
 const K_JSYNC: u64 = 9;
 const K_CONNECT: u64 = 10;
 const K_FS: u64 = 11;
+/// `ftruncate` à la fin logique avant le fsync d'un fichier écrit en `O_DIRECT` : CQE
+/// seulement en cas d'échec (le fsync lié est alors annulé et le signale).
+const K_TRUNC: u64 = 12;
 
 fn ud(kind: u64, slot: Slot) -> u64 {
     kind << 32 | slot as u64
@@ -151,6 +154,8 @@ struct Server {
     /// Adresses des `connect` en vol (liens de réplication) : lues par le
     /// noyau jusqu'au CQE.
     connects: hashbrown::HashMap<Slot, Box<SocketAddrAny>>,
+    /// Écritures de fichiers en `O_DIRECT` sous `maxmemory` (`direct.rs`).
+    direct: crate::direct::Direct,
     /// Signal d'arrêt reçu (`true` : save à l'arrêt) : traité en fin de récolte.
     stop: Option<bool>,
 }
@@ -323,17 +328,29 @@ impl Server {
                 Op::FileWrite { fd, off, save } => {
                     // Le tampon reste intact jusqu'au CQE (invariant du BGSAVE).
                     let buf = self.core.pending_file_write(save);
-                    let sqe = Sqe::write(Target::Fd(fd), buf.as_ptr(), buf.len() as u32, off).user_data(ud(K_FILE, save));
+                    let sqe = self.file_write(ud(K_FILE, save), fd, off, (buf.as_ptr(), buf.len()));
                     // Sinon la copie dans le cache de pages se fait dans notre `enter`.
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }
-                Op::FileSync { fd, save } => Sqe::fsync(Target::Fd(fd), ring::FSYNC_DATASYNC).user_data(ud(K_FILE, save)),
+                Op::FileSync { fd, save } => {
+                    let sqe = Sqe::fsync(Target::Fd(fd), ring::FSYNC_DATASYNC).user_data(ud(K_FILE, save));
+                    match self.direct.take_end(fd) {
+                        // dernier bloc complété de zéros : le fichier revient à sa taille
+                        Some(end) => {
+                            self.reserve_sqes(2)?;
+                            let t = Sqe::ftruncate(Target::Fd(fd), end).flags(sqf::IO_LINK | sqf::SKIP_SUCCESS).user_data(ud(K_TRUNC, save));
+                            self.push_sqe(&t)?;
+                            sqe
+                        }
+                        None => sqe,
+                    }
+                }
                 // Second canal de fichiers : le segment de l'AOF (DURABILITY_DESIGN.md §7.3).
                 // Génération de l'écrivain dans le champ slot du user_data.
                 Op::JournalWrite { fd, off, writer, link } => {
                     // Le tampon reste intact jusqu'au CQE (invariant de l'écrivain).
                     let buf = self.core.pending_journal_write(writer);
-                    let sqe = Sqe::write(Target::Fd(fd), buf.as_ptr(), buf.len() as u32, off).user_data(ud(K_JWRITE, writer));
+                    let sqe = self.file_write(ud(K_JWRITE, writer), fd, off, (buf.as_ptr(), buf.len()));
                     let sqe = if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe };
                     if link {
                         // Le fsync lié suit dans la même soumission : une chaîne
@@ -405,6 +422,21 @@ impl Server {
         Ok(())
     }
 
+    /// Écriture de fichier : sous `maxmemory` en `O_DIRECT` (rien dans le cache de pages,
+    /// qui compte dans le cgroup), depuis un tampon aligné compté par le cœur jusqu'au CQE.
+    fn file_write(&mut self, user_data: u64, fd: i32, off: u64, (ptr, len): (*const u8, usize)) -> Sqe {
+        // SAFETY: tampon de l'écrivain, intact jusqu'au CQE (invariant du cœur) ; le cœur
+        // n'est pas touché pendant ce temps.
+        let buf = unsafe { core::slice::from_raw_parts(ptr, len) };
+        if crate::exec::strict()
+            && let Some((ptr, len, aligned)) = self.direct.prepare(user_data, fd, off, buf)
+        {
+            self.core.file_cache_add(len as u64);
+            return Sqe::write(Target::Fd(fd), ptr, len, aligned).user_data(user_data);
+        }
+        Sqe::write(Target::Fd(fd), buf.as_ptr(), buf.len() as u32, off).user_data(user_data)
+    }
+
     /// Place pour `n` SQE consécutives (une chaîne liée) sans soumission entre.
     /// Recv d'une connexion : multishot (défaut), ou simple sur io-wq. Le recv
     /// simple rend `more = false` à chaque CQE : le cœur le réarme comme un
@@ -446,7 +478,14 @@ impl Server {
         for cqe in cqes.drain(..) {
             any += 1;
             let (kind, slot) = (cqe.user_data >> 32, cqe.user_data as u32);
-            let res = cqe.res;
+            let mut res = cqe.res;
+            // écriture en `O_DIRECT` : résultat ramené aux données du demandeur
+            if matches!(kind, K_FILE | K_JWRITE)
+                && let Some((r, held)) = self.direct.complete(cqe.user_data, res)
+            {
+                res = r;
+                self.core.file_cache_sub(held);
+            }
             let c = match kind {
                 K_ACCEPT => Completion::Accept { fd: res, more: cqe.more() },
                 K_RECV => Completion::Recv { slot, res, bid: cqe.buffer(), buf_more: cqe.buffer_more(), more: cqe.more() },
@@ -462,6 +501,10 @@ impl Server {
                 K_CONNECT => {
                     self.connects.remove(&slot);
                     Completion::Connect { slot, res }
+                }
+                K_TRUNC => {
+                    rx_eprintln!("[uring] ftruncate du fichier en O_DIRECT : erreur {res}");
+                    continue;
                 }
                 // Annulation d'une op déjà finie, close d'un slot : rien à faire.
                 K_CANCEL | K_CLOSE => {
@@ -1171,6 +1214,7 @@ pub fn main() -> Result<()> {
         spin: Duration::from_micros(env("RADIXOX_SQPOLL_SPIN_US").and_then(|v| v.parse().ok()).unwrap_or(1000)),
         signals,
         connects: Default::default(),
+        direct: Default::default(),
         stop: None,
     };
     server.run()

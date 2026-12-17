@@ -439,6 +439,11 @@ impl Large {
     fn alloc_granules_z(&mut self, n: u32) -> Option<(u32, bool)> {
         debug_assert!(n > 0);
         for dirty in [true, false] {
+            // plafond du registre (`maxmemory`) : les suites sales qui ne servent pas sont
+            // rendues avant de charger de la mémoire neuve
+            if !dirty && self.dirty > 0 && crate::pages::over_cap(n as usize * GRANULE) {
+                self.release_now();
+            }
             let Some(s) = self.idx[dirty as usize].find(n) else { continue };
             let len = self.tag(s) & LEN;
             debug_assert!(len >= n);
@@ -557,9 +562,20 @@ impl Large {
     /// Rend au système les suites sales libérées depuis `decay`. Vrai s'il en reste à
     /// rendre tout de suite (budget épuisé).
     pub fn release_step(&mut self, now: Instant) -> bool {
-        let mut budget = RELEASE_BUDGET;
+        self.release(Some(now))
+    }
+
+    /// Rend tout de suite toutes les suites sales, sans délai ni budget.
+    pub fn release_now(&mut self) {
+        self.release(None);
+    }
+
+    fn release(&mut self, now: Option<Instant>) -> bool {
+        let mut budget = if now.is_some() { RELEASE_BUDGET } else { u64::MAX };
         while let Some(&(s, since)) = self.fifo.front() {
-            if now.saturating_duration_since(since) < self.decay {
+            if let Some(now) = now
+                && now.saturating_duration_since(since) < self.decay
+            {
                 return false;
             }
             if budget == 0 {
@@ -1084,6 +1100,15 @@ pub fn release_step(now: Instant) -> bool {
         return false;
     }
     with(|l| l.release_step(now)).unwrap_or(false)
+}
+
+/// Rend tout de suite toutes les suites sales (plafond du registre atteint).
+#[allow(static_mut_refs)]
+pub fn release_now() {
+    if unsafe { LARGE.is_none() } {
+        return;
+    }
+    let _ = with(|l| l.release_now());
 }
 
 pub fn stats() -> Option<Stats> {

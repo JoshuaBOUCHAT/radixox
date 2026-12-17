@@ -24,6 +24,20 @@ pub const PAGE: usize = 4096;
 // synchronisation ; chemins froids seulement.
 static CHARGED: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
+/// Plafond du registre (`maxmemory`, `u64::MAX` sans) : au-delà, les allocateurs rendent
+/// leur mémoire libre encore résidente avant d'en charger de la neuve.
+static CAP: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Plafond du registre ; 0 = aucun.
+pub fn set_cap(bytes: u64) {
+    CAP.store(if bytes == 0 { u64::MAX } else { bytes }, Relaxed);
+}
+
+/// Charger `extra` octets de plus franchirait le plafond.
+#[inline]
+pub fn over_cap(extra: usize) -> bool {
+    CHARGED.load(Relaxed).saturating_add(extra as u64) > CAP.load(Relaxed)
+}
 
 /// `bytes` de plus peuvent devenir résidents.
 #[inline]

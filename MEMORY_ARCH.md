@@ -984,9 +984,28 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   les trames sont partagées, la mémoire réelle suit (60 abonnés qui ne lisent pas,
   1 000 messages de 16 Ko : 48,6 → 16,2 Mio). Réveil des bloqués : un élément par
   réponse, borné par la taille d'un élément.
+- **Fichiers et mémoire libre résidente (étape 3, même jour)** : le cache de pages compte
+  dans le cgroup ; AOF sous écritures : 210 Mio de pic pour 48 Mo (tmpfs exclu : là le
+  cache *est* le stockage). Sous `maxmemory`, écritures de l'AOF et des saves en
+  **`O_DIRECT`** (`direct.rs`, choix utilisateur) : tampon aligné sur 4 Kio, précédé du
+  début du dernier bloc (gardé, relu s'il manque), complété de zéros ; le journal est
+  préalloué (zéros déjà tolérés), le fichier d'un BGSAVE est tronqué à sa fin logique
+  avant son fsync (`ftruncate` lié). Tampons alignés comptés dans `used_memory` jusqu'au
+  CQE (`file_write_buffers`). Lectures (dump, base et segments au démarrage, dump envoyé
+  à un réplica) : `fadvise(DONTNEED)` au fil de la lecture. Une tentative précédente
+  (`sync_file_range` + `fadvise` après chaque écriture bufferisée) est écartée. Ensuite,
+  la mémoire libre encore résidente : `used_memory` soustrait le réutilisable (suites
+  sales de `large`, pages vides du pool) mais il reste en RSS ; mesuré 51,6 Mo au registre
+  pour 48 Mo (17 Mo de suites sales, surtout les tampons de l'AOF). Le registre a
+  désormais un plafond (`pages::set_cap` = `maxmemory` − réserve des connexions, posé à
+  chaque tour) : `large` rend ses suites sales avant de charger de la mémoire neuve
+  au-delà, et la fin de tour rend pool et tas sans délai à 2 Mio du plafond. AOF
+  `everysec` / `no` : 37 / 43 Mio pour 48. Les 11 scénarios du banc (connexions, frames
+  coupées, clients qui ne lisent pas, flot, collections, Pub/Sub, KEYS, AOF) restent sous
+  48 Mio.
 - **Reste** : `MGET`, `HMGET`, `Z*` / `S*` multi-clés sans `STORE`, `SRANDMEMBER` /
   `HRANDFIELD` avec compte (réponses d'une seule commande, non bornées) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
-  jobs) ; l'AOF et les saves en `O_DIRECT` (le cache de pages compte dans le cgroup).
+  jobs).
 
 ### 10.3 Déclenchement
 

@@ -637,6 +637,9 @@ enum After {
 /// Limites de sortie des abonnés Pub/Sub (`client-output-buffer-limit pubsub`
 /// de Redis) : au-delà de la limite dure, ou de la souple pendant 60 s, la
 /// connexion est fermée (§10).
+/// Sous `maxmemory`, en deçà de la limite de tant, le registre fait rendre la mémoire
+/// libre encore résidente à chaque tour.
+const STRICT_MARGIN: usize = 2 << 20;
 const PUBSUB_HARD: usize = 32 << 20;
 const PUBSUB_SOFT: usize = 8 << 20;
 const PUBSUB_SOFT_FOR: Duration = Duration::from_secs(60);
@@ -913,6 +916,8 @@ pub struct Core {
     out_res_waits: core::cell::Cell<u64>,
     /// `out_res_waits` au dernier relevé.
     out_waits_seen: u64,
+    /// Tampons alignés des écritures `O_DIRECT` en vol, comptés dans `used_memory`.
+    file_cache: u64,
     /// Lectures en flux arrêtées par le plafond de sortie ou faute de réserve.
     stream_wait: Vec<(Slot, u32, ConnJob)>,
     /// Recv arrêtés faute de tampon, réarmés quand un tampon revient.
@@ -988,6 +993,7 @@ impl Core {
     pub fn new(cfg: Config, art: OxidArt) -> Self {
         crate::exec::jobs::set_keys_limit(cfg.client_output_limit);
         crate::exec::set_strict(cfg.maxmemory > 0);
+        radixox_lib::pages::set_cap(cfg.maxmemory);
         let n = cfg.max_conn as usize;
         let now = Instant::now();
         let mut timers = BinaryHeap::new();
@@ -1024,6 +1030,7 @@ impl Core {
             out_res_waits: core::cell::Cell::new(0),
             out_waits_seen: 0,
             stream_wait: Vec::new(),
+            file_cache: 0,
             starved: Vec::new(),
             jobs: Default::default(),
             conn_jobs: Default::default(),
@@ -1097,6 +1104,17 @@ impl Core {
         self.aof_pump();
         self.repl_absorb();
         self.repl_pump();
+        // `maxmemory` strict : le registre approche la limite, la mémoire libre encore
+        // résidente (pages vides du pool, suites sales du tas) est rendue sans attendre
+        // son délai (MEMORY_ARCH.md §10.6)
+        // plafond : la limite moins la mémoire noyau des connexions (hors registre)
+        if self.cfg.maxmemory > 0 {
+            radixox_lib::pages::set_cap(self.cfg.maxmemory.saturating_sub(self.conn_reserve()).max(1));
+        }
+        if self.cfg.maxmemory > 0 && radixox_lib::pages::over_cap(STRICT_MARGIN) {
+            radixox_lib::pool::release_now();
+            radixox_lib::large::release_now();
+        }
     }
 
     /// Flux de commandes (blocs fermés), si `cfg.journal`.
@@ -2313,9 +2331,20 @@ impl Core {
         radixox_lib::pool::reusable_bytes() + radixox_lib::large::reusable_bytes() + self.art.slab_reusable_bytes()
     }
 
-    /// Mémoire utilisée au sens de `maxmemory` : le registre moins le réutilisable.
+    /// Mémoire utilisée au sens de `maxmemory` : le registre moins le réutilisable, plus les
+    /// tampons alignés des écritures de fichiers en `O_DIRECT` en vol.
     pub fn used_memory(&self) -> u64 {
-        radixox_lib::pages::charged().saturating_sub(self.mem_reusable())
+        radixox_lib::pages::charged().saturating_sub(self.mem_reusable()) + self.file_cache
+    }
+
+    /// Tampon aligné d'une écriture `O_DIRECT` (sous `maxmemory`), compté jusqu'au CQE
+    /// (MEMORY_ARCH.md §10.6).
+    pub fn file_cache_add(&mut self, n: u64) {
+        self.file_cache += n;
+    }
+
+    pub fn file_cache_sub(&mut self, n: u64) {
+        self.file_cache -= n;
     }
 
     /// Données vivantes estimées : l'usage moins la place libérée dans des blocs entamés du
@@ -2373,7 +2402,7 @@ impl Core {
         let policies: Vec<&str> = crate::exec::maxmem::Policy::available().map(|p| p.name()).collect();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2390,6 +2419,7 @@ impl Core {
             self.out_reserved,
             self.out_unit(),
             self.out_res_waits.get(),
+            self.file_cache,
         );
     }
 
@@ -2402,6 +2432,7 @@ impl Core {
         }
         self.cfg.derive_min_clients();
         crate::exec::set_strict(bytes > 0);
+        radixox_lib::pages::set_cap(bytes);
     }
 
     /// `maxmemory` à `max` laisse de la place aux données une fois les budgets d'entrée et

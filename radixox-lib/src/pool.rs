@@ -910,10 +910,19 @@ impl Pool {
     /// Rend au système les pages vides au-delà de la réserve et vides depuis `decay`, au
     /// plus `budget`. Vrai s'il en reste à rendre tout de suite.
     pub fn release_step(&mut self, now: Instant, budget: u32) -> bool {
+        self.release(Some(now), budget)
+    }
+
+    /// Rend tout de suite les pages vides au-delà de la réserve (plafond du registre).
+    pub fn release_now(&mut self) {
+        self.release(None, u32::MAX);
+    }
+
+    fn release(&mut self, now: Option<Instant>, budget: u32) -> bool {
         let reserve = self.reserve();
         let mut n = 0;
         while let Some(&(p, since)) = self.empty_pages.front() {
-            if (self.empty_pages.len() * PAGE) as u64 <= reserve || now.saturating_duration_since(since) < self.decay {
+            if (self.empty_pages.len() * PAGE) as u64 <= reserve || now.is_some_and(|now| now.saturating_duration_since(since) < self.decay) {
                 return false;
             }
             if n == budget {
@@ -1362,6 +1371,13 @@ pub fn note_evacuated(size: usize) {
 /// reste à rendre tout de suite.
 pub fn release_step(now: Instant) -> bool {
     global().is_some_and(|p| p.release_step(now, RELEASE_BUDGET))
+}
+
+/// Voir [`Pool::release_now`].
+pub fn release_now() {
+    if let Some(p) = global() {
+        p.release_now();
+    }
 }
 
 /// Voir [`Pool::gc_want`] (`None` sans pool).

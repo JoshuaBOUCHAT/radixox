@@ -166,7 +166,10 @@ the server, 3 alternated runs, 2026-10-29):
   stops reading is closed when others wait, and replies over 256 elements (`HGETALL`,
   `HKEYS`, `HVALS`, `SMEMBERS`, `LRANGE`, `ZRANGE` and variants, and `KEYS`) are streamed in
   slices: not atomic, and an element removed meanwhile comes back as a nil. A Pub/Sub
-  subscriber is closed once it holds a sixteenth of the output budget.
+  subscriber is closed once it holds a sixteenth of the output budget. AOF and snapshot
+  files are written with `O_DIRECT` and read without keeping their page cache, which the
+  cgroup would count; free memory still resident is returned to the kernel before the
+  limit is reached.
 - **Binary-safe ordered keys**, compared like `memcmp`.
 - **A real bitset type**: `SETBIT` / `GETBIT` / `BITCOUNT` / `BITPOS` with Redis's bit
   numbering and answers, but on a type of its own (`TYPE` says `bitset`, `GET` is a
