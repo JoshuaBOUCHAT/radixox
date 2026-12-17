@@ -962,6 +962,12 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   par connexion, 14 garanties sous 48 Mo. **Fixés au démarrage** (posés sur le socket
   d'écoute) : `CONFIG SET maxmemory` sur un serveur lancé sans limite réserve leur pire
   cas à 256 Kio (refus s'il ne tient pas).
+- **Pendant une save** (2026-12-17) : l'admission n'attend plus le GC et n'évince plus.
+  Ce que tenait une clé évincée ou écrasée reste à l'image jusqu'à la fin de la save, et le
+  GC n'évacue pas ce qu'elle épingle : l'attente finissait en `-OOM` après 200 ms
+  (`scripts/same_limit.sh`, 1 Gio + 7 lecteurs lents + BGSAVE : SET p99.9 201 ms, débit
+  49 à 72k ops/s). Maintenant `-OOM` tout de suite si l'écriture ne tient pas (p99.9
+  1,2 ms) ; sans `save_reserve`, presque toutes les écritures de la save sont refusées.
 - **Entrée** : suspension aux 2/3 du budget, fermeture au budget : l'entrée ne le dépasse
   plus (avant : fermeture à 1,5 ×).
 - **Mesuré** (`memory.peak` de la scope systemd du serveur, `maxmemory 48mb`, tampons

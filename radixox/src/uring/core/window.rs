@@ -813,10 +813,15 @@ impl Exec<'_> {
             radixox_lib::pool::release_for(need(mem));
         }
         let mut fits = need(mem) == 0;
+        // Pendant une save, ce qu'une clé évincée ou écrasée tenait reste à l'image jusqu'à la
+        // fin de la save, et le GC n'évacue pas ce qu'elle épingle : ni attente ni éviction,
+        // elles ne rendraient rien (mesuré : écritures à 200 ms puis -OOM, débit ÷ 4 à 1 Gio).
+        let saving = self.art.save_busy();
         let o = &mut self.outs[slot as usize];
         if fits {
             o.mem_wait_since = None;
-        } else if radixox_lib::pool::gc_can_recover(need(mem))
+        } else if !saving
+            && radixox_lib::pool::gc_can_recover(need(mem))
             && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX)
         {
             // le manque tient dans des blocs entamés : le GC le rend, l'écriture attend
@@ -833,7 +838,7 @@ impl Exec<'_> {
             let used = radixox_lib::pages::charged().saturating_sub(reusable_bytes(art));
             used.saturating_sub(radixox_lib::pool::fragment_free_bytes()) > mem.limit / EVICT_FLOOR_DIV
         };
-        if !fits && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
+        if !fits && !saving && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
             // Une petite tranche tout de suite, puis la même vérification stricte : ce
             // qu'elle libère dans des blocs entamés ne compte qu'après le GC.
             let journal = self.journal.as_mut().filter(|_| !gate.read_only);
