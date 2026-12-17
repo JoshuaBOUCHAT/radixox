@@ -597,3 +597,86 @@ fn lru_keeps_hot_keys() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Réponse à un `PING` sur une connexion neuve : `+PONG`, ou le `-OOM` d'un accept refusé.
+fn ping_raw(port: u16) -> (std::net::TcpStream, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ = s.write_all(b"PING\r\n");
+    let mut buf = [0u8; 128];
+    let n = s.read(&mut buf).unwrap_or(0);
+    (s, String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+#[test]
+fn min_clients_are_always_accepted_then_oom() {
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("minclients");
+    let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb"), ("RADIXOX_MAXMEMORY_MIN_CLIENTS", "8")]);
+    let mut c = common::conn(PORT);
+    let val = vec![b'v'; 1000];
+    fill(&mut c, 200, |p, i| {
+        p.cmd("SET").arg(format!("k{i}")).arg(&val);
+    });
+    assert!(num(&info(&mut c), "oom_rejected_commands") >= 1, "le serveur doit être plein");
+    // `c` est la 1re des 8 : 7 de plus passent, les suivantes reçoivent -OOM et sont fermées
+    let mut held = Vec::new();
+    let (mut pong, mut oom) = (0, 0);
+    for _ in 0..12 {
+        let (s, r) = ping_raw(PORT);
+        if r.starts_with("+PONG") {
+            pong += 1;
+            held.push(s);
+        } else {
+            assert!(r.starts_with("-OOM"), "{r:?}");
+            oom += 1;
+        }
+    }
+    assert_eq!((pong, oom), (7, 5));
+    let m = info(&mut c);
+    assert_eq!(num(&m, "rejected_connections_oom"), 5);
+    assert_eq!(num(&m, "maxmemory_min_clients"), 8);
+    // de nouveau sous le minimum : accepté, même plein
+    held.pop();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(ping_raw(PORT).1.starts_with("+PONG"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Beaucoup de connexions qui tiennent chacune une frame coupée sous le seuil d'une grosse
+/// frame : avant le 2026-12-17, seules celles à ≥ 64 Kio étaient suspendues,
+/// 2 000 connexions à 60 Ko tenaient 120 Mo sous un budget de 4,8 Mo.
+#[test]
+fn many_small_cut_frames_stay_within_the_input_budget() {
+    use std::io::Write;
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("cutframes");
+    let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb")]);
+    let mut c = common::conn(PORT);
+    let budget = (48 * MB / 10) as usize;
+    // frame de 200 Ko annoncée (sous 90 % du budget : pas une grosse frame), 60 Ko envoyés
+    let mut part = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$200000\r\n".to_vec();
+    part.resize(part.len() + 60_000, b'x');
+    let conns: Vec<std::net::TcpStream> = (0..300)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+            s.set_nonblocking(true).unwrap();
+            let _ = s.write_all(&part); // le reste attend côté client si le serveur ne lit plus
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    // la connexion de contrôle ne tient jamais de frame coupée : jamais suspendue
+    let _: () = redis::cmd("SET").arg("ctl").arg("1").query(&mut c).unwrap();
+    let m = info(&mut c);
+    let input = num(&m, "clients_input_bytes") as usize;
+    // budget + ce que l'anneau (64 × 32 Kio) a livré avant les annulations
+    assert!(input <= budget / 2 * 3 + (1 << 20), "entrée tenue {input} o pour un budget de {budget} o");
+    assert!(num(&m, "input_budget_throttle_events") >= 1);
+    assert!(server.peak_anon() <= 48 * MB + (3 << 20), "pic {} o pour 48 Mo", server.peak_anon());
+    drop(conns);
+    let _ = std::fs::remove_dir_all(&dir);
+}

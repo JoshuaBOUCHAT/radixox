@@ -1035,6 +1035,33 @@ bornait la **somme** des connexions (10 000 clients lents × une grosse réponse
   budget de 1 Mo → suspendue, < 4 Mo tenus ; débloquée, les 16 000 SET passent tous.
   Coût : aucun mesurable (memtier sans pipeline, passages alternés, 271–276 K contre
   265–268 K).
+  - **Frames coupées de beaucoup de connexions** (2026-12-17) : seules les connexions à
+    ≥ 64 Kio étaient suspendues. 2 000 connexions à 60 Ko d'une frame coupée tenaient
+    120 Mo sous un budget de 4,8 Mo (`maxmemory 48mb`, RSS 166 Mo). Maintenant, au-delà du
+    budget, toute connexion qui tient une frame coupée est suspendue ; au-delà de 1,5 × le
+    budget, celle qui en apporte une est fermée (`-OOM`) sur-le-champ (chaque connexion
+    peut apporter un morceau avant d'être suspendue : sans cette borne, le total suivrait le
+    nombre de connexions). Au relevé, au-dessus de 90 % : les frames coupées les plus
+    proches de finir sont relancées seules (`ConnIn::let_through`, restes cumulés dans
+    10 % du budget, au moins une) ; au-dessus du budget, les plus grosses sont fermées
+    jusqu'à 90 % (comme `maxmemory-clients` de Valkey). Une connexion qui n'envoie que des
+    frames complètes ne tient rien et n'est jamais touchée. **Écarté : la pause globale**
+    (suspendre toutes les connexions au premier dépassement) : borne plus serrée (l'anneau),
+    mais une connexion parquée qui tient le budget attendait le `LPUSH` d'une connexion
+    suspendue (interblocage), et un client normal arrivé pendant l'attaque attendait plus de
+    20 s derrière 2 000 attaquants. Mesuré, serveur vide sous `maxmemory 48mb`, 2 000
+    connexions à 60 Ko d'une frame de 200 Ko : pic de RSS 18 Mo, 1 925 fermées, un `SET` de
+    contrôle servi en 4 ms. `INFO` : `input_let_through`, `input_evicted_clients`. Tests
+    `many_small_cut_frames_stay_within_the_input_budget`,
+    `parked_flood_is_throttled_then_drains`.
+  - **Tampons noyau bornés** (même jour) : `SO_RCVBUF` / `SO_SNDBUF` 256 Kio par défaut
+    (`RADIXOX_SOCKET_RCVBUF_KB` / `_SNDBUF_KB`, 0 = réglage automatique), posés sur le
+    socket d'écoute et hérités à l'accept (avant `listen` : la fenêtre du SYN en tient
+    compte). Sans : jusqu'à `tcp_rmem` max (32 Mio ici) par socket suspendu, et
+    `tcp_wmem` max (4 Mio) d'envoyé non acquitté, hors du RSS mais dans le cgroup.
+    Le noyau double la valeur : ~1 Mio au plus par connexion. Mesuré (memtier, boucle
+    locale) : petites valeurs, pipeline 1 ou 64, identique ; `SET` de 100 Ko en pipeline
+    8 : −4 % (−14 % à 128 Kio, identique à 512 Kio).
   - **Frame plus grosse que le budget** (2026-10-28) : suspendue, elle ne repartait jamais
     (la reprise attend 90 % du budget, qu'elle dépasse seule) — un `SET` de 20 Mo sous
     `maxmemory 48mb` (budget 4,8 Mo) restait sans réponse. Best effort (choix utilisateur) :

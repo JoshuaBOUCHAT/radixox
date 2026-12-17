@@ -128,6 +128,10 @@ pub struct ConnIn {
     pub oversize: bool,
     /// Même cas, mais elle ne tient pas : `-OOM` puis fermeture au prochain relevé.
     pub refused: bool,
+    /// Relancée seule pendant une pause d'entrée pour finir sa frame coupée (la place
+    /// tenue par les frames coupées ne se libère qu'en les finissant) : pas suspendue
+    /// jusqu'à la fin de cette frame.
+    pub let_through: bool,
 }
 
 impl ConnIn {

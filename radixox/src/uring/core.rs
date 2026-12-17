@@ -83,6 +83,17 @@ pub struct Config {
     /// Sortie en attente d'un client normal au-delà de laquelle il est fermé
     /// (`RADIXOX_CLIENT_OUTPUT_LIMIT_MB`, 0 = sans ; abonnés : leurs limites).
     pub client_output_limit: usize,
+    /// `SO_RCVBUF` / `SO_SNDBUF` des sockets clients, posés sur le socket d'écoute et
+    /// hérités à l'accept (`RADIXOX_SOCKET_RCVBUF_KB`, `RADIXOX_SOCKET_SNDBUF_KB` ; 0 =
+    /// réglage automatique du noyau, jusqu'à `tcp_rmem` / `tcp_wmem` max, souvent 32 et
+    /// 4 Mio par socket). Le noyau double la valeur (place des en-têtes) : une connexion
+    /// tient au plus 2 × (rcvbuf + sndbuf) hors du processus (RUNTIME_ARCH.md §6.2 bis).
+    pub sock_rcvbuf: u32,
+    pub sock_sndbuf: u32,
+    /// Sous `maxmemory`, connexions toujours acceptées (`RADIXOX_MAXMEMORY_MIN_CLIENTS`,
+    /// défaut 256) : la limite des données leur garde la place (`conn_reserve`). Au-delà,
+    /// une connexion sous pression mémoire est refusée (`-OOM`).
+    pub min_clients: u32,
     /// Sortie en attente de toutes les connexions au-delà de laquelle celles qui en
     /// ont encore ne sont plus tirées (`RADIXOX_OUTPUT_BUDGET_MB`, 0 = sans).
     pub output_budget: usize,
@@ -167,6 +178,9 @@ impl Default for Config {
             out_backpressure: 2 << 20,
             input_budget: 1 << 30,
             client_output_limit: 1 << 30,
+            sock_rcvbuf: 256 << 10,
+            sock_sndbuf: 256 << 10,
+            min_clients: 256,
             output_budget: 1 << 30,
             maxmemory: 0,
             maxmemory_policy: crate::exec::maxmem::Policy::NoEviction,
@@ -228,7 +242,8 @@ pub enum Op {
     /// (`FilesUpdate`) chaînée au premier `RecvMulti`, puis fermeture du fd.
     Install { slot: Slot, fd: i32 },
     /// Plus de slot : `-ERR max number of clients reached`, puis fermeture.
-    Reject { fd: i32 },
+    /// `oom` : refusée par `maxmemory` (`-OOM`), sinon plus de slot (`max clients`).
+    Reject { fd: i32, oom: bool },
     RecvMulti { slot: Slot },
     /// Envoyer [`Core::pending_send`] (`MSG_WAITALL`).
     Send { slot: Slot },
@@ -407,6 +422,12 @@ const SWEEP_SLOTS: usize = 1024;
 /// Fin libre de la table des connexions (`ins` + `outs`) à partir de laquelle ses pages
 /// sont rendues (~170 slots).
 const SLOTS_SHRINK_MIN: usize = 64 << 10;
+/// Mémoire noyau d'un socket TCP accepté, hors tampons de données (socket, `file`,
+/// dentry/inode, slot de fichiers fixes) : 19 Mo pour 5 000 connexions au repos (cgroup,
+/// `memory.stat` `kernel`, 2026-12-17).
+const KERNEL_CONN_BYTES: u64 = 4096;
+/// Slot d'une connexion dans les tables `ins` / `outs`.
+const SLOT_BYTES: u64 = (size_of::<ConnOut>() + size_of::<ConnIn>()) as u64;
 /// Rendu au système des pages vides du pool (MEMORY_ARCH.md §16.3) : par timer et non
 /// depuis `idle_step`, qui ne tourne que s'il y a du travail de fond ; au plus quelques
 /// pages par appel, l'appel suivant tout de suite après s'il en reste.
@@ -751,6 +772,10 @@ struct OutStats {
     over_checks: u64,
     /// Réceptions suspendues par le budget d'entrée, depuis le démarrage.
     throttle_events: u64,
+    /// Frames coupées relancées seules pour finir (`input_progress`).
+    input_let_through: u64,
+    /// Connexions fermées (`-OOM`) pour frames coupées au-delà du budget d'entrée.
+    input_evicted: u64,
     /// Connexions dont les tampons ont été rendus au repos, depuis le démarrage.
     idle_releases: u64,
 }
@@ -788,6 +813,8 @@ pub struct Core {
     rx_total: usize,
     /// Connexions dont la réception est suspendue par le budget d'entrée (slot, époque).
     throttled: Vec<(Slot, u32)>,
+    /// Connexions refusées par `maxmemory` au-delà de `min_clients`, depuis le démarrage.
+    accept_oom_rejected: u64,
     /// Recv arrêtés faute de tampon, réarmés quand un tampon revient.
     starved: Vec<Slot>,
     jobs: alloc::collections::VecDeque<FlushJob>,
@@ -891,6 +918,7 @@ impl Core {
             out_stats: OutStats::default(),
             rx_total: 0,
             throttled: Vec::new(),
+            accept_oom_rejected: 0,
             starved: Vec::new(),
             jobs: Default::default(),
             conn_jobs: Default::default(),
@@ -1632,7 +1660,17 @@ impl Core {
     fn accept(&mut self, fd: i32) {
         let available = self.free.len() as u32 + (self.cfg.max_conn - self.fresh);
         if available <= self.cfg.reserved {
-            self.ops.push(Op::Reject { fd });
+            self.ops.push(Op::Reject { fd, oom: false });
+            return;
+        }
+        // Sous pression mémoire, au-delà du minimum garanti : refus (MEMORY_ARCH.md §10.5).
+        // En dessous, la place est déjà gardée par `conn_reserve`.
+        if self.open_conns() >= self.cfg.min_clients as usize
+            && let Some(limit) = self.oom_limit()
+            && self.used_memory() + KERNEL_CONN_BYTES + SLOT_BYTES > limit
+        {
+            self.accept_oom_rejected += 1;
+            self.ops.push(Op::Reject { fd, oom: true });
             return;
         }
         let slot = self.take_slot().expect("slot libre");
@@ -1818,51 +1856,86 @@ impl Core {
     }
 
     /// Reporte dans `rx_total` l'écart de taille de `rx` depuis le dernier compte. Au-delà
-    /// du budget d'entrée, une connexion qui tient au moins `THROTTLE_MIN` voit sa
-    /// réception suspendue (recv annulé, pas réarmé) : backpressure TCP, pas de
-    /// fermeture ; reprise au relevé quand le total redescend (RUNTIME_ARCH.md §5.3).
+    /// du budget d'entrée, la connexion qui tient une frame coupée voit sa réception
+    /// suspendue (recv annulé, pas réarmé : backpressure TCP), quelle que soit sa taille ;
+    /// une connexion qui n'envoie que des frames complètes ne tient rien et n'est jamais
+    /// touchée. Au-delà de 1,5 × le budget, celle qui tient une frame coupée est fermée
+    /// (`-OOM`) sur-le-champ : chaque connexion peut apporter un morceau de l'anneau avant
+    /// d'être suspendue, sans cette borne le total suivrait le nombre de connexions.
+    /// Avant le 2026-12-17, seules les connexions à ≥ 64 Kio étaient suspendues : 2 000
+    /// connexions à 60 Ko de frame coupée tenaient 120 Mo sous un budget de 4,8 Mo.
+    /// Reprise et fermetures au relevé (`input_progress`) (RUNTIME_ARCH.md §5.3).
     fn account_rx(&mut self, slot: Slot) {
-        /// En dessous, une connexion ne pèse rien (frame coupée ordinaire).
-        const THROTTLE_MIN: usize = 64 << 10;
         let s = slot as usize;
         let i = &mut self.ins[s];
         let n = i.rx.len();
         self.rx_total = self.rx_total - i.rx_counted + n;
         i.rx_counted = n;
-        if self.rx_total > self.cfg.input_budget
-            && n >= THROTTLE_MIN
-            && !i.throttled
-            && !i.oversize
+        if self.rx_total <= self.cfg.input_budget || n == 0 {
+            return;
+        }
+        // relancée pour finir sa frame : pas suspendue, mais ses en-têtes peuvent annoncer
+        // une grosse frame, et la borne dure vaut pour elle aussi
+        let pausable = self.pausable(s);
+        // Frame incomplète en tête qui dépasse à elle seule le seuil de reprise :
+        // admise si elle tient, sinon refusée (§5.3).
+        if pausable && self.big_frame(s) == Some(true) {
+            return;
+        }
+        if self.rx_total > self.cfg.input_budget / 2 * 3
             && self.outs[s].mode == Mode::Normal
             && !self.outs[s].link
+            && !self.ins[s].oversize
+            && self.ins[s].rx_ready == 0
+            && matches!(radixox_lib::cmd::frame_len(&self.ins[s].rx), radixox_lib::cmd::FrameLen::Incomplete)
         {
-            // Frame incomplète en tête qui dépasse à elle seule le seuil de reprise : la
-            // suspendre ne la ferait jamais repartir. Best effort : admise si elle tient
-            // dans la mémoire libre en laissant le budget d'entrée aux autres, sinon
-            // refusée (§5.3).
-            if let Some(need) = radixox_lib::cmd::frame_need(&i.rx)
-                && need > self.cfg.input_budget / 10 * 9
-            {
-                // Coût : 2 × la frame, comme l'admission (`write_cost`) : `rx`, puis la copie
-                // des arguments au découpage de la commande, avant son admission. `rx` est
-                // réservé à la taille exacte en une fois (sinon il double, ancien et nouveau
-                // tenus pendant la copie). Seul le réutilisable de `large` compte : une
-                // grosse allocation ne prend pas les pages libres du pool.
-                let held = radixox_lib::pages::charged().saturating_sub(radixox_lib::large::reusable_bytes());
-                if self.cfg.maxmemory == 0 || held + 2 * need as u64 + self.cfg.input_budget as u64 <= self.cfg.maxmemory
-                {
-                    let i = &mut self.ins[s];
-                    i.oversize = true;
-                    i.rx.reserve_exact(need - n);
-                    return;
-                }
-                self.ins[s].refused = true;
-            }
-            let i = &mut self.ins[s];
-            i.throttled = true;
-            self.throttled.push((slot, self.outs[s].epoch));
-            self.out_stats.throttle_events += 1;
-            self.cancel_recv(slot);
+            self.out_stats.input_evicted += 1;
+            self.close_oom(slot);
+            return;
+        }
+        if pausable && !self.ins[s].let_through {
+            self.throttle(slot);
+        }
+    }
+
+    /// Connexion que le budget d'entrée peut suspendre : normale, pas un lien de
+    /// réplication, pas déjà suspendue, pas une grosse frame admise.
+    fn pausable(&self, s: usize) -> bool {
+        let (o, i) = (&self.outs[s], &self.ins[s]);
+        o.mode == Mode::Normal && !o.link && !i.throttled && !i.oversize
+    }
+
+    fn throttle(&mut self, slot: Slot) {
+        let s = slot as usize;
+        self.ins[s].throttled = true;
+        self.throttled.push((slot, self.outs[s].epoch));
+        self.out_stats.throttle_events += 1;
+        self.cancel_recv(slot);
+    }
+
+    /// Frame incomplète en tête dont la taille (borne basse d'après les en-têtes reçus)
+    /// dépasse 90 % du budget d'entrée : la suspendre ne la ferait jamais repartir.
+    /// Best effort : `Some(true)` admise si elle tient dans la mémoire libre en laissant
+    /// le budget d'entrée aux autres (`oversize`), `Some(false)` refusée (`refused` :
+    /// `-OOM` puis fermeture au relevé), `None` : frame ordinaire.
+    fn big_frame(&mut self, s: usize) -> Option<bool> {
+        let i = &self.ins[s];
+        let need = radixox_lib::cmd::frame_need(&i.rx).filter(|&need| need > self.cfg.input_budget / 10 * 9)?;
+        // Coût : 2 × la frame, comme l'admission (`write_cost`) : `rx`, puis la copie des
+        // arguments au découpage de la commande, avant son admission. `rx` est réservé à
+        // la taille exacte en une fois (sinon il double, ancien et nouveau tenus pendant
+        // la copie). Seul le réutilisable de `large` compte : une grosse allocation ne
+        // prend pas les pages libres du pool.
+        let held = radixox_lib::pages::charged().saturating_sub(radixox_lib::large::reusable_bytes());
+        let n = i.rx.len();
+        let i = &mut self.ins[s];
+        if self.cfg.maxmemory == 0 || held + 2 * need as u64 + self.cfg.input_budget as u64 <= self.cfg.maxmemory {
+            i.oversize = true;
+            i.rx.reserve_exact(need - n);
+            Some(true)
+        } else {
+            i.refused = true;
+            Some(false)
         }
     }
 
@@ -2058,6 +2131,7 @@ impl Core {
         if self.cfg.maxmemory == 0 {
             return None;
         }
+        let conns = self.conn_reserve();
         let io_budget = (self.cfg.input_budget as u64).saturating_add(self.cfg.output_budget as u64);
         let io_used = (self.out_stats.total + self.rx_total) as u64;
         let reserve = if self.art.save_busy() { 0 } else { self.cfg.save_reserve };
@@ -2068,8 +2142,17 @@ impl Core {
         let system_used = self.system_used().min(system);
         Some(
             (self.cfg.maxmemory + io_used.min(io_budget) + system_used)
-                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + system),
+                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + system + conns),
         )
+    }
+
+    /// Place des connexions hors du registre : pour `max(ouvertes, min_clients)`, le coût
+    /// noyau d'un socket (hors tampons, bornés par `sock_rcvbuf` / `sock_sndbuf`), et le
+    /// slot de celles pas encore ouvertes (les ouvertes sont au registre, `VirtualVec`).
+    /// Les `min_clients` premières connexions ont ainsi toujours leur place.
+    fn conn_reserve(&self) -> u64 {
+        let (open, min) = (self.open_conns() as u64, self.cfg.min_clients as u64);
+        open.max(min) * KERNEL_CONN_BYTES + min.saturating_sub(open) * SLOT_BYTES
     }
 
     /// Ce que tient la mémoire système, par défaut : le plus grand de l'AOF en attente et du
@@ -2162,7 +2245,7 @@ impl Core {
         let policies: Vec<&str> = crate::exec::maxmem::Policy::available().map(|p| p.name()).collect();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2173,6 +2256,9 @@ impl Core {
             self.cfg.save_reserve,
             self.oom_rejected,
             self.evicted_keys,
+            self.cfg.min_clients,
+            self.conn_reserve(),
+            self.accept_oom_rejected,
         );
     }
 
@@ -2196,10 +2282,10 @@ impl Core {
         } else {
             self.cfg.input_budget as u64 + self.cfg.output_budget as u64
         };
-        let parts = io.saturating_add(self.cfg.save_reserve);
+        let parts = io.saturating_add(self.cfg.save_reserve).saturating_add(self.conn_reserve());
         if parts >= max {
             return Err(format!(
-                "maxmemory {max} : input and output budgets and save reserve ({parts} bytes) leave nothing for data"
+                "maxmemory {max} : input and output budgets, save reserve and client reserve ({parts} bytes) leave nothing for data"
             ));
         }
         Ok(())
@@ -2353,30 +2439,17 @@ impl Core {
             .map(|&(slot, _)| slot)
             .collect();
         for slot in refused {
-            let s = slot as usize;
-            self.ins[s].refused = false;
+            self.ins[slot as usize].refused = false;
             self.oom_rejected += 1;
-            let o = &mut self.outs[s];
-            extend_encode(&mut o.out, &Frame::Error(crate::exec::maxmem::OOM.into()));
-            if !o.dirty {
-                o.dirty = true;
-                self.dirty.push(slot);
-            }
-            self.begin_closing(slot, true);
+            self.close_oom(slot);
         }
         // Reprise des réceptions suspendues sous 90 % du budget (hystérésis).
-        if !self.throttled.is_empty() && input <= self.cfg.input_budget / 10 * 9 {
+        if input <= self.cfg.input_budget / 10 * 9 {
             for (slot, epoch) in core::mem::take(&mut self.throttled) {
-                let s = slot as usize;
-                if self.outs[s].epoch != epoch || !self.ins[s].throttled {
-                    continue;
-                }
-                self.ins[s].throttled = false;
-                let o = &self.outs[s];
-                if o.mode == Mode::Normal && !o.recv_armed && !self.ins[s].broken {
-                    self.arm_recv(slot);
-                }
+                self.resume(slot, epoch);
             }
+        } else if !self.throttled.is_empty() || input > self.cfg.input_budget {
+            self.input_progress();
         }
         self.out_over = total > self.cfg.output_budget;
         let st = &mut self.out_stats;
@@ -2385,6 +2458,116 @@ impl Core {
         st.over_checks += self.out_over as u64;
         st.idle_releases += released;
         self.shrink_slots();
+    }
+
+    /// `-OOM`, puis fin propre (la frame incomplète n'est jamais exécutée).
+    fn close_oom(&mut self, slot: Slot) {
+        let o = &mut self.outs[slot as usize];
+        extend_encode(&mut o.out, &Frame::Error(crate::exec::maxmem::OOM.into()));
+        if !o.dirty {
+            o.dirty = true;
+            self.dirty.push(slot);
+        }
+        self.begin_closing(slot, true);
+    }
+
+    /// Octets tenus en frames coupées (frame incomplète en tête de `rx`) par les
+    /// connexions normales : ce qui ne se libère qu'en recevant la suite. Les frames
+    /// complètes d'une connexion parquée n'en sont pas (elles partent à sa reprise).
+    fn cut_frames(&self) -> Vec<(usize, Slot)> {
+        let mut v = Vec::new();
+        for s in 0..self.outs.len() {
+            let (o, i) = (&self.outs[s], &self.ins[s]);
+            if o.mode == Mode::Normal
+                && !o.link
+                && !i.oversize
+                && i.rx_ready == 0
+                && !i.rx.is_empty()
+                && matches!(radixox_lib::cmd::frame_len(&i.rx), radixox_lib::cmd::FrameLen::Incomplete)
+            {
+                v.push((i.rx.len(), s as Slot));
+            }
+        }
+        v
+    }
+
+    /// Réarme la réception d'une connexion suspendue (si c'est toujours elle).
+    fn resume(&mut self, slot: Slot, epoch: u32) {
+        let s = slot as usize;
+        if self.outs[s].epoch != epoch || !self.ins[s].throttled {
+            return;
+        }
+        self.ins[s].throttled = false;
+        let o = &self.outs[s];
+        if o.mode == Mode::Normal && !o.recv_armed && !self.ins[s].broken {
+            self.arm_recv(slot);
+        }
+    }
+
+    /// Entrée au-dessus de 90 % du budget au relevé : la place est tenue par des frames
+    /// coupées, qui ne se libèrent qu'en finissant. Relance seules les plus proches de finir (reste
+    /// connu d'après les en-têtes ; inconnu = 0), au moins une, tant que leurs restes
+    /// cumulés tiennent dans 10 % du budget : le total ne dépasse le budget que de ces
+    /// restes, et chaque relevé en finit au moins une. Une frame trop grosse pour attendre
+    /// passe par `big_frame` (admise ou refusée).
+    fn input_progress(&mut self) {
+        // Frames coupées au-delà du budget : rien ne les fera finir si leurs clients
+        // n'envoient pas la suite. Les plus grosses sont fermées (`-OOM`) jusqu'à 90 % du
+        // budget, comme `maxmemory-clients` de Valkey : sans ça, des clients qui ouvrent et
+        // laissent des frames coupées gardent la place, et les autres attendent toujours.
+        let mut cut = self.cut_frames();
+        let mut cut_total: usize = cut.iter().map(|c| c.0).sum();
+        if cut_total > self.cfg.input_budget {
+            cut.sort_unstable_by(|a, b| b.cmp(a));
+            for (n, slot) in cut {
+                if cut_total <= self.cfg.input_budget / 10 * 9 {
+                    break;
+                }
+                cut_total -= n;
+                self.out_stats.input_evicted += 1;
+                self.close_oom(slot);
+            }
+        }
+        let mut cands: Vec<(usize, Slot, u32)> = Vec::new();
+        for &(slot, epoch) in &self.throttled {
+            let s = slot as usize;
+            let (o, i) = (&self.outs[s], &self.ins[s]);
+            // seulement une frame coupée en tête : une connexion parquée garde dans `rx` des
+            // frames complètes, la relancer la laisserait recevoir sans fin (`walk` saute
+            // les bulk par leur longueur : coût en arguments, pas en octets)
+            if o.epoch != epoch
+                || !i.throttled
+                || i.refused
+                || o.mode != Mode::Normal
+                || i.rx_ready > 0
+                || i.rx.is_empty()
+                || !matches!(radixox_lib::cmd::frame_len(&i.rx), radixox_lib::cmd::FrameLen::Incomplete)
+            {
+                continue;
+            }
+            let rest = radixox_lib::cmd::frame_need(&i.rx).map_or(0, |need| need.saturating_sub(i.rx.len()));
+            cands.push((rest, slot, epoch));
+        }
+        cands.sort_unstable();
+        let mut room = self.cfg.input_budget / 10;
+        let mut first = true;
+        for (rest, slot, epoch) in cands {
+            let s = slot as usize;
+            if self.big_frame(s) == Some(false) {
+                continue; // refusée : `-OOM` et fermeture au relevé suivant
+            }
+            if !first && rest > room && !self.ins[s].oversize {
+                break;
+            }
+            room = room.saturating_sub(rest);
+            first = false;
+            self.ins[s].let_through = true;
+            self.out_stats.input_let_through += 1;
+            self.resume(slot, epoch);
+        }
+        // les relancées sortent de la liste ; les refusées y restent pour le relevé
+        let (outs, ins) = (&self.outs, &self.ins);
+        self.throttled.retain(|&(slot, epoch)| outs[slot as usize].epoch == epoch && ins[slot as usize].throttled);
     }
 
     /// Rend la tête de la connexion exécutable. `rx` passe avant les morceaux :
@@ -2412,6 +2595,7 @@ impl Core {
             match frame_len(&i.rx) {
                 FrameLen::Done(n) => {
                     i.oversize = false;
+                    i.let_through = false;
                     let give_back = ((i.rx.len() - n) as u32).min(last_piece);
                     if give_back > 0 {
                         let front = i.spans.front_mut().expect("excédent pris dans un morceau");
@@ -2562,9 +2746,9 @@ impl Core {
                         "clients_output_bytes:{}\r\nclients_output_max_bytes:{}\r\nclients_input_bytes:{}\r\n\
                          output_budget_exceeded:{}\r\noutput_budget_paused_clients:{}\r\noutput_budget_exceeded_checks:{}\r\n\
                          client_output_limit_closed:{}\r\ninput_budget_throttled_clients:{}\r\ninput_budget_throttle_events:{}\r\n\
-                         clients_idle_buffer_releases:{}\r\n",
+                         input_let_through:{}\r\ninput_evicted_clients:{}\r\nclients_idle_buffer_releases:{}\r\n",
                         st.total, st.max, st.input, self.out_over as u8, st.paused, st.over_checks, st.limit_closed,
-                        self.throttled.len(), st.throttle_events, st.idle_releases
+                        self.throttled.len(), st.throttle_events, st.input_let_through, st.input_evicted, st.idle_releases
                     ),
                 );
                 let st = self.art.amac_stats;

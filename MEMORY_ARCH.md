@@ -911,6 +911,20 @@ est résident après coup ; pour refuser avant, il faut compter avant que les pa
     sont à récupérer dans des blocs entamés : pause levée, passe suivante au seuil du repos,
     5 %). Même scénario : 17,4 à 18 K clés restantes, 11 à 13 passes de GC, comme `main`.
 
+- **Connexions sous `maxmemory`** (2026-12-17) :
+  - **minimum garanti** `RADIXOX_MAXMEMORY_MIN_CLIENTS` (256) : la limite des données
+    retire `max(ouvertes, minimum) × 4 Kio` (mémoire noyau d'un socket hors tampons :
+    19 Mo pour 5 000 connexions au repos, `memory.stat` du cgroup) plus le slot des
+    connexions pas encore ouvertes (`Core::conn_reserve`). En dessous du minimum, un accept
+    passe toujours, même serveur plein ; au-delà, sous pression (usage + coût > limite),
+    `-OOM` et fermeture (`rejected_connections_oom`). Avant : 5 000 accepts passaient sur
+    un serveur déjà en `-OOM`. Test `min_clients_are_always_accepted_then_oom`.
+  - **ce qui reste hors de la borne** : les tampons noyau des sockets (bornés par socket,
+    RUNTIME_ARCH §6.2 bis, ~1 Mio au plus par connexion) et la file d'accept du noyau
+    (`listen` 128). `maxmemory` borne le RSS, pas le cgroup.
+  - **budget d'entrée** : frames coupées de beaucoup de connexions bornées (RUNTIME_ARCH
+    §6.2 bis) : 2 000 connexions à 60 Ko, RSS 166 → 51 Mo sous `maxmemory 48mb`.
+
 ### 10.3 Déclenchement
 
 - **Deux niveaux** : l'éviction de fond démarre à `maxmemory − réserve − marge` ; la
