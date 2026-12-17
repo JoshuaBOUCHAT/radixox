@@ -832,7 +832,7 @@ impl Exec<'_> {
         // base se vidait (MEMORY_ARCH.md §10.5).
         let over_floor = |art: &OxidArt| {
             let used = radixox_lib::pages::charged().saturating_sub(reusable_bytes(art));
-            used.saturating_sub(radixox_lib::pool::fragment_free_bytes()) > mem.limit / 4
+            used.saturating_sub(radixox_lib::pool::fragment_free_bytes()) > mem.limit / EVICT_FLOOR_DIV
         };
         if !fits && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
             // Une petite tranche tout de suite, puis la même vérification stricte : ce
@@ -873,6 +873,10 @@ enum Admit {
     Wait,
     No,
 }
+
+/// Plancher de l'éviction à l'admission : rien n'est évincé sous `limite / EVICT_FLOOR_DIV`
+/// de données vivantes (garde-fou ; l'attente du GC évite déjà de vider la base).
+const EVICT_FLOOR_DIV: u64 = 4;
 
 /// Attente du GC au plus, puis `-OOM` (MEMORY_ARCH.md §10.6).
 pub(super) const MEM_WAIT_MAX: Duration = Duration::from_millis(200);

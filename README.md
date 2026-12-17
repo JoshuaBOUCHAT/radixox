@@ -403,8 +403,8 @@ servers.
 | Valkey, `allkeys-lru` | **1,468,766** | 225 MB | `OK` |
 
 **The two limits do not mean the same thing.** RadixOx's covers the whole process: buffers,
-AOF, backlog, allocator and its reserves. It keeps 10 % for input buffers and 10 % for output
-buffers, and checks the cost of a write before running it. With 200 MB set, the process
+AOF, backlog, allocator and its reserves. It keeps a thirty-second each for input and output
+buffers (2 to 64 MB), and checks the cost of a write before running it. With 200 MB set, the process
 stays at 160 MB. Valkey counts its dataset, and the process ends 12 % above the figure set.
 Valkey keeps more keys, and RadixOx stores more keys per MB of RSS (7,900 against 6,600).
 
@@ -428,6 +428,51 @@ the same RSS, about 42 MB** (RadixOx `maxmemory 48mb`, Valkey `24mb`).
   [Throughput and latency](#throughput-and-latency)).
 - `volatile-*` policies and `volatile-ttl` exist as well. The random and TTL policies are in
   every build, LRU and LFU need `--features eviction`.
+
+#### A strict limit at every size
+
+What each server does when its limit is the size of the machine's budget. For each size,
+RadixOx runs with `maxmemory` set to that size. Valkey runs with the largest `maxmemory`
+whose real peak still fits (the cgroup's `memory.peak`, everything counted), found by trial
+and error: what one would have to set in production. Load: a pipelined fill of 1.2 × the
+capacity in 100-byte values, then Zipf 0.99 over 4 × the capacity, 1:4 SET:GET, 60 clients
+without pipeline, 10 s of warm-up then 8 s of measurement (`scripts/evict_scale.sh`).
+
+| Size | Server, `maxmemory` | Peak | Keys held | GET hits | ops/s | p99 |
+|---|---|---|---|---|---|---|
+| 64 MiB | RadixOx, 64 MiB | **50 MiB** | 254 k | 76.1 % | **236,993** | **0.49 ms** |
+| | Valkey, 54 MiB | 63 MiB | **390 k** | **77.2 %** | 213,446 | 0.54 ms |
+| 256 MiB | RadixOx, 256 MiB | **210 MiB** | 1.30 M | 70.7 % | 196,997 | **0.43 ms** |
+| | Valkey, 238 MiB | 253 MiB | **1.76 M** | **72.4 %** | **207,226** | 0.54 ms |
+| 512 MiB | RadixOx, 512 MiB | **423 MiB** | 2.68 M | 68.6 % | **220,359** | **0.46 ms** |
+| | Valkey, 486 MiB | 509 MiB | **3.60 M** | **70.0 %** | 205,734 | 0.56 ms |
+| 1 GiB | RadixOx, 1 GiB | **848 MiB** | 5.44 M | 67.2 % | **248,591** | **0.35 ms** |
+| | Valkey, 983 MiB | 1,022 MiB | **7.30 M** | **67.9 %** | 208,665 | 0.54 ms |
+| 4 GiB | RadixOx, 4 GiB | **3,687 MiB** | 23.9 M | 62.9 % | **230,718** | **0.41 ms** |
+| | Valkey, 3,896 MiB | 4,035 MiB | **28.9 M** | **63.5 %** | 204,933 | 0.56 ms |
+
+The same 512 MiB run with 7 slow clients added (they send `GET`s on hot keys non-stop and
+read 32 KiB/s each), same settings:
+
+| | Peak | Keys held | GET hits | ops/s | p99 |
+|---|---|---|---|---|---|
+| RadixOx, 512 MiB | **434 MiB** | **2.68 M** | 67.5 % | **235,708** | **0.38 ms** |
+| Valkey, 486 MiB | 797 MiB | 1.82 M | 67.5 % | 179,628 | 1.13 ms |
+
+- **RadixOx never goes over its limit**, and the limit needs no tuning. Each charge is
+  admitted against everything the process holds: not one charge over the cap in these runs.
+- **Valkey holds 20 to 53 % more keys**, but only once its limit has been tuned under the
+  real budget, which it overshoots by 9 MiB to 4 % (fragmentation, buffers).
+- The price of the guarantee: RadixOx leaves 10 to 22 % of its limit unused, reserved for
+  the worst case (every guaranteed client's kernel buffers full, the compaction reserve,
+  the I/O budgets).
+- The hit rate stays within 0.6 to 1.7 points of Valkey's, with a p99 9 to 35 % lower.
+- **Slow readers**: Valkey's output buffers are unbounded by default and count in its
+  `maxmemory`. It ends 56 % above its limit, evicts half of the dataset to make room, and
+  its p99 doubles. RadixOx bounds each client's output: nothing changes for the others.
+- Weak point: a pipelined fill once the limit is reached waits for the compacting GC to
+  free room (RadixOx's pool does not reuse holes in place, like jemalloc does). At 4 GiB it
+  takes 103 s, against 42 s for Valkey.
 
 #### Replication
 

@@ -728,8 +728,16 @@ fn replicate_from_env(core: &mut Core) -> Result<()> {
 /// réserve le pire cas ; sous 64 Kio les grosses valeurs ralentissent, mesuré
 /// (MEMORY_ARCH.md §10.6).
 fn sock_buf_maxmem(max: u64) -> u32 {
-    ((max / 4096) as u32).clamp(16 << 10, 256 << 10) & !4095
+    ((max / SOCK_BUF_DIV) as u32).clamp(SOCK_BUF_MIN, SOCK_BUF_MAX) & !(PAGE - 1)
 }
+
+/// `SO_*BUF` sous `maxmemory` : `maxmemory / SOCK_BUF_DIV`, entre `SOCK_BUF_MIN` (sous 64 Kio
+/// les grosses valeurs ralentissent, mais la réserve pire cas pèse sous une petite limite)
+/// et `SOCK_BUF_MAX`, arrondi à la page.
+const SOCK_BUF_DIV: u64 = 4096;
+const SOCK_BUF_MIN: u32 = 16 << 10;
+const SOCK_BUF_MAX: u32 = 256 << 10;
+const PAGE: u32 = 4096;
 /// Plafond de sortie par client sous `maxmemory` (sans : 2 Mio, `Config`).
 const OUT_CAP_MAXMEM: usize = 64 << 10;
 

@@ -52,6 +52,22 @@ const WEAK_PAUSE: Duration = Duration::from_secs(10);
 /// Passes qu'un bloc marqué traverse sans se vider avant d'être démarqué.
 const MAX_MARKED_PASSES: u8 = 2;
 
+// Déclenchement du GC (`Pool::gc_want`) : fragmentation = part libre des blocs pris ;
+// une passe marque les blocs remplis sous un seuil d'occupation (`Mark::Blocks`).
+/// Au repos, ou pressé par une écriture refusée : passe dès cette fragmentation…
+const IDLE_FRAG: f64 = 0.05;
+/// … sur les blocs remplis sous cette occupation.
+const IDLE_OCCUPANCY: f64 = 0.90;
+/// Plafond strict, trous épars sous `IDLE_FRAG` mais au moins `WEAK_PASS` : seuil
+/// d'occupation haut, plus de copie par bloc rendu (seulement sous la limite).
+const STRICT_OCCUPANCY: f64 = 0.97;
+/// Sous charge : passe à cette fragmentation…
+const BUSY_FRAG: f64 = 0.15;
+/// … avec au moins ça de récupérable…
+const BUSY_RECOVERABLE: u64 = 4 * WEAK_PASS;
+/// … sur les blocs remplis sous cette occupation.
+const BUSY_OCCUPANCY: f64 = 0.75;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PageKind {
     /// Au moins un bloc occupé ou ouvert.
@@ -1025,12 +1041,17 @@ impl Pool {
         }
         let held = self.held_blocks * BLOCK as u64;
         let frag = 1.0 - self.live_bytes as f64 / held as f64;
-        if self.pressed && frag > 0.05 {
-            return Some(Mark::Blocks(0.90));
+        if self.pressed && frag > IDLE_FRAG {
+            return Some(Mark::Blocks(IDLE_OCCUPANCY));
+        }
+        // plafond strict : une écriture attend ce que les trous tiennent (`gc_can_recover`),
+        // même épars sous `IDLE_FRAG`
+        if self.pressed && held - self.live_bytes >= WEAK_PASS {
+            return Some(Mark::Blocks(STRICT_OCCUPANCY));
         }
         if idle {
-            if frag > 0.05 {
-                return Some(Mark::Blocks(0.90));
+            if frag > IDLE_FRAG {
+                return Some(Mark::Blocks(IDLE_OCCUPANCY));
             }
             let active = self.next_page as u64 - self.empty_pages.len() as u64 - self.released_pages.len() as u64;
             // Pas de marge proportionnelle : avec × 1,15, ~75 Mo de blocs libres restaient
@@ -1041,7 +1062,7 @@ impl Pool {
         let recoverable = held - self.live_bytes;
         let pages_held = (self.next_page as u64 - self.released_pages.len() as u64) * BLOCKS_PER_PAGE as u64;
         let free = (pages_held - self.held_blocks) * BLOCK as u64;
-        (frag > 0.15 && recoverable >= 8 << 20 && free < self.reserve()).then_some(Mark::Blocks(0.75))
+        (frag > BUSY_FRAG && recoverable >= BUSY_RECOVERABLE && free < self.reserve()).then_some(Mark::Blocks(BUSY_OCCUPANCY))
     }
 
     /// Début de passe : marque selon `mark`, dans la limite de la réserve (les octets
@@ -1507,7 +1528,9 @@ pub fn gc_press() {
 pub fn gc_can_recover(need: u64) -> bool {
     global().is_some_and(|p| {
         let free = (p.held_blocks * BLOCK as u64).saturating_sub(p.live_bytes);
-        free >= need && (p.gc.running || free >= WEAK_PASS)
+        // une passe tourne, ou `gc_want` en lancera une une fois pressée (pas pendant la
+        // pause d'après une passe qui n'a rien trouvé à évacuer)
+        free >= need && (p.gc.running || (free >= WEAK_PASS && p.suspended_until.is_none_or(|t| Instant::now() >= t)))
     })
 }
 

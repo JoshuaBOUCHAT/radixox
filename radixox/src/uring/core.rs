@@ -2095,7 +2095,12 @@ impl Core {
             i.rx.reserve_exact(need - n);
             Some(true)
         } else {
-            i.refused = true;
+            // compté à la décision : la connexion peut être fermée par un autre chemin que
+            // le relevé (budget d'entrée), le refus doit rester visible dans `INFO`
+            if !i.refused {
+                i.refused = true;
+                self.oom_rejected += 1;
+            }
             Some(false)
         }
     }
@@ -2403,7 +2408,7 @@ impl Core {
         if self.cfg.maxmemory_policy == Policy::NoEviction || self.art.save_busy() {
             return;
         }
-        let target = limit - limit / 50;
+        let target = limit - limit / MAXMEM_TARGET_DIV;
         if self.live_estimate() <= target {
             return;
         }
@@ -2699,7 +2704,6 @@ impl Core {
             .collect();
         for slot in refused {
             self.ins[slot as usize].refused = false;
-            self.oom_rejected += 1;
             self.close_oom(slot);
         }
         // Reprise des réceptions suspendues sous 90 % du budget (hystérésis).
@@ -4215,8 +4219,19 @@ fn evict_round(
 /// est retiré de la place des données même vide ; à 1/10, 64 Mio en perdaient 13
 /// (MEMORY_ARCH.md §10.6).
 pub fn io_budget_for(max: u64) -> usize {
-    (max / 32).clamp(2 << 20, 64 << 20).min(max / 8) as usize
+    (max / IO_BUDGET_DIV).clamp(IO_BUDGET_MIN, IO_BUDGET_MAX).min(max / IO_BUDGET_MAX_DIV) as usize
 }
+
+/// Budget d'entrée (et de sortie) : `maxmemory / IO_BUDGET_DIV`…
+const IO_BUDGET_DIV: u64 = 32;
+/// … borné à `[IO_BUDGET_MIN, IO_BUDGET_MAX]`…
+const IO_BUDGET_MIN: u64 = 2 << 20;
+const IO_BUDGET_MAX: u64 = 64 << 20;
+/// … sans dépasser `maxmemory / IO_BUDGET_MAX_DIV` (limites minuscules).
+const IO_BUDGET_MAX_DIV: u64 = 8;
+
+/// Cible de l'éviction de fond : limite des données moins `1 / MAXMEM_TARGET_DIV` (2 %).
+pub(super) const MAXMEM_TARGET_DIV: u64 = 50;
 
 /// Plus gros grain qu'une écriture admise peut charger d'un coup au registre : une tranche
 /// du slab des nœuds (2 Mio) ; le pool compte par blocs de 64 Kio sous `maxmemory`.
