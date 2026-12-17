@@ -754,12 +754,14 @@ SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plu
   **premières** valeurs sœurs seulement (`SISTER_PREFETCH_HEAD`, 1 ou 2) : Zen 4 tient ~22
   défauts en vol (reference_zen4_mab), un nœud large ne doit pas évincer les préchargements
   des autres frames.
-- **Exécution (frame k), vidage en pipeline dans le nœud** (décision utilisateur
-  2026-12-17) : en sérialisant la sœur i, on précharge la sœur i + `SISTER_PREFETCH_AHEAD`
-  (les pointeurs sont dans le nœud, déjà en cache), comme l'écriture différée du parcours
-  (`PIPE_DEPTH`, §4bis). Un nœud énorme ne paie ainsi qu'un défaut d'amorçage, pas un par
-  sœur, sans jamais avoir plus de quelques préchargements en vol. Copie d'octets dans le
-  tampon COW (écriture séquentielle), ou clone pour les grosses valeurs.
+- **Exécution (frame k), vidage d'un coup, en pipeline** (décision utilisateur 2026-12-17) :
+  au début du vidage, les K premières sœurs sont en vol (`SISTER_PREFETCH_AHEAD` = K, les
+  premières déjà lancées par PF2) ; puis **au début de la copie de chaque `SharedByte` i, on
+  lance la sœur i + K**. La copie de i (CPU) recouvre le chargement de i + K (mémoire) :
+  au plus K chargements en vol, un seul défaut d'amorçage par nœud quelle que soit sa taille.
+  Les pointeurs sont dans le nœud, déjà en cache. Même principe que l'écriture différée du
+  parcours (`PIPE_DEPTH`, §4bis). Copie dans le tampon COW (écriture séquentielle), ou clone
+  pour les grosses valeurs.
 - Hors des séries AMAC (`exec_normal`) : défauts payés directement, cas rares.
 - Plus aucun rc + 1 sur toutes les sœurs ni rc − 1 en fin de save (coût de la COW actuelle).
 
