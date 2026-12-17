@@ -925,6 +925,39 @@ est résident après coup ; pour refuser avant, il faut compter avant que les pa
   - **budget d'entrée** : frames coupées de beaucoup de connexions bornées (RUNTIME_ARCH
     §6.2 bis) : 2 000 connexions à 60 Ko, RSS 166 → 51 Mo sous `maxmemory 48mb`.
 
+### 10.6 `maxmemory` strict au niveau du cgroup (décision de l'utilisateur, 2026-12-17)
+
+« Si `maxmemory` est posé, il est respecté **absolument** » : `memory.current` du cgroup du
+serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y ajoute,
+**réservé avant**, le pire cas de ce que le noyau tient pour nous :
+
+| poste | pire cas mesuré | réserve |
+|---|---|---|
+| socket accepté (`sock`, `file`, inode, slot fixe) | 19 Mo / 5 000 connexions au repos | 4 Kio |
+| réception (`SO_RCVBUF` posé = v) | ≤ 2v (`ss -m` `r` ≤ `rb`) | 2v |
+| envoi (`SO_SNDBUF` posé = v) | 2v + **47 Kio** quel que soit v (4 Kio à 256 Kio) : le noyau vérifie la place avant d'allouer un paquet, puis le remplit jusqu'à la taille GSO | 2v + 64 Kio |
+| file d'accept (`listen`) | par place : socket + réception | `MAXMEM_BACKLOG` (16) × (4 Kio + 2v) |
+| fixe (anneaux io_uring, tables de pages, binaire) | `memory.current` − registre : 1 à 2 Mo | 3 Mio |
+
+- **Connexions** : `Core::conn_reserve` = `max(ouvertes, min_clients)` × pire cas + file
+  d'accept + fixe, retiré de la limite des données. `min_clients` non posé : autant que
+  10 % de `maxmemory` en couvre (1 à 256) ; posé : respecté, refus de démarrer s'il ne
+  tient pas. Tampons noyau par défaut 64 Kio sous `maxmemory` (256 sans) : 324 Kio réservés
+  par connexion, 14 garanties sous 48 Mo. **Fixés au démarrage** (posés sur le socket
+  d'écoute) : `CONFIG SET maxmemory` sur un serveur lancé sans limite réserve leur pire
+  cas à 256 Kio (refus s'il ne tient pas).
+- **Entrée** : suspension aux 2/3 du budget, fermeture au budget : l'entrée ne le dépasse
+  plus (avant : fermeture à 1,5 ×).
+- **Mesuré** (`memory.peak` de la scope systemd du serveur, `maxmemory 48mb`, tampons
+  16 Kio) : 2 000 connexions sur un serveur plein 36 Mio ; 2 000 frames coupées 23 Mio ;
+  flot de `SET` de 300 connexions 47,4 Mio. **Reste : la sortie** — 400 clients qui
+  demandent des `GET` de 100 Ko sans lire : 141 Mio (85 Mo de sortie en attente pour un
+  budget de 4,8 Mo : ~4 Mo par client, budget relevé toutes les 100 ms). À faire : jetons
+  de sortie (une connexion ne s'exécute que si elle tient un droit à C octets de sortie,
+  budget / C jetons), plafond par client réduit sous `maxmemory`, et une seule réponse
+  bornée (`HGETALL`, `SMEMBERS`, `MGET`, `Z*` sans `STORE` : par tranches ou erreur) ;
+  puis l'AOF et les saves en `O_DIRECT` (le cache de pages compte dans le cgroup).
+
 ### 10.3 Déclenchement
 
 - **Deux niveaux** : l'éviction de fond démarre à `maxmemory − réserve − marge` ; la

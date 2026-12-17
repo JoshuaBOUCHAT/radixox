@@ -524,8 +524,8 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_SQPOLL_CPU` | unset | kernel SQPOLL thread on that CPU (burns it; helps pipelined loads) |
 | `RADIXOX_TIMEOUT` | `0` | close idle clients after N seconds |
 | `RADIXOX_MAXCLIENTS` | `10000` | connection slots (reserved virtually, resident only once used; capped by `RLIMIT_NOFILE`) |
-| `RADIXOX_MAXMEMORY_MIN_CLIENTS` | `256` | under `maxmemory`, connections always accepted: their room is kept out of the data limit. Beyond, a connection arriving under memory pressure gets `-OOM` and is closed |
-| `RADIXOX_SOCKET_RCVBUF_KB` / `RADIXOX_SOCKET_SNDBUF_KB` | `256` / `256` | kernel buffers of client sockets (the kernel doubles them: at most ~1 MB per connection outside the process); `0` = kernel autotuning, up to `tcp_rmem` / `tcp_wmem` max (often 32 and 4 MB per socket) |
+| `RADIXOX_MAXMEMORY_MIN_CLIENTS` | as many as 10 % of `maxmemory` covers, 1 to 256 | under `maxmemory`, connections always accepted: their worst-case kernel memory is kept out of the data limit. Beyond, a connection arriving under memory pressure gets `-OOM` and is closed |
+| `RADIXOX_SOCKET_RCVBUF_KB` / `RADIXOX_SOCKET_SNDBUF_KB` | `256` (`64` under `maxmemory`) | kernel buffers of client sockets. Under `maxmemory`, each connection reserves their worst case: 4 KB + 2 × rcvbuf + 2 × sndbuf + 64 KB (one GSO packet past the send queue); bigger buffers mean fewer guaranteed connections. `0` = kernel autotuning, reserved at `tcp_rmem` / `tcp_wmem` max |
 | `RADIXOX_CLIENT_OUTPUT_LIMIT_MB` | `1024` | disconnect a client with more pending output |
 | `RADIXOX_INPUT_BUDGET_MB` / `RADIXOX_OUTPUT_BUDGET_MB` | `1024` (10 % of `maxmemory` each when set) | global buffer budgets, enforced with backpressure |
 | `RADIXOX_GC` | `1` | compaction of the memory pool and node slab |

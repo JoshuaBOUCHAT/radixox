@@ -90,10 +90,21 @@ pub struct Config {
     /// tient au plus 2 × (rcvbuf + sndbuf) hors du processus (RUNTIME_ARCH.md §6.2 bis).
     pub sock_rcvbuf: u32,
     pub sock_sndbuf: u32,
-    /// Sous `maxmemory`, connexions toujours acceptées (`RADIXOX_MAXMEMORY_MIN_CLIENTS`,
-    /// défaut 256) : la limite des données leur garde la place (`conn_reserve`). Au-delà,
-    /// une connexion sous pression mémoire est refusée (`-OOM`).
+    /// Plafonds noyau d'un socket client en octets, pour la réserve de `maxmemory` :
+    /// 2 × la valeur posée (le noyau la double), ou `tcp_rmem` / `tcp_wmem` max sous réglage
+    /// automatique. Posés par le serveur ; par défaut, ceux des valeurs par défaut.
+    pub sock_rcv_cap: u64,
+    pub sock_snd_cap: u64,
+    /// Sous `maxmemory`, connexions toujours acceptées (`RADIXOX_MAXMEMORY_MIN_CLIENTS`) :
+    /// la limite des données leur garde la place, pire cas noyau compris (`conn_reserve`).
+    /// Au-delà, une connexion sous pression mémoire est refusée (`-OOM`). Non posé
+    /// (`min_clients_auto`) : autant que 10 % de `maxmemory` en couvre, entre 1 et 256.
     pub min_clients: u32,
+    pub min_clients_auto: bool,
+    /// File d'accept du noyau (`listen`) : `MAXMEM_BACKLOG` sous `maxmemory` (chaque place
+    /// y est réservée), sinon `LISTEN_BACKLOG`. Fixée au démarrage, comme les tampons
+    /// noyau : un `CONFIG SET maxmemory` sur un serveur lancé sans réserve leur pire cas.
+    pub backlog: u32,
     /// Sortie en attente de toutes les connexions au-delà de laquelle celles qui en
     /// ont encore ne sont plus tirées (`RADIXOX_OUTPUT_BUDGET_MB`, 0 = sans).
     pub output_budget: usize,
@@ -159,6 +170,32 @@ pub struct Config {
     pub dir: Option<String>,
 }
 
+impl Config {
+    /// Pire cas noyau d'une connexion ouverte : socket, réception pleine, file d'envoi
+    /// pleine plus un paquet GSO (MEMORY_ARCH.md §10.6).
+    pub fn conn_cost(&self) -> u64 {
+        KERNEL_CONN_BYTES + self.sock_rcv_cap + self.sock_snd_cap + SND_SLACK_BYTES
+    }
+
+    /// Voir `Core::conn_reserve`, pour `open` connexions ouvertes.
+    pub fn conn_reserve(&self, open: u64) -> u64 {
+        let min = self.min_clients as u64;
+        let backlog = self.backlog as u64 * (KERNEL_CONN_BYTES + self.sock_rcv_cap);
+        open.max(min) * self.conn_cost() + min.saturating_sub(open) * SLOT_BYTES + backlog + KERNEL_FIXED_BYTES
+    }
+
+    /// `min_clients` non posé : autant de connexions que 10 % de `maxmemory` en couvre
+    /// (pire cas noyau + slot), entre 1 et 256.
+    pub fn derive_min_clients(&mut self) {
+        if self.maxmemory > 0 && self.min_clients_auto {
+            let per = self.conn_cost() + (size_of::<ConnOut>() + size_of::<ConnIn>()) as u64;
+            self.min_clients = (self.maxmemory / 10 / per).clamp(1, 256) as u32;
+        } else if self.min_clients_auto {
+            self.min_clients = 256;
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -180,7 +217,11 @@ impl Default for Config {
             client_output_limit: 1 << 30,
             sock_rcvbuf: 256 << 10,
             sock_sndbuf: 256 << 10,
+            sock_rcv_cap: 2 * (256 << 10),
+            sock_snd_cap: 2 * (256 << 10),
             min_clients: 256,
+            min_clients_auto: true,
+            backlog: LISTEN_BACKLOG,
             output_budget: 1 << 30,
             maxmemory: 0,
             maxmemory_policy: crate::exec::maxmem::Policy::NoEviction,
@@ -426,6 +467,20 @@ const SLOTS_SHRINK_MIN: usize = 64 << 10;
 /// dentry/inode, slot de fichiers fixes) : 19 Mo pour 5 000 connexions au repos (cgroup,
 /// `memory.stat` `kernel`, 2026-12-17).
 const KERNEL_CONN_BYTES: u64 = 4096;
+/// File d'envoi d'un socket au-delà de son plafond : le noyau vérifie la place libre avant
+/// d'allouer un paquet, puis le remplit jusqu'à la taille GSO. Mesuré (boucle locale, client
+/// qui ne lit pas, 2026-12-17) : +47 Kio quelle que soit la valeur posée (4 Kio à 256 Kio).
+const SND_SLACK_BYTES: u64 = 64 << 10;
+/// File d'accept du noyau (`listen`) sans `maxmemory` : connexions établies pas encore
+/// prises, chacune avec son socket et sa réception (le client peut déjà envoyer).
+pub const LISTEN_BACKLOG: u32 = 128;
+/// Sous `maxmemory` : chaque place est réservée (socket + réception pleine) ; l'accept en
+/// multishot vide la file aussitôt, 16 suffit.
+pub const MAXMEM_BACKLOG: u32 = 16;
+/// Mémoire noyau fixe du processus hors registre : anneaux io_uring, tables de pages, pile,
+/// pages du binaire. Mesuré : `memory.current` du cgroup − registre = 1 à 2 Mo, à vide comme
+/// plein sous `maxmemory 48mb`.
+const KERNEL_FIXED_BYTES: u64 = 3 << 20;
 /// Slot d'une connexion dans les tables `ins` / `outs`.
 const SLOT_BYTES: u64 = (size_of::<ConnOut>() + size_of::<ConnIn>()) as u64;
 /// Rendu au système des pages vides du pool (MEMORY_ARCH.md §16.3) : par timer et non
@@ -1667,7 +1722,7 @@ impl Core {
         // En dessous, la place est déjà gardée par `conn_reserve`.
         if self.open_conns() >= self.cfg.min_clients as usize
             && let Some(limit) = self.oom_limit()
-            && self.used_memory() + KERNEL_CONN_BYTES + SLOT_BYTES > limit
+            && self.used_memory() + self.conn_cost() + SLOT_BYTES > limit
         {
             self.accept_oom_rejected += 1;
             self.ops.push(Op::Reject { fd, oom: true });
@@ -1871,7 +1926,7 @@ impl Core {
         let n = i.rx.len();
         self.rx_total = self.rx_total - i.rx_counted + n;
         i.rx_counted = n;
-        if self.rx_total <= self.cfg.input_budget || n == 0 {
+        if self.rx_total <= self.input_soft() || n == 0 {
             return;
         }
         // relancée pour finir sa frame : pas suspendue, mais ses en-têtes peuvent annoncer
@@ -1882,7 +1937,7 @@ impl Core {
         if pausable && self.big_frame(s) == Some(true) {
             return;
         }
-        if self.rx_total > self.cfg.input_budget / 2 * 3
+        if self.rx_total > self.cfg.input_budget
             && self.outs[s].mode == Mode::Normal
             && !self.outs[s].link
             && !self.ins[s].oversize
@@ -1896,6 +1951,13 @@ impl Core {
         if pausable && !self.ins[s].let_through {
             self.throttle(slot);
         }
+    }
+
+    /// Seuil de suspension : 2/3 du budget d'entrée. Le reste couvre ce que chaque
+    /// connexion peut apporter avant d'être suspendue ; au budget, fermeture : l'entrée ne
+    /// le dépasse jamais, `maxmemory` reste strict (MEMORY_ARCH.md §10.6).
+    fn input_soft(&self) -> usize {
+        self.cfg.input_budget / 3 * 2
     }
 
     /// Connexion que le budget d'entrée peut suspendre : normale, pas un lien de
@@ -1920,7 +1982,7 @@ impl Core {
     /// `-OOM` puis fermeture au relevé), `None` : frame ordinaire.
     fn big_frame(&mut self, s: usize) -> Option<bool> {
         let i = &self.ins[s];
-        let need = radixox_lib::cmd::frame_need(&i.rx).filter(|&need| need > self.cfg.input_budget / 10 * 9)?;
+        let need = radixox_lib::cmd::frame_need(&i.rx).filter(|&need| need > self.input_soft() / 10 * 9)?;
         // Coût : 2 × la frame, comme l'admission (`write_cost`) : `rx`, puis la copie des
         // arguments au découpage de la commande, avant son admission. `rx` est réservé à
         // la taille exacte en une fois (sinon il double, ancien et nouveau tenus pendant
@@ -1928,8 +1990,9 @@ impl Core {
         // prend pas les pages libres du pool.
         let held = radixox_lib::pages::charged().saturating_sub(radixox_lib::large::reusable_bytes());
         let n = i.rx.len();
+        let fixed = self.cfg.input_budget as u64 + self.conn_reserve();
         let i = &mut self.ins[s];
-        if self.cfg.maxmemory == 0 || held + 2 * need as u64 + self.cfg.input_budget as u64 <= self.cfg.maxmemory {
+        if self.cfg.maxmemory == 0 || held + 2 * need as u64 + fixed <= self.cfg.maxmemory {
             i.oversize = true;
             i.rx.reserve_exact(need - n);
             Some(true)
@@ -2146,13 +2209,19 @@ impl Core {
         )
     }
 
-    /// Place des connexions hors du registre : pour `max(ouvertes, min_clients)`, le coût
-    /// noyau d'un socket (hors tampons, bornés par `sock_rcvbuf` / `sock_sndbuf`), et le
-    /// slot de celles pas encore ouvertes (les ouvertes sont au registre, `VirtualVec`).
-    /// Les `min_clients` premières connexions ont ainsi toujours leur place.
+    /// Pire cas noyau d'une connexion ouverte : socket, réception pleine, file d'envoi
+    /// pleine plus un paquet GSO (MEMORY_ARCH.md §10.6).
+    fn conn_cost(&self) -> u64 {
+        self.cfg.conn_cost()
+    }
+
+    /// Mémoire hors registre que `maxmemory` doit couvrir (strict au niveau du cgroup,
+    /// MEMORY_ARCH.md §10.6) : pour `max(ouvertes, min_clients)` connexions, leur pire cas
+    /// noyau (`conn_cost`) ; le slot de celles pas encore ouvertes (les ouvertes sont au
+    /// registre, `VirtualVec`) ; la file d'accept pleine ; le fixe noyau. Les `min_clients`
+    /// premières connexions ont ainsi toujours leur place.
     fn conn_reserve(&self) -> u64 {
-        let (open, min) = (self.open_conns() as u64, self.cfg.min_clients as u64);
-        open.max(min) * KERNEL_CONN_BYTES + min.saturating_sub(open) * SLOT_BYTES
+        self.cfg.conn_reserve(self.open_conns() as u64)
     }
 
     /// Ce que tient la mémoire système, par défaut : le plus grand de l'AOF en attente et du
@@ -2269,6 +2338,7 @@ impl Core {
             let b = if bytes == 0 { 1 << 30 } else { (bytes / 10) as usize };
             (self.cfg.input_budget, self.cfg.output_budget) = (b, b);
         }
+        self.cfg.derive_min_clients();
     }
 
     /// `maxmemory` à `max` laisse de la place aux données une fois les budgets d'entrée et
@@ -2282,7 +2352,11 @@ impl Core {
         } else {
             self.cfg.input_budget as u64 + self.cfg.output_budget as u64
         };
-        let parts = io.saturating_add(self.cfg.save_reserve).saturating_add(self.conn_reserve());
+        // la réserve des connexions avec le minimum que dériverait cette limite
+        let mut cfg = self.cfg.clone();
+        cfg.maxmemory = max;
+        cfg.derive_min_clients();
+        let parts = io.saturating_add(self.cfg.save_reserve).saturating_add(cfg.conn_reserve(self.open_conns() as u64));
         if parts >= max {
             return Err(format!(
                 "maxmemory {max} : input and output budgets, save reserve and client reserve ({parts} bytes) leave nothing for data"
@@ -2444,11 +2518,11 @@ impl Core {
             self.close_oom(slot);
         }
         // Reprise des réceptions suspendues sous 90 % du budget (hystérésis).
-        if input <= self.cfg.input_budget / 10 * 9 {
+        if input <= self.input_soft() / 10 * 9 {
             for (slot, epoch) in core::mem::take(&mut self.throttled) {
                 self.resume(slot, epoch);
             }
-        } else if !self.throttled.is_empty() || input > self.cfg.input_budget {
+        } else if !self.throttled.is_empty() || input > self.input_soft() {
             self.input_progress();
         }
         self.out_over = total > self.cfg.output_budget;
@@ -2517,10 +2591,10 @@ impl Core {
         // laissent des frames coupées gardent la place, et les autres attendent toujours.
         let mut cut = self.cut_frames();
         let mut cut_total: usize = cut.iter().map(|c| c.0).sum();
-        if cut_total > self.cfg.input_budget {
+        if cut_total > self.input_soft() {
             cut.sort_unstable_by(|a, b| b.cmp(a));
             for (n, slot) in cut {
-                if cut_total <= self.cfg.input_budget / 10 * 9 {
+                if cut_total <= self.input_soft() / 10 * 9 {
                     break;
                 }
                 cut_total -= n;
@@ -2549,7 +2623,8 @@ impl Core {
             cands.push((rest, slot, epoch));
         }
         cands.sort_unstable();
-        let mut room = self.cfg.input_budget / 10;
+        // restes cumulés dans la moitié de ce qui reste sous le budget (au budget, fermeture)
+        let mut room = self.cfg.input_budget.saturating_sub(self.rx_total) / 2;
         let mut first = true;
         for (rest, slot, epoch) in cands {
             let s = slot as usize;

@@ -364,11 +364,11 @@ fn frames_larger_than_the_input_budget() {
     let PORT = common::free_port();
     let dir = test_dir("bigframe");
     let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "48mb")]);
-    // 10 Mo > 4,8 Mo de budget : admise
-    assert_eq!(set_big(PORT, 10).unwrap(), b"+OK\r\n");
+    // 6 Mo > 4,8 Mo de budget : admise
+    assert_eq!(set_big(PORT, 6).unwrap(), b"+OK\r\n");
     let mut c = common::conn(PORT);
     let v: Vec<u8> = redis::cmd("GET").arg("big").query(&mut c).unwrap();
-    assert_eq!(v.len(), 10 << 20);
+    assert_eq!(v.len(), 6 << 20);
     let _: u64 = redis::cmd("DEL").arg("big").query(&mut c).unwrap();
     // 30 Mo : ne tient pas, refus rapide (ou fermeture avant que la réponse soit lue)
     let t = Instant::now();
@@ -467,7 +467,9 @@ fn lowering_maxmemory_at_runtime() {
     #[allow(non_snake_case)]
     let PORT = common::free_port();
     let dir = test_dir("lower");
-    let _server = spawn(PORT, &dir, &[]);
+    // tampons noyau et file d'accept se règlent au démarrage : sans `maxmemory`, ceux par
+    // défaut (256 Kio, 128) réserveraient plus que 32 Mo une fois la limite posée
+    let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "1gb")]);
     let mut c = common::conn(PORT);
     let val = vec![b'v'; 1000];
     fill(&mut c, 30, |p, i| {

@@ -634,7 +634,7 @@ const IDLE_WORK_MAX: Duration = Duration::from_millis(1);
 /// 128) ; `localhost` = 127.0.0.1 (pas de résolution de noms). `rcvbuf` / `sndbuf` (0 =
 /// noyau) : hérités par chaque socket accepté, posés avant `listen` pour que la fenêtre
 /// annoncée au SYN en tienne compte.
-fn listen(bind: &str, port: u16, rcvbuf: u32, sndbuf: u32) -> Result<OwnedFd> {
+fn listen(bind: &str, port: u16, rcvbuf: u32, sndbuf: u32, backlog: u32) -> Result<OwnedFd> {
     use core::net::{IpAddr, SocketAddr};
     use rustix::net::{AddressFamily, SocketFlags, SocketType};
     let ip: IpAddr = if bind == "localhost" {
@@ -652,7 +652,7 @@ fn listen(bind: &str, port: u16, rcvbuf: u32, sndbuf: u32) -> Result<OwnedFd> {
         sockopt::set_socket_send_buffer_size(&fd, sndbuf as usize)?;
     }
     rustix::net::bind(&fd, &SocketAddr::new(ip, port))?;
-    rustix::net::listen(&fd, 128)?;
+    rustix::net::listen(&fd, backlog as i32)?;
     Ok(fd)
 }
 
@@ -674,6 +674,18 @@ fn replicate_from_env(core: &mut Core) -> Result<()> {
         core.replicate(host.to_string(), port, auth.clone()).map_err(Error::msg)?;
     }
     Ok(())
+}
+
+/// `SO_RCVBUF` / `SO_SNDBUF` par défaut sous `maxmemory` (sans : 256 Kio, `Config`).
+const SOCK_BUF_MAXMEM: u32 = 64 << 10;
+
+/// Troisième valeur de `/proc/sys/net/ipv4/<name>` (taille maximale d'un tampon sous
+/// réglage automatique) ; 32 Mio si illisible (valeur courante des distributions).
+fn tcp_mem_max(name: &str) -> u64 {
+    crate::fs::read(&format!("/proc/sys/net/ipv4/{name}"))
+        .ok()
+        .and_then(|s| core::str::from_utf8(&s).ok()?.split_whitespace().nth(2)?.parse().ok())
+        .unwrap_or(32 << 20)
 }
 
 /// Réglages d'un socket accepté (RUNTIME_ARCH.md §4.1, §4.2).
@@ -1028,14 +1040,12 @@ pub fn main() -> Result<()> {
     }
     if let Some(n) = env("RADIXOX_MAXMEMORY_MIN_CLIENTS").and_then(|v| v.parse::<u32>().ok()) {
         cfg.min_clients = n;
+        cfg.min_clients_auto = false;
     }
-    // Tampons noyau des sockets clients (RUNTIME_ARCH.md §6.2 bis) : bornés par défaut.
-    if let Some(kb) = env("RADIXOX_SOCKET_RCVBUF_KB").and_then(|v| v.parse::<u32>().ok()) {
-        cfg.sock_rcvbuf = kb.saturating_mul(1 << 10);
-    }
-    if let Some(kb) = env("RADIXOX_SOCKET_SNDBUF_KB").and_then(|v| v.parse::<u32>().ok()) {
-        cfg.sock_sndbuf = kb.saturating_mul(1 << 10);
-    }
+    // Tampons noyau des sockets clients (RUNTIME_ARCH.md §6.2 bis) : bornés par défaut,
+    // plus petits sous `maxmemory` (chaque connexion y réserve leur pire cas, §10.6).
+    let sock_kb = |k: &str| env(k).and_then(|v| v.parse::<u32>().ok()).map(|kb| kb.saturating_mul(1 << 10));
+    let (rcv_set, snd_set) = (sock_kb("RADIXOX_SOCKET_RCVBUF_KB"), sock_kb("RADIXOX_SOCKET_SNDBUF_KB"));
     if let Some(mb) = env("RADIXOX_INPUT_BUDGET_MB").and_then(|v| v.parse::<usize>().ok()) {
         cfg.input_budget = if mb == 0 { usize::MAX } else { mb << 20 };
     }
@@ -1076,6 +1086,17 @@ pub fn main() -> Result<()> {
             }
         }
         cfg.maxmemory = max;
+        let dflt = if max > 0 { SOCK_BUF_MAXMEM } else { cfg.sock_rcvbuf };
+        cfg.sock_rcvbuf = rcv_set.unwrap_or(dflt);
+        cfg.sock_sndbuf = snd_set.unwrap_or(dflt);
+        // Plafonds noyau d'un socket pour la réserve : le noyau double la valeur posée ;
+        // sous réglage automatique, le maximum du système.
+        cfg.sock_rcv_cap = if cfg.sock_rcvbuf > 0 { 2 * cfg.sock_rcvbuf as u64 } else { tcp_mem_max("tcp_rmem") };
+        cfg.sock_snd_cap = if cfg.sock_sndbuf > 0 { 2 * cfg.sock_sndbuf as u64 } else { tcp_mem_max("tcp_wmem") };
+        cfg.derive_min_clients();
+        if max > 0 {
+            cfg.backlog = crate::uring::MAXMEM_BACKLOG;
+        }
     }
     // Commandes par tour au plus (RUNTIME_ARCH.md §2.1, §2.3).
     if let Some(n) = env("RADIXOX_BATCH_CMDS").and_then(|v| v.parse::<usize>().ok()) {
@@ -1128,7 +1149,7 @@ pub fn main() -> Result<()> {
         cfg.repl_online_lag = mb.max(1) << 20;
     }
     let aof_on = aof.is_some();
-    let (rcvbuf, sndbuf) = (cfg.sock_rcvbuf, cfg.sock_sndbuf);
+    let (rcvbuf, sndbuf, backlog) = (cfg.sock_rcvbuf, cfg.sock_sndbuf, cfg.backlog);
     let mut core = Core::new(cfg, art);
     core.check_maxmemory().map_err(|e| Error::msg(format!("maxmemory : {e}")))?;
     if let Some((stream, writer)) = aof {
@@ -1136,7 +1157,7 @@ pub fn main() -> Result<()> {
     }
     replicate_from_env(&mut core)?;
     let bufring = BufRing::new(&ring, &mut core)?;
-    let listener = listen(bind, port, rcvbuf, sndbuf).map_err(|e| e.ctx(&addr))?;
+    let listener = listen(bind, port, rcvbuf, sndbuf, backlog).map_err(|e| e.ctx(&addr))?;
     rx_println!("RadixOx RESP Server (io_uring loop) listening on {addr}");
 
     // Avec l'AOF, le flux suffit à l'arrêt : pas de save par défaut.

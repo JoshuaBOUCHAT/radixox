@@ -18,4 +18,4 @@ mod bench;
 
 pub use bufs::Bid;
 pub use conn::Mode;
-pub use core::{Completion, Config, Core, ECANCELED, ENOBUFS, Op, Slot};
+pub use core::{Completion, Config, Core, ECANCELED, ENOBUFS, LISTEN_BACKLOG, MAXMEM_BACKLOG, Op, Slot};
