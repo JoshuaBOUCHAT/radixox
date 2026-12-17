@@ -41,9 +41,44 @@ pub fn over_cap(extra: usize) -> bool {
 
 /// `bytes` de plus peuvent devenir résidents.
 #[inline]
+#[track_caller]
 pub fn charge(bytes: usize) {
     let n = CHARGED.fetch_add(bytes as u64, Relaxed) + bytes as u64;
     PEAK.fetch_max(n, Relaxed);
+    let cap = CAP.load(Relaxed);
+    if n > cap {
+        VIOLATIONS.fetch_add(1, Relaxed);
+        OVER_MAX.fetch_max(n - cap, Relaxed);
+        note_site(core::panic::Location::caller().line(), bytes as u64);
+    }
+}
+
+/// Sites des charges en infraction (ligne de l'appelant, nombre, octets) : diagnostic.
+static SITES: [(AtomicU64, AtomicU64, AtomicU64); 8] = [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; 8];
+
+fn note_site(line: u32, bytes: u64) {
+    for (l, n, b) in &SITES {
+        let cur = l.load(Relaxed);
+        if cur == line as u64 || (cur == 0 && l.compare_exchange(0, line as u64, Relaxed, Relaxed).is_ok()) {
+            n.fetch_add(1, Relaxed);
+            b.fetch_add(bytes, Relaxed);
+            return;
+        }
+    }
+}
+
+/// (ligne, charges, octets) des sites en infraction.
+pub fn violation_sites() -> impl Iterator<Item = (u64, u64, u64)> {
+    SITES.iter().map(|(l, n, b)| (l.load(Relaxed), n.load(Relaxed), b.load(Relaxed))).filter(|s| s.0 != 0)
+}
+
+/// Charges qui ont franchi le plafond, et le plus grand dépassement : doivent rester à zéro
+/// sous `maxmemory` (MEMORY_ARCH.md §10.6).
+static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
+static OVER_MAX: AtomicU64 = AtomicU64::new(0);
+
+pub fn cap_violations() -> (u64, u64) {
+    (VIOLATIONS.load(Relaxed), OVER_MAX.load(Relaxed))
 }
 
 /// `bytes` rendus au système.

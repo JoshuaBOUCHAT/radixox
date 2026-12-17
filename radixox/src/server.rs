@@ -558,6 +558,9 @@ impl Server {
             // FORCE : erreur au client, le serveur continue.
             if let Some((save, force)) = self.core.take_shutdown() {
                 rx_eprintln!("[shutdown] SHUTDOWN reçu : arrêt");
+                for (line, n, b) in radixox_lib::pages::violation_sites() {
+                    rx_eprintln!("[maxmemory] infractions au plafond : ligne {line}, {n} charges, {} Kio", b >> 10);
+                }
                 self.finish_fs()?;
                 let save = save.unwrap_or(self.signals.as_ref().is_some_and(|s| s.save));
                 let e = try_shutdown(&mut self.core, save);

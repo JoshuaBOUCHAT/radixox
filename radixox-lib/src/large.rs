@@ -477,10 +477,62 @@ impl Large {
         Some((a, true))
     }
 
+    /// `MADV_DONTNEED` sur `[s, s + n)` (libre, comptée sale) : rendue au registre.
+    fn give_back(&mut self, s: u32, n: u32) {
+        unsafe { crate::sys::advise((self.base + s as usize * GRANULE) as *mut u8, n as usize * GRANULE, crate::sys::Advice::LinuxDontNeed) };
+        self.released += n as u64;
+        crate::pages::credit(n as usize * GRANULE);
+    }
+
     /// Rend la suite `[s, s + n)` : sale, fusionnée avec ses voisines libres.
     fn free_granules(&mut self, s: u32, n: u32, now: Instant) {
         debug_assert_eq!(self.tag(s), START | n, "suite libérée inconnue");
         self.held -= n as u64;
+        // Fusionner une voisine propre (rendue) dans la suite sale la compterait résidente :
+        // au-delà du plafond du registre (`maxmemory`), la suite libérée est rendue tout de
+        // suite et ne fusionne qu'avec ses voisines propres, rien n'est chargé.
+        let e = s + n;
+        let clean_len = |t: u32| if t & (FREE | DIRTY) == FREE { t & LEN } else { 0 };
+        let lc = if s > 0 { clean_len(self.tag(s - 1)) } else { 0 };
+        let rc = if e < self.top { clean_len(self.tag(e)) } else { 0 };
+        if lc + rc > 0 && crate::pages::over_cap((lc + rc) as usize * GRANULE) {
+            // la suite libérée et ses voisines sales sont rendues, tout fusionne en propre
+            let (mut start, mut len) = (s, n);
+            self.give_back(s, n);
+            if s > 0 && self.tag(s - 1) & FREE != 0 {
+                let t = self.tag(s - 1);
+                let ln = t & LEN;
+                let d = t & DIRTY != 0;
+                self.unlink(s - ln, ln, d);
+                if d {
+                    self.dirty -= ln as u64;
+                    self.give_back(s - ln, ln);
+                }
+                self.set_tag(s - 1, 0);
+                start = s - ln;
+                len += ln;
+            }
+            if e < self.top && self.tag(e) & FREE != 0 {
+                let t = self.tag(e);
+                let rn = t & LEN;
+                let d = t & DIRTY != 0;
+                self.unlink(e, rn, d);
+                if d {
+                    self.dirty -= rn as u64;
+                    self.give_back(e, rn);
+                }
+                self.set_tag(e, 0);
+                len += rn;
+            }
+            if start != s {
+                self.set_tag(s, 0);
+            }
+            if s + n - 1 != start + len - 1 && s + n - 1 != start {
+                self.set_tag(s + n - 1, 0);
+            }
+            self.link(start, len, false);
+            return;
+        }
         self.dirty += n as u64;
         let (mut start, mut len) = (s, n);
         if s > 0 {
@@ -499,7 +551,6 @@ impl Large {
                 len += ln;
             }
         }
-        let e = s + n;
         if e < self.top {
             let t = self.tag(e);
             if t & FREE != 0 {
@@ -1238,6 +1289,63 @@ mod tests {
         assert!(l.charged_bytes() <= tables + (1 << 20), "{} > {tables}", l.charged_bytes());
         drop(l);
         assert_eq!(crate::pages::charged(), c0, "tout rendu à la destruction");
+    }
+
+    /// Plafond du registre posé bas (`maxmemory`) : rendus forcés pendant les allocations
+    /// et les libérations ; aucun objet vivant touché (motif complet vérifié), invariants
+    /// du tas et du registre après chaque étape, et le registre ne dépasse pas le plafond
+    /// tant que le vivant y tient.
+    #[test]
+    fn cap_forces_release_without_touching_live_objects() {
+        let c0 = crate::pages::charged();
+        let mut l = Large::new(8 << 30, Duration::from_secs(3600)).unwrap();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut live: Vec<(*mut u8, usize, u8)> = Vec::new();
+        let mut live_bytes = 0usize;
+        let cap = c0 + (24 << 20);
+        crate::pages::set_cap(cap);
+        let (v0, _) = crate::pages::cap_violations();
+        let mut over = 0u64;
+        for step in 0..6_000 {
+            // le vivant reste sous 12 Mio : la moitié du plafond pour le sale et les tables
+            if live.is_empty() || (rng.below(100) < 55 && live_bytes < 12 << 20) {
+                let size = match rng.below(3) {
+                    0 => HEAP_MIN + rng.below(64 << 10) as usize,
+                    1 => HEAP_MIN + rng.below(512 << 10) as usize,
+                    _ => (1 + rng.below(3) as usize) << 20,
+                };
+                let p = l.alloc(size);
+                assert!(!p.is_null());
+                let b = (step % 251) as u8;
+                unsafe { core::ptr::write_bytes(p, b, size) };
+                live.push((p, size, b));
+                live_bytes += size;
+            } else {
+                let i = rng.below(live.len() as u64) as usize;
+                let (p, size, b) = live.swap_remove(i);
+                let s = unsafe { core::slice::from_raw_parts(p, size) };
+                assert!(s.iter().all(|&x| x == b), "objet vivant altéré, pas {step}");
+                unsafe { l.free(p, size) };
+                live_bytes -= size;
+            }
+            if step % 16 == 0 {
+                l.check();
+                assert_eq!(crate::pages::charged() - c0, l.charged_bytes(), "registre, pas {step}");
+                for &(p, size, b) in &live {
+                    let s = unsafe { core::slice::from_raw_parts(p, size) };
+                    assert!(s.iter().all(|&x| x == b), "objet vivant altéré, pas {step}");
+                }
+            }
+            over = over.max(crate::pages::charged().saturating_sub(cap));
+        }
+        crate::pages::set_cap(0);
+        let (v1, _) = crate::pages::cap_violations();
+        for (p, size, _) in live.drain(..) {
+            unsafe { l.free(p, size) };
+        }
+        l.check();
+        assert_eq!(over, 0, "registre au-delà du plafond de {over} o");
+        assert_eq!(v1, v0, "charges en infraction");
     }
 
     /// Sans objet vivant, tout est rendu : une seule suite propre.
