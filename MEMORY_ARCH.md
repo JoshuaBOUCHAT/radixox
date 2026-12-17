@@ -1089,6 +1089,96 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   `HRANDFIELD` avec compte (réponses d'une seule commande, non bornées) ; les sorties écrites hors tirage (Pub/Sub, service des bloqués,
   jobs).
 
+### 10.7 Éviction par blocs : le GC évinceur (conception, 2026-12-17, à valider)
+
+**Problème** (mesuré le 2026-12-17, 64 Mio pleins, `allkeys-random`, 400 k SET de 200 o
+d'un coup : ~0,5 % de `-OOM`, ~60 sur 9 000 en régime établi). L'admission est stricte
+sur le registre (pages chargées, §10.6). L'éviction choisit des clés dans l'arbre sans
+regarder où sont leurs octets : elle laisse des trous épars (~1,5 % par bloc) qui ne font
+pas descendre le registre. Le GC ne les reprend qu'au-delà de 2 Mio de trous, à grands
+frais (98 % du bloc recopié pour en rendre 2 %). Il ne tourne donc pas sous pression
+d'éviction (`gc_passes:0`), et une écriture tombe de temps en temps sur un registre un
+grain au-dessus de la limite. La save n'y est pour rien. Les essais (donneurs, passe
+pressée dès 64 Kio, admission au grain) sont sur la branche locale `donors-wip`, avec des
+résultats erratiques : abandonnés.
+
+**Principe** (utilisateur) : sous `maxmemory`, on ne choisit plus des clés mais **des
+blocs à libérer**, puis le GC vide ces blocs en **évinçant les valeurs froides** et en
+**déplaçant les chaudes**. Chaque éviction rend des blocs entiers : le registre descend
+vraiment, sans trous à recompacter. C'est le principe des caches à segments (Segcache).
+
+**Deux réserves**, pages déjà chargées, sous `maxmemory` seulement :
+- *réserve de déplacement* : la réserve actuelle du GC (`R`, §16.6). Les valeurs chaudes
+  qu'on garde y vont ;
+- *réserve prête* : des blocs vides, allouables tout de suite par les écritures, comptés
+  comme réutilisables par l'admission (une écriture qui y tombe ne charge rien).
+
+**Déclenchement** : dès que les écritures entament la réserve prête (son premier bloc
+touché), une passe démarre. Elle désigne les blocs à tuer : ceux qui ont le moins de
+vivants d'abord (même gain de 64 Kio par bloc rendu, moins de clés perdues ou déplacées).
+
+**Combien de blocs par passe** (proposition) : une passe parcourt tout l'arbre, quelques ms
+à 64 Mio, ~0,2–0,3 s à 15 M de clés. « 1 à 3 blocs » ne suit qu'une petite base. Il faut
+désigner de quoi recharger la réserve prête **plus** ce que les écritures consommeront
+pendant la passe : débit d'allocation mesuré × durée de la dernière passe. Exemple : à
+15 M de clés, 100 k SET/s de 200 o, 20 Mo/s × 0,25 s = 5 Mo, ~80 blocs.
+
+**La passe, par lots** (utilisateur) : le parcours ne peut pas tout retenir. Il collecte
+les éléments trouvés dans les blocs désignés par lots de `EVICT_BATCH` (128, dans la
+fourchette 100–200 de l'utilisateur), décide pour le lot qui est supprimé et qui est
+déplacé, applique, puis avance. Contraintes du code actuel (`oxidart/src/gc.rs`) :
+- le visiteur du GC reçoit `&mut SharedByte` sans la clé, et n'a pas le droit de toucher la
+  structure de l'arbre (§16.6 : pas de barrière de save). Un lot garde donc, par élément,
+  `(nœud, radix ou valeur propre, pointeur de la valeur, taille, chaleur)` ;
+- **le lot est tranché dans la même tranche** (rien n'est tenu d'une tranche à l'autre :
+  les écritures modifient l'arbre entre deux) ;
+- chaque éviction revalide son élément (nœud occupé, même pointeur de valeur, comme
+  `evict_for_reuse`), reconstruit la clé (`key_to_node`), l'envoie au journal comme `DEL`
+  (AOF, réplicas) et retire l'entrée par le chemin normal (`node_mut`, barrière de save).
+  Une fusion de nœuds peut déplacer une entrée vers un slot déjà parcouru : son bloc reste
+  marqué et n'est pas rendu à cette passe, sans erreur (repris à la suivante).
+
+**Décision dans un lot** (proposition) : la réserve de déplacement doit pouvoir absorber ce
+qu'on garde. Si `L` = vivants des blocs désignés et `R` = réserve de déplacement, il faut
+évincer au moins `L − R` sur la passe ; par lot, la part minimale à évincer est
+`max(0, 1 − R / L)`, les plus froides d'abord.
+- `*-random` : tout le lot est évincé ;
+- `*-lru` / `*-lfu` : les froides selon la politique (`Heat::cold`) sont évincées, puis
+  d'autres, les plus froides du lot, jusqu'à la part minimale ; le reste est déplacé.
+  Approximation acceptée par l'utilisateur : les plus froides **des blocs choisis**, plus
+  les plus froides de toute la base (même compromis que Segcache) ;
+- `volatile-*` : seules les clés à TTL s'évincent (`volatile-ttl` : échéance la plus
+  proche d'abord) ; le reste est déplacé.
+
+**Jamais évincé, toujours déplacé** : chemins de clés (`CompactPath`, une seule sert à
+toutes les clés en dessous), pages de nœuds, morceaux de conteneurs (Hash, Set, ZSet,
+List, valart), espaces internes (racines réservées), valeurs tenues par une save (`rc > 1`)
+et nœuds non réglés par son parcours (`save_settled`). En v1, un conteneur entier n'est
+pas évincé par ce chemin. Un bloc rempli surtout de ces objets coûte cher à tuer : la
+désignation devra le savoir, au moins en le comptant à la passe précédente.
+
+**Admission** : la réserve prête compte comme réutilisable. Une écriture qui ne tient pas
+attend la fin de la passe (≤ `MEM_WAIT_MAX`) et ne déclenche plus d'éviction par clés.
+`-OOM` seulement si les écritures vont plus vite que les passes. Les tranches du GC sont
+enchaînées tant que des écritures attendent (essai `donors-wip` : une passe à une tranche
+par tour durait 126 à 546 ms).
+
+**Ce qui disparaît** sous `maxmemory` avec une politique d'éviction : l'éviction par clés à
+l'admission (`evict_round`) et l'évicteur de fond par clés, remplacés par les passes. Le
+GC ordinaire (trous de DEL, d'expirations, d'écrasements) reste tel quel.
+
+**Questions ouvertes** :
+1. taille de la réserve prête : la RAM prime sur le débit, donc petite (quelques blocs),
+   ajustée au débit d'écriture, plafonnée à une fraction de la limite ;
+2. l'expiration des TTL : elle aussi laisse des trous, à faire passer par le même chemin
+   plus tard ;
+3. le coût du parcours entier à grande échelle : une passe qui rend beaucoup de blocs d'un
+   coup l'amortit, au prix d'une réserve prête plus grande.
+
+**Mesure d'abord** : avant le code, une chronologie sur le scénario à 64 Mio (registre,
+limite, trous, réserves, évictions, passes, toutes les 50 ms) pour comparer `main` et le
+GC évinceur sur les mêmes courbes.
+
 ### 10.3 Déclenchement
 
 - **Deux niveaux** : l'éviction de fond démarre à `maxmemory − réserve − marge` ; la
