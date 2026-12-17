@@ -682,3 +682,102 @@ fn many_small_cut_frames_stay_within_the_input_budget() {
     drop(conns);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sous `maxmemory`, HGETALL / HKEYS / HVALS / SMEMBERS / ZRANGE / LRANGE d'une grande
+/// collection partent en flux (MEMORY_ARCH.md §10.6) : réponses complètes et exactes, dans
+/// l'ordre du pipeline, et sortie tenue sous la réserve de la connexion.
+#[test]
+fn big_collections_are_streamed_whole() {
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("streamwhole");
+    let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = common::conn(PORT);
+    let n = 20_000usize;
+    let val = |i: usize| format!("{i:08}{}", "v".repeat(40));
+    fill(&mut c, n / 1000, |p, i| {
+        p.cmd("HSET").arg("h").arg(format!("f{i:07}")).arg(val(i));
+        p.cmd("SADD").arg("s").arg(format!("m{i:07}"));
+        p.cmd("ZADD").arg("z").arg(i).arg(format!("m{i:07}"));
+        p.cmd("RPUSH").arg("l").arg(val(i));
+    });
+    let mut p = redis::pipe();
+    p.cmd("HGETALL").arg("h").cmd("HKEYS").arg("h").cmd("HVALS").arg("h").cmd("SMEMBERS").arg("s");
+    p.cmd("ZRANGE").arg("z").arg(0).arg(-1).arg("WITHSCORES").cmd("LRANGE").arg("l").arg(0).arg(-1).cmd("PING");
+    #[allow(clippy::type_complexity)]
+    let (all, keys, vals, members, z, l, pong): (
+        HashMap<String, String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<(String, f64)>,
+        Vec<String>,
+        String,
+    ) = p.query(&mut c).unwrap();
+    assert_eq!(all.len(), n);
+    assert!((0..n).all(|i| all[&format!("f{i:07}")] == val(i)));
+    let mut keys = keys;
+    keys.sort();
+    assert_eq!(keys, (0..n).map(|i| format!("f{i:07}")).collect::<Vec<_>>());
+    let mut vals = vals;
+    vals.sort();
+    assert_eq!(vals, (0..n).map(val).collect::<Vec<_>>());
+    let mut members = members;
+    members.sort();
+    assert_eq!(members, (0..n).map(|i| format!("m{i:07}")).collect::<Vec<_>>());
+    assert!(z.iter().enumerate().all(|(i, (m, s))| *m == format!("m{i:07}") && *s == i as f64));
+    assert_eq!(l, (0..n).map(val).collect::<Vec<_>>());
+    assert_eq!(pong, "PONG");
+    let m = info(&mut c);
+    assert!(num(&m, "output_reserved") <= num(&m, "output_reserve_unit"));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Flux arrêté (le client ne lit pas) pendant que la collection est supprimée : l'en-tête
+/// est parti, le reste est complété par des nil.
+#[test]
+fn a_stream_cut_short_is_padded_with_nils() {
+    use std::io::{Read, Write};
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("streampad");
+    let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = common::conn(PORT);
+    let n = 20_000usize;
+    let val = "v".repeat(100);
+    fill(&mut c, n / 1000, |p, i| {
+        p.cmd("HSET").arg("h").arg(format!("f{i:07}")).arg(&val);
+    });
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    s.write_all(b"*2\r\n$7\r\nHGETALL\r\n$1\r\nh\r\n").unwrap();
+    // ~2,5 Mo de réponse : le flux s'arrête sur le plafond de sortie (64 Kio) et les
+    // tampons noyau, la clé disparaît entre-temps
+    std::thread::sleep(Duration::from_millis(200));
+    let _: i64 = redis::cmd("DEL").arg("h").query(&mut c).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let tail = "$-1\r\n";
+    loop {
+        let k = s.read(&mut buf).unwrap();
+        assert!(k > 0, "fermée avant la fin");
+        got.extend_from_slice(&buf[..k]);
+        // fin : 2n éléments lus
+        let text = String::from_utf8_lossy(&got);
+        let elems = text.matches("\r\n$").count() + text.starts_with('$') as usize;
+        if text.starts_with(&format!("*{}\r\n", 2 * n)) && elems >= 2 * n && got.ends_with(b"\r\n") {
+            let nils = text.matches(tail).count();
+            let full = text.matches(val.as_str()).count();
+            assert!(nils > 0, "la suppression doit couper le flux");
+            assert!(full > 0, "le début doit être parti");
+            assert_eq!(nils + 2 * full, 2 * n, "{nils} nil, {full} paires");
+            break;
+        }
+    }
+    // la connexion reste utilisable
+    s.write_all(b"PING\r\n").unwrap();
+    let k = s.read(&mut buf).unwrap();
+    assert_eq!(&buf[..k], b"+PONG\r\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

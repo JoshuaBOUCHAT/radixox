@@ -59,7 +59,18 @@ use string::{
 static DEFERRED: Mono<Cell<Option<Box<jobs::RangeJob>>>> = Mono::new(Cell::new(None));
 
 pub(crate) fn defer(job: jobs::RangeJob) {
+    let job = if strict() { job.into_stream() } else { job };
     DEFERRED.set(Some(Box::new(job)));
+}
+
+/// Lecture de collection à passer en flux (sous `maxmemory`, au-delà de
+/// [`jobs::STREAM_MIN`] éléments) : job laissé au cœur, rien écrit. `true` : déférée.
+pub(crate) fn defer_stream(n: usize, job: impl FnOnce() -> jobs::RangeJob) -> bool {
+    if !strict() || n < jobs::STREAM_MIN {
+        return false;
+    }
+    DEFERRED.set(Some(Box::new(job())));
+    true
 }
 
 /// Job laissé par la dernière commande exécutée (LRANGE, ZRANGE et variantes).
@@ -77,9 +88,18 @@ pub const BIG_REPLY: usize = 1 << 20;
 pub const BIG_REPLY_MAXMEM: usize = 16 << 10;
 static BIG_REPLY_MIN: Mono<Cell<usize>> = Mono::new(Cell::new(BIG_REPLY));
 
-/// Seuil des grandes valeurs envoyées sans copie ([`BIG_REPLY`] ou [`BIG_REPLY_MAXMEM`]).
-pub fn set_big_reply(n: usize) {
-    BIG_REPLY_MIN.set(n);
+static STRICT: Mono<Cell<bool>> = Mono::new(Cell::new(false));
+
+/// Sortie stricte (`maxmemory` posé, MEMORY_ARCH.md §10.6) : grandes valeurs sans copie
+/// dès [`BIG_REPLY_MAXMEM`], lectures de collections en flux.
+pub fn set_strict(on: bool) {
+    STRICT.set(on);
+    BIG_REPLY_MIN.set(if on { BIG_REPLY_MAXMEM } else { BIG_REPLY });
+}
+
+#[inline(always)]
+pub fn strict() -> bool {
+    STRICT.get()
 }
 
 #[inline(always)]

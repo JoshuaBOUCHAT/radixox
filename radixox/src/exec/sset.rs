@@ -48,6 +48,11 @@ pub fn cmd_scard(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_smembers(art: &mut OxidArt, key: &[u8]) -> Frame {
+    if let Ok(n) = art.cmd_scard(key)
+        && super::defer_stream(n as usize, || super::jobs::RangeJob::set_stream(key, n as usize))
+    {
+        return Frame::Null;
+    }
     match art.cmd_smembers(key) {
         Ok(members) => Frame::Array(members.into_iter().map(Frame::BulkString).collect()),
         Err(redis_type) => Frame::Error(format!(

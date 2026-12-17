@@ -160,7 +160,12 @@ the server, 3 alternated runs, 2026-10-29):
   no second process and no doubled pages (Valkey 9.2 has an opt-in equivalent, compared in
   [Snapshots and restart](#snapshots-and-restart)).
 - **A strict `maxmemory`**: the limit covers the whole process (network buffers, AOF,
-  replication backlog, allocator), and an `-OOM` comes before the memory is used, not after.
+  replication backlog, allocator, and the kernel's socket buffers, reserved at their worst
+  case), and an `-OOM` comes before the memory is used, not after. Under `maxmemory`, each
+  connection producing replies reserves its share of the output budget first, a client that
+  stops reading is closed when others wait, and replies over 256 elements (`HGETALL`,
+  `HKEYS`, `HVALS`, `SMEMBERS`, `LRANGE`, `ZRANGE` and variants) are streamed in slices:
+  not atomic, and an element removed meanwhile comes back as a nil.
 - **Binary-safe ordered keys**, compared like `memcmp`.
 - **A real bitset type**: `SETBIT` / `GETBIT` / `BITCOUNT` / `BITPOS` with Redis's bit
   numbering and answers, but on a type of its own (`TYPE` says `bitset`, `GET` is a

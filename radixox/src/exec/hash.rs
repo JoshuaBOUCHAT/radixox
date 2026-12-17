@@ -52,7 +52,11 @@ pub fn hgetall_reply(art: &mut OxidArt, key: &[u8], keys: bool, vals: bool, out:
         Err(_) => out.extend_from_slice(WRONGTYPE),
         Ok(None) => out.extend_from_slice(b"*0\r\n"),
         Ok(Some(h)) => {
-            encode_array_len(out, h.len() as usize * (keys as usize + vals as usize));
+            let n = h.len() as usize * (keys as usize + vals as usize);
+            if super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, keys, vals, n)) {
+                return;
+            }
+            encode_array_len(out, n);
             h.for_each(|k, v| {
                 if keys {
                     encode_bulk(out, k);
@@ -86,6 +90,12 @@ pub fn cmd_hget(art: &mut OxidArt, key: &[u8], field: &[u8]) -> Frame {
 }
 
 pub fn cmd_hgetall(art: &mut OxidArt, key: &[u8]) -> Frame {
+    if let Ok(n) = art.cmd_hlen(key)
+        && let n = n as usize * (true as usize + true as usize)
+        && super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, true, true, n))
+    {
+        return Frame::Null;
+    }
     match art.cmd_hgetall(key) {
         Ok(fields) => Frame::Array(fields.into_iter().map(Frame::BulkString).collect()),
         Err(_) => {
@@ -122,6 +132,12 @@ pub fn cmd_hlen(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_hkeys(art: &mut OxidArt, key: &[u8]) -> Frame {
+    if let Ok(n) = art.cmd_hlen(key)
+        && let n = n as usize * (true as usize + false as usize)
+        && super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, true, false, n))
+    {
+        return Frame::Null;
+    }
     match art.cmd_hkeys(key) {
         Ok(keys) => Frame::Array(keys.into_iter().map(Frame::BulkString).collect()),
         Err(_) => {
@@ -131,6 +147,12 @@ pub fn cmd_hkeys(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_hvals(art: &mut OxidArt, key: &[u8]) -> Frame {
+    if let Ok(n) = art.cmd_hlen(key)
+        && let n = n as usize * (false as usize + true as usize)
+        && super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, false, true, n))
+    {
+        return Frame::Null;
+    }
     match art.cmd_hvals(key) {
         Ok(vals) => Frame::Array(vals.into_iter().map(Frame::BulkString).collect()),
         Err(_) => {

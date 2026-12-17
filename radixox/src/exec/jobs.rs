@@ -140,6 +140,12 @@ impl KeysJob {
 
 /// Au-delà, LRANGE / ZRANGE (et variantes) répondent par tranches (job).
 pub const RANGE_JOB_MIN: usize = 8192;
+/// Seuil des plages par tranches : [`STREAM_MIN`] sous `maxmemory` (en flux), sinon
+/// [`RANGE_JOB_MIN`].
+pub fn range_job_min() -> usize {
+    if super::strict() { STREAM_MIN } else { RANGE_JOB_MIN }
+}
+
 /// Éléments écrits par tranche d'une lecture de plage.
 pub const RANGE_BUDGET: usize = 2048;
 
@@ -150,6 +156,7 @@ pub const RANGE_BUDGET: usize = 2048;
 /// parcours, comme KEYS.
 pub struct RangeJob {
     key: SharedByte,
+    kind: Kind,
     zset: bool,
     rev: bool,
     with_scores: bool,
@@ -159,9 +166,149 @@ pub struct RangeJob {
     left: usize,
     out: BigBuf,
     count: usize,
+    /// En flux (sous `maxmemory`, MEMORY_ARCH.md §10.6) : `*total` part d'abord, les
+    /// éléments suivent tranche par tranche dans la sortie de la connexion, bornée par sa
+    /// réserve ; ce qui a disparu entre deux tranches est complété par des nil.
+    stream: Option<Stream>,
 }
 
+/// Collection lue par un [`RangeJob`].
+#[derive(Clone, Copy)]
+enum Kind {
+    Range,
+    Hash { keys: bool, vals: bool },
+    Set,
+}
+
+struct Stream {
+    /// Éléments annoncés par l'en-tête.
+    total: usize,
+    started: bool,
+    /// Hash et Set : reprise strictement après (clé d'ordre, membre) ; `None` au départ.
+    from: Option<(u64, Vec<u8>)>,
+}
+
+/// Éléments lus par pas d'une tranche en flux : le pas déborde la sortie d'au plus 16
+/// éléments.
+const STREAM_STEP: usize = 16;
+/// Sous `maxmemory`, au-delà de ce nombre d'éléments une lecture de collection part en flux.
+pub const STREAM_MIN: usize = 256;
+
 impl RangeJob {
+    /// HGETALL / HKEYS / HVALS en flux de `total` éléments.
+    pub fn hash_stream(key: &[u8], keys: bool, vals: bool, total: usize) -> Self {
+        let mut j = Self::new(key, false, false, false, 0, 0);
+        j.kind = Kind::Hash { keys, vals };
+        j.stream = Some(Stream { total, started: false, from: None });
+        j
+    }
+
+    /// SMEMBERS en flux de `total` membres.
+    pub fn set_stream(key: &[u8], total: usize) -> Self {
+        let mut j = Self::new(key, false, false, false, 0, 0);
+        j.kind = Kind::Set;
+        j.stream = Some(Stream { total, started: false, from: None });
+        j
+    }
+
+    /// Plage (LRANGE, ZRANGE) passée en flux.
+    pub fn into_stream(mut self) -> Self {
+        let per = if self.zset && self.with_scores { 2 } else { 1 };
+        self.stream = Some(Stream { total: self.left * per, started: false, from: None });
+        self.out = BigBuf::new();
+        self
+    }
+
+    pub fn started(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.started)
+    }
+
+    pub fn is_stream(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Une tranche en flux, écrite dans `out` jusqu'à `max` octets ; `Done` : la réponse
+    /// est complète (en-tête, éléments, nil de complément).
+    pub fn step_stream(&mut self, art: &mut OxidArt, out: &mut Vec<u8>, max: usize) -> Step {
+        use radixox_lib::shared_frame::encode_bulk;
+        let st = self.stream.as_mut().expect("flux");
+        if !st.started {
+            st.started = true;
+            encode_array_len(out, st.total);
+        }
+        let mut done = false;
+        while !done && out.len() < max && self.count < st.total {
+            let room = st.total - self.count;
+            let count = &mut self.count;
+            let mut emit = |b: &[u8]| {
+                if *count < st.total {
+                    encode_bulk(out, b);
+                    *count += 1;
+                }
+            };
+            match self.kind {
+                Kind::Range => {
+                    let n = self.left.min(STREAM_STEP);
+                    let got = if self.zset {
+                        art.zrange_part(&self.key, self.next, n, self.rev, self.with_scores, &mut emit)
+                    } else {
+                        art.lrange_part(&self.key, self.next as u32, n as u32, &mut emit) as usize
+                    };
+                    self.left -= got;
+                    self.next = if self.rev { self.next.wrapping_sub(got) } else { self.next + got };
+                    done = got < n || self.left == 0;
+                }
+                Kind::Hash { keys, vals } => {
+                    let from = st.from.as_ref().map(|(k, m)| (*k, m.as_slice()));
+                    let n = STREAM_STEP.min(room);
+                    match art.hscan_page(&self.key, from, n, n, |_| true) {
+                        Ok((page, last)) => {
+                            for (f, v) in &page {
+                                if keys {
+                                    emit(f.as_slice());
+                                }
+                                if vals {
+                                    emit(v.as_slice());
+                                }
+                            }
+                            done = last.is_none();
+                            st.from = last;
+                        }
+                        Err(_) => done = true,
+                    }
+                }
+                Kind::Set => {
+                    let from = st.from.as_ref().map(|(k, m)| (*k, m.as_slice()));
+                    let n = STREAM_STEP.min(room);
+                    match art.sscan_page(&self.key, from, n, n, |_| true) {
+                        Ok((page, last)) => {
+                            for m in &page {
+                                emit(m.as_slice());
+                            }
+                            done = last.is_none();
+                            st.from = last;
+                        }
+                        Err(_) => done = true,
+                    }
+                }
+            }
+        }
+        if done || self.count >= st.total {
+            // la collection a rétréci : nil à la place de ce qui a disparu
+            while self.count < st.total && out.len() < max {
+                out.extend_from_slice(b"$-1\r\n");
+                self.count += 1;
+            }
+            if self.count >= st.total {
+                return Step::Done;
+            }
+            // reste des nil seulement : rien de plus à lire
+            self.kind = Kind::Range;
+            self.left = 0;
+        }
+        Step::More
+    }
+
     /// LRANGE des rangs `[a, b]`.
     pub fn list(key: &[u8], a: u32, b: u32) -> Self {
         Self::new(key, false, false, false, a as usize, (b - a + 1) as usize)
@@ -176,7 +323,18 @@ impl RangeJob {
         let mut out = BigBuf::new();
         out.extend_from_slice(&[0; HEADER_ROOM]);
         // externe : vit hors de l'arbre le temps du job (MEMORY_ARCH.md §16.9)
-        Self { key: SharedByte::from_slice_external(key), zset, rev, with_scores, next, left, out, count: 0 }
+        Self {
+            key: SharedByte::from_slice_external(key),
+            kind: Kind::Range,
+            zset,
+            rev,
+            with_scores,
+            next,
+            left,
+            out,
+            count: 0,
+            stream: None,
+        }
     }
 
     pub fn step(&mut self, art: &mut OxidArt, budget: usize) -> Step {

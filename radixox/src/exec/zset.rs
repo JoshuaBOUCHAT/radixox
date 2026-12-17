@@ -43,7 +43,7 @@ pub fn cmd_zrange(
         Err(t) => return wrongtype(t),
     };
     // grande plage : par tranches (le cœur parque la connexion)
-    if hi - lo >= super::jobs::RANGE_JOB_MIN {
+    if hi - lo >= super::jobs::range_job_min() {
         super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
         return Frame::Null;
     }
@@ -71,7 +71,7 @@ pub fn zrange_reply(
         Ok(None) => return encode_array_len(out, 0),
         Err(t) => return extend_encode(out, &wrongtype(t)),
     };
-    if hi - lo >= super::jobs::RANGE_JOB_MIN {
+    if hi - lo >= super::jobs::range_job_min() {
         super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
         return;
     }

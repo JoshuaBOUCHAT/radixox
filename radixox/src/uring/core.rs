@@ -880,6 +880,8 @@ pub struct Core {
     out_res_waits: core::cell::Cell<u64>,
     /// `out_res_waits` au dernier relevé.
     out_waits_seen: u64,
+    /// Lectures en flux arrêtées par le plafond de sortie ou faute de réserve.
+    stream_wait: Vec<(Slot, u32, ConnJob)>,
     /// Recv arrêtés faute de tampon, réarmés quand un tampon revient.
     starved: Vec<Slot>,
     jobs: alloc::collections::VecDeque<FlushJob>,
@@ -952,7 +954,7 @@ pub struct Core {
 impl Core {
     pub fn new(cfg: Config, art: OxidArt) -> Self {
         crate::exec::jobs::set_keys_limit(cfg.client_output_limit);
-        crate::exec::set_big_reply(if cfg.maxmemory > 0 { crate::exec::BIG_REPLY_MAXMEM } else { crate::exec::BIG_REPLY });
+        crate::exec::set_strict(cfg.maxmemory > 0);
         let n = cfg.max_conn as usize;
         let now = Instant::now();
         let mut timers = BinaryHeap::new();
@@ -988,6 +990,7 @@ impl Core {
             out_reserved: 0,
             out_res_waits: core::cell::Cell::new(0),
             out_waits_seen: 0,
+            stream_wait: Vec::new(),
             starved: Vec::new(),
             jobs: Default::default(),
             conn_jobs: Default::default(),
@@ -2365,7 +2368,7 @@ impl Core {
             (self.cfg.input_budget, self.cfg.output_budget) = (b, b);
         }
         self.cfg.derive_min_clients();
-        crate::exec::set_big_reply(if bytes > 0 { crate::exec::BIG_REPLY_MAXMEM } else { crate::exec::BIG_REPLY });
+        crate::exec::set_strict(bytes > 0);
     }
 
     /// `maxmemory` à `max` laisse de la place aux données une fois les budgets d'entrée et
@@ -2527,6 +2530,9 @@ impl Core {
     /// Rend la réserve de sortie quand plus rien n'attend ni n'est en vol.
     fn release_out(&mut self, slot: Slot) {
         let now = self.now;
+        if !self.stream_wait.is_empty() {
+            self.stream_kick();
+        }
         let o = &mut self.outs[slot as usize];
         o.out_progress = now;
         if o.out_res > 0 && o.pending_out() == 0 && !o.send_in_flight() {
@@ -2600,6 +2606,7 @@ impl Core {
         }
         self.out_over = total > self.cfg.output_budget;
         self.out_stalled_check();
+        self.stream_kick();
         let st = &mut self.out_stats;
         (st.total, st.max, st.input) = (total, max, input);
         st.paused = if self.out_over { with_out } else { 0 };
@@ -3467,12 +3474,71 @@ impl Core {
 
     fn conn_job_step(&mut self) -> bool {
         let Some((slot, epoch, mut job)) = self.conn_jobs.pop_front() else { return false };
+        if let ConnJob::Range(r) = &mut job
+            && r.is_stream()
+        {
+            self.stream_step(slot, epoch, job);
+            return true;
+        }
         if job.step(&mut self.art, self.cfg.job_budget) == Step::More {
             self.conn_jobs.push_back((slot, epoch, job));
         } else {
             self.unpark(slot, epoch, job);
         }
         true
+    }
+
+    /// Tranche d'une lecture en flux (MEMORY_ARCH.md §10.6) : seulement si la sortie de la
+    /// connexion est sous son plafond et qu'elle tient (ou obtient) sa réserve ; sinon le
+    /// job attend dans `stream_wait`, relancé par la fin d'un envoi ou le relevé.
+    fn stream_step(&mut self, slot: Slot, epoch: u32, job: ConnJob) {
+        let s = slot as usize;
+        let o = &self.outs[s];
+        if o.epoch != epoch || !o.job_pending || !matches!(o.mode, Mode::Normal | Mode::Closing) {
+            return;
+        }
+        let cap = self.cfg.out_backpressure;
+        if o.pending_out() >= cap || !self.out_res_free(slot) {
+            self.stream_wait.push((slot, epoch, job));
+            return;
+        }
+        self.reserve_out(slot);
+        let ConnJob::Range(mut r) = job else { unreachable!() };
+        let first = self.outs[s].out.is_empty() && !r.started();
+        let start = self.outs[s].out_pos();
+        let step = r.step_stream(&mut self.art, &mut self.outs[s].out, cap);
+        if first {
+            // `appendfsync always` : rien de la réponse ne part avant le fsync qui couvre ce
+            // qu'elle a pu lire (comme `unpark`)
+            if let (Some(durable), Some(j)) = (self.aof.as_ref().and_then(|w| w.release_upto()), &self.journal)
+                && j.end_mark() > durable
+            {
+                let o = &mut self.outs[s];
+                o.holds.push_back((start, j.end_mark()));
+                if o.holds.len() == 1 {
+                    self.held.push(slot);
+                }
+            }
+        }
+        let o = &mut self.outs[s];
+        if !o.dirty {
+            o.dirty = true;
+            self.dirty.push(slot);
+        }
+        if step == Step::Done {
+            self.unpark(slot, epoch, ConnJob::Range(r));
+        } else {
+            self.conn_jobs.push_back((slot, epoch, ConnJob::Range(r)));
+        }
+    }
+
+    /// Relance les lectures en flux en attente (un envoi a fini, relevé).
+    fn stream_kick(&mut self) {
+        if !self.stream_wait.is_empty() {
+            for w in self.stream_wait.drain(..) {
+                self.conn_jobs.push_back(w);
+            }
+        }
     }
 
     fn free_step(&mut self) -> bool {
@@ -3513,6 +3579,7 @@ impl Core {
             (Some(durable), Some(j)) => Some(j.end_mark()).filter(|&mark| mark > durable),
             _ => None,
         };
+        let hold = hold.filter(|_| !matches!(&job, ConnJob::Range(r) if r.is_stream()));
         match job {
             // Grosse réponse partie de son tampon, sans copie dans `out` : segment
             // de la file, à sa place dans le flux.
@@ -3520,6 +3587,8 @@ impl Core {
                 let (b, at) = keys.into_response();
                 o.push_seg(Seg::Big(b, at));
             }
+            // en flux : déjà écrite tranche par tranche, hold compris
+            ConnJob::Range(r) if r.is_stream() => {}
             ConnJob::Range(r) => {
                 let (b, at) = r.into_response();
                 o.push_seg(Seg::Big(b, at));

@@ -49,7 +49,7 @@ pub fn cmd_llen(art: &mut OxidArt, key: &[u8]) -> Frame {
 pub fn cmd_lrange(art: &mut OxidArt, key: &[u8], start: i64, stop: i64) -> Frame {
     // grande plage : par tranches (le cœur parque la connexion)
     if let Ok(Some((a, b))) = art.lrange_span(key, start, stop)
-        && (b - a) as usize >= super::jobs::RANGE_JOB_MIN
+        && (b - a) as usize >= super::jobs::range_job_min()
     {
         super::defer(super::jobs::RangeJob::list(key, a, b));
         return Frame::Null;

@@ -618,7 +618,10 @@ impl Exec<'_> {
             self.persist.note_writes(weight);
         }
         let plan = self.journal.is_some().then(|| (journal::plan(&cmd), o.out.len()));
-        let range = matches!(cmd, Cmd::LRange { .. } | Cmd::ZRange { .. });
+        let range = matches!(
+            cmd,
+            Cmd::LRange { .. } | Cmd::ZRange { .. } | Cmd::HGetAll(_) | Cmd::HKeys(_) | Cmd::HVals(_) | Cmd::SMembers(_)
+        );
         let before = o.out.len();
         let ((), tail) = crate::exec::with_big_tail(|| {
             let touch = amac.touch(k);
@@ -682,7 +685,10 @@ impl Exec<'_> {
             }
             _ => None,
         };
-        let range = matches!(cmd, Cmd::LRange { .. } | Cmd::ZRange { .. });
+        let range = matches!(
+            cmd,
+            Cmd::LRange { .. } | Cmd::ZRange { .. } | Cmd::HGetAll(_) | Cmd::HKeys(_) | Cmd::HVals(_) | Cmd::SMembers(_)
+        );
         let before = o.out.len();
         let (mut after, tail) = if let Some((_, _, vals)) = &hand_off {
             // longueur après le push, avant le service (comme Redis)
