@@ -200,6 +200,10 @@ pub(crate) struct DumpReader<R> {
     zsets: HashMap<u32, ZSet>,
     lists: HashMap<u32, VecDeque<SharedByte>>,
     key: Vec<u8>,
+    /// v5 : section principale lue, la suite est la section de correctifs.
+    pub(crate) main_done: bool,
+    /// Marqueur de fin lu, pied vérifié.
+    pub(crate) done: bool,
 }
 
 impl<R: Source> DumpReader<R> {
@@ -221,12 +225,14 @@ impl<R: Source> DumpReader<R> {
             zsets: HashMap::new(),
             lists: HashMap::new(),
             key: Vec::new(),
+            main_done: false,
+            done: false,
         };
         if rd.fixed(4)? != format::MAGIC {
             return Err(DumpError("magic invalide").into());
         }
         rd.version = rd.byte()?;
-        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION) {
+        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION) {
             return Err(DumpError("version inconnue").into());
         }
         if rd.byte()? != format::TTL_UNIT_SECONDS {
@@ -360,12 +366,21 @@ impl<R: Source> DumpReader<R> {
         Ok(SharedByte::from_slice(self.fixed(n)?))
     }
 
-    /// Enregistrement suivant (`None` au marqueur de fin ; le pied éventuel
-    /// et la fin de la source sont vérifiés). Met à jour [`key`](Self::key).
+    /// Enregistrement suivant (`None` au marqueur de fin d'une section ; après la
+    /// dernière, le pied éventuel et la fin de la source sont vérifiés et `done` est
+    /// posé). Met à jour [`key`](Self::key).
     pub(crate) fn next_head(&mut self) -> Result<Option<Head>, LoadError> {
+        if self.done {
+            return Ok(None);
+        }
         let tag = self.byte()?;
         if tag == format::T_END {
+            if self.version >= format::VERSION && !self.main_done {
+                self.main_done = true;
+                return Ok(None);
+            }
             self.finish()?;
+            self.done = true;
             return Ok(None);
         }
         let lcp = self.varint()? as usize;
@@ -501,7 +516,7 @@ impl<R: Source> DumpReader<R> {
     }
 
     fn list(&mut self) -> Result<VecDeque<SharedByte>, LoadError> {
-        if self.version >= format::VERSION {
+        if self.version >= format::VERSION_4 {
             // v4 : en ligne, dans l'ordre
             let n = self.varint()?;
             return (0..n).map(|_| self.bytes()).collect::<Result<_, _>>();
@@ -780,6 +795,28 @@ impl OxidArt {
         }
         self.hint_containers(root_idx);
         self.key_count += stats.keys as usize;
+        // v5 : correctifs (clés réglées pendant la save), insérés un par un ; aucun
+        // n'existe déjà (sections disjointes)
+        while let Some(head) = rd.next_head()? {
+            let exp = match head.ttl {
+                Some(ttl) => {
+                    let exp = rd.t0.saturating_add(ttl);
+                    if exp < now {
+                        let v = rd.value(head.ty)?;
+                        value_terms(&mut skipped, rd.key(), Some(exp), &v);
+                        stats.expired += 1;
+                        continue;
+                    }
+                    Some(exp)
+                }
+                None => None,
+            };
+            let val = rd.raw_value(head.ty)?;
+            if !self.set_raw(rd.key(), val, exp, Some(false)) {
+                return Err(DumpError("clé en double").into());
+            }
+            stats.keys += 1;
+        }
         stats.t0 = rd.t0;
         stats.pos = rd.jpos;
         // Condensé (DURABILITY_DESIGN.md §6.4) : parcours de l'arbre construit,

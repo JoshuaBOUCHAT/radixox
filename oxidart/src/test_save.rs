@@ -623,35 +623,36 @@ fn reload_compressed_file() {
     }
 }
 
-/// Fin de save : les feuilles des images (une copie de valeur chacune) ne sont
-/// pas libérées d'un bloc par `end_save` mais mises de côté et libérées par
-/// tranches dans `drain_deferred` (pic de ~9 ms sur 1 M clés sinon).
+/// Save sans COW : des clés écrasées avant le passage du parcours ont leur valeur T0
+/// écrite dans les correctifs au vidage de leur nœud (aucune image, aucune valeur
+/// retenue) ; une grande chaîne est clonée et écrite à la fin ; le dump relu est T0.
 #[test]
-fn image_leaves_are_freed_by_slices() {
+fn overwritten_before_walk_go_to_patches() {
     let mut art = OxidArt::new();
     for i in 0..2000 {
         art.set(sb(&format!("k:{i:04}")), Value::from_str("v"));
     }
+    let big = "x".repeat(crate::save::COW_INLINE_MAX + 1);
+    art.set(sb("k:big"), Value::String(sb(&big)));
     let expect = expected(&art);
     let mut out = Vec::new();
     let mut cur = art.save_start(&mut out);
-    // Écrasées avant le parcours : leurs nœuds sont capturés avec leurs feuilles.
     for i in 0..2000 {
         art.set(sb(&format!("k:{i:04}")), Value::from_str("w"));
     }
+    art.set(sb("k:big"), Value::from_str("petit"));
+    let st = art.save.stats;
+    assert!(st.leaves >= 2000, "clés T0 dans les correctifs : {}", st.leaves);
+    assert_eq!(st.heavy, 1, "grande chaîne gardée pour la fin");
+    assert!(st.captures > 0 && st.captures < 2000, "un vidage par nœud : {}", st.captures);
     while !art.save_step(&mut cur, &mut out, 64) {}
     drop(cur);
-    art.end_save();
-    let pending = art.save.leftover.len();
-    assert!(pending > 1000, "feuilles mises de côté : {pending}");
-    let mut slices = 0;
-    while !art.drain_deferred(100) {
-        slices += 1;
-    }
-    assert!(slices >= pending / 100 - 1, "libérées par tranches ({slices})");
-    assert!(art.save.leftover.is_empty());
+    art.finish_save();
     assert_eq!(decoded(&out), expect, "vue T0 intacte");
     assert_eq!(art.get(b"k:0007"), Some(Value::from_str("w")));
+    let (back, stats) = reload(&out, 1);
+    assert_eq!(stats.keys as usize, expect.len());
+    assert_eq!(expected(&back), expect, "rechargé = T0");
 }
 
 // ─── Condensé du contenu (DURABILITY_DESIGN.md §6.4, test 3) ─────────────────
@@ -669,6 +670,7 @@ fn save_digest_is_the_t0_state_under_mutations() {
             random_op(&mut art, &mut rng);
         }
         let want = art.content_digest(art.now);
+        let t0_state = expected(&art);
         let mut ops = Rng(rng.next() | 1);
         let mut out = Vec::new();
         let mut cur = art.save_start(&mut out);
@@ -680,6 +682,7 @@ fn save_digest_is_the_t0_state_under_mutations() {
         let got = cur.digest();
         drop(cur);
         art.finish_save();
+        assert_eq!(decoded(&out), t0_state, "contenu, round {round}");
         assert_eq!(got, want, "round {round}");
     }
 }
@@ -755,7 +758,9 @@ fn reload_reads_version_1() {
     const AFTER_SEED: usize = 4 + 1 + 1 + 8 + 8;
     let mut v1 = v2[..AFTER_SEED].to_vec();
     v1[4] = format::VERSION_1;
-    v1.extend_from_slice(&v2[AFTER_SEED + 36..]);
+    // v5 : section de correctifs (vide ici) et son marqueur de fin, absents avant
+    assert_eq!(v2[v2.len() - 2..], [format::T_END, format::T_END]);
+    v1.extend_from_slice(&v2[AFTER_SEED + 36..v2.len() - 1]);
     let mut file = v1.clone();
     file.extend_from_slice(&crc32fast::hash(&v1).to_le_bytes());
     file.extend_from_slice(&format::FOOTER_MAGIC);
@@ -1299,5 +1304,95 @@ fn reload_large_zset_streamed_frees_handles_on_error() {
         assert!(b.load_dump(&buf[..cut]).is_err(), "coupure {cut}");
         drop(b);
         assert_eq!(radixox_lib::handle::stats().0, live, "poignées perdues, coupure {cut}");
+    }
+}
+
+/// Fusions et découpes de nœuds pendant la save, devant le parcours : un nœud absorbé
+/// par son parent (dernier frère supprimé) est vidé alors que son ancien parent est déjà
+/// libéré ; une découpe déplace des feuilles intactes. Le dump reste T0 et se recharge.
+#[test]
+fn merges_and_splits_ahead_of_walk_keep_t0() {
+    let mut art = OxidArt::new();
+    for p in ["pre:aa", "pre:ab", "pre:b", "zz:aa", "zz:ab"] {
+        for i in 0..3 {
+            art.set(sb(&format!("{p}{i}")), Value::String(sb(&format!("v-{p}{i}"))));
+        }
+    }
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    // fusion : `pre:a` perd sa branche `b`, absorbe `pre:aa`
+    for i in 0..3 {
+        art.del(format!("pre:ab{i}").as_bytes());
+    }
+    // découpe : une clé qui coupe le préfixe de `zz:a`
+    art.set(sb("zz:x"), Value::from_str("neuf"));
+    art.set(sb("zz:aa1"), Value::from_str("écrasé"));
+    while !art.save_step(&mut cur, &mut out, 1) {
+        art.del(b"zz:ab0");
+        art.set(sb("pre:c"), Value::from_str("neuf"));
+    }
+    drop(cur);
+    art.finish_save();
+    assert_eq!(decoded(&out), expect);
+    let (back, _) = reload(&out, 1);
+    assert_eq!(expected(&back), expect);
+    art.check();
+}
+
+/// Restructurations aléatoires pendant la save (clés en arbre profond, insertions et
+/// suppressions qui découpent et fusionnent des nœuds devant et derrière le parcours,
+/// suppressions de préfixes) : dump = T0, rechargé = T0, condensé vérifié.
+#[test]
+fn random_restructuring_during_save() {
+    let mut rng = Rng(0x5EED_0F_C0FFEE);
+    let deep = |rng: &mut Rng| {
+        let mut k = String::new();
+        for _ in 0..1 + rng.below(5) {
+            k.push((b'a' + rng.below(3) as u8) as char);
+        }
+        k
+    };
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    for round in 0..200 {
+        for _ in 0..rng.below(200) {
+            let k = deep(&mut rng);
+            if rng.below(3) == 0 {
+                art.del(k.as_bytes());
+            } else {
+                art.set(sb(&k), Value::String(sb(&val(&mut rng))));
+            }
+        }
+        let expect = expected(&art);
+        let mut ops = Rng(rng.next() | 1);
+        let mut out = Vec::new();
+        let mut cur = art.save_start(&mut out);
+        while !art.save_step(&mut cur, &mut out, 1 + ops.below(3) as u32) {
+            for _ in 0..ops.below(4) {
+                let k = deep(&mut ops);
+                match ops.below(8) {
+                    0..=2 => {
+                        art.del(k.as_bytes());
+                    }
+                    3 => {
+                        art.deln(k.as_bytes());
+                    }
+                    _ => art.set(sb(&k), Value::String(sb(&val(&mut ops)))),
+                }
+            }
+        }
+        let digest = cur.digest().value();
+        drop(cur);
+        art.finish_save();
+        assert_eq!(decoded(&out), expect, "round {round}");
+        let mut file = out.clone();
+        file.extend_from_slice(&crate::save::format::footer(crc32fast::hash(&out), digest));
+        let mut back = OxidArt::new();
+        back.set_now(art.now);
+        let stats = back.load_file(&file[..]).expect("reload");
+        assert!(stats.digest_checked);
+        assert_eq!(expected(&back), expect, "rechargé, round {round}");
+        art.check();
     }
 }

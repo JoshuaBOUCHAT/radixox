@@ -693,7 +693,7 @@ parent) : borne de chacun.
 - Enregistrement de feuille compacté (40 o aujourd'hui) ?
 - Débit avec `RADIXOX_SAVE_RESERVE` élevé (voir plus haut).
 
-## Save sans COW : nœud vidé à la première écriture (conception 2026-12-17, non implémentée)
+## Save sans COW : nœud vidé à la première écriture (conception 2026-12-17 ; côté oxidart implémenté le 2026-12-17, voir « État » en fin de section)
 
 Décisions de l'utilisateur, 2026-12-17 : plus d'images de nœud en mémoire. À la première
 écriture sur un nœud intact pendant une save, **toutes ses feuilles T0 (et sa valeur
@@ -804,6 +804,35 @@ SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plu
 5. Préchargements PF1/PF2 et pipeline du vidage, mesurés (débit pendant la save vs sans save).
 6. Éviction et GC actifs pendant la save ; mesure `same_limit.sh` tendu contre la save actuelle.
 7. Conteneurs ; réécriture de l'AOF par le même mécanisme (décidé).
+
+### État (2026-12-17)
+
+**Fait, côté oxidart** (`oxidart/src/save.rs`, `lib.rs`, `load.rs`) :
+- plus d'images ni de `SaveBarrier` pour les nœuds oxidart : bitmap `intact` seul ;
+  `before_write` vide le nœud (`save_flush` : chemin par les `parent_idx`, clés > `pos`
+  écrites dans `OxidSave::cow`, grandes chaînes > `COW_INLINE_MAX` = 16 Kio et conteneurs
+  dans `OxidSave::heavy`) ;
+- **trouvé en implémentant** : garder des idx dans la pile du parcours d'une tranche à
+  l'autre n'est pas sûr sans images (une fusion `normalize` libère le nœud absorbé et
+  raccroche ses enfants intacts à un parent déjà fini). Le parcours ne garde donc que
+  `pos` (dernière clé traitée) et **redescend de la racine à chaque tranche** (`seek`) :
+  une restructuration ne déplace jamais une clé dans l'ordre lexicographique. Une pause
+  n'est permise qu'après avoir avancé `pos` (sinon boucle sans fin à budget 1) ;
+- ordre de vidage dans `normalize` : l'enfant absorbé est vidé avant la libération de
+  son parent (son chemin se lit par les `parent_idx`) ;
+- sous-arbres détachés pendant le parcours (`cut_prefix` : UNLINK préfixe, FLUSHDB,
+  `deln`) : nœuds partiellement parcourus vidés, puis parcourus dans les correctifs ;
+  `deln` pendant une save compte les clés et diffère la libération (`free_after`) ;
+- format v5 : section principale (ordre lexicographique strict), `T_END`, correctifs
+  (sous-arbres détachés, valeurs gardées, puis `cow`), `T_END`. Chargement : masse puis
+  correctifs insérés par `set_raw` (doublon refusé) ; condensé compris ;
+- tests : `random_restructuring_during_save`, `merges_and_splits_ahead_of_walk_keep_t0`,
+  `overwritten_before_walk_go_to_patches`, plus tous les tests de save existants.
+
+**Reste** : `cow` est en mémoire jusqu'à la fin (étape 3 : flux sur disque, 4 tampons
+`O_DIRECT`, préallocation) ; liste des valeurs gardées non bornée ; admission avant la
+fenêtre ; éviction et GC pendant la save ; préchargements PF1/PF2 et pipeline du vidage ;
+séries triées fusionnées au chargement (v1 : insertion clé par clé).
 
 ### Questions ouvertes
 

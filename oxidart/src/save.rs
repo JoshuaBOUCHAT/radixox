@@ -1,218 +1,415 @@
-//! Save progressive, côté oxidart : images T0 des nœuds (SAVE_DESIGN.md §2.A),
-//! DFS qui sérialise directement le format binaire (§4, §5) et lecture du
-//! dump.
+//! Save progressive, côté oxidart (SAVE_DESIGN.md, « Save sans COW ») : parcours
+//! lexicographique de l'arbre vivant qui sérialise directement le format binaire
+//! (§4, §5), vidage des nœuds modifiés pendant la save dans une section de
+//! correctifs, et lecture du dump.
+//!
+//! # Save sans COW
+//!
+//! Au début, le bitmap d'occupation du slab des nœuds est copié dans `intact` :
+//! « présent à T0, pas encore réglé ». Aucune image n'est gardée :
+//! - **première modification d'un nœud intact** (`before_write`) : ses feuilles T0
+//!   (et sa valeur propre) encore devant le parcours sont écrites tout de suite dans
+//!   les correctifs (`OxidSave::cow`), puis le bit tombe. Les grandes chaînes et les
+//!   conteneurs vont dans `OxidSave::heavy` (clone ou idx, sérialisés à la fin) ;
+//! - **le parcours** lit l'arbre vivant en ordre lexicographique strict ; il écrit les
+//!   feuilles d'un nœud dont le bit est encore à 1 et baisse le bit quand il a fini
+//!   le nœud ; un nœud à 0 a déjà ses feuilles T0 dans les correctifs (ou n'existait
+//!   pas à T0) ;
+//! - **position** (`OxidSave::pos`) : dernière clé traitée par le parcours. Toute clé
+//!   T0 ≤ `pos` est écrite (ou en attente) ; un vidage n'écrit que les clés > `pos`.
+//!   Entre deux tranches, le parcours ne garde aucun idx : il redescend de la racine
+//!   jusqu'à `pos` (`seek`). Une restructuration ne déplace jamais une clé dans l'ordre
+//!   lexicographique, et tout nœud dont le contenu change est vidé avant ;
+//! - **sous-arbre détaché** (UNLINK préfixe, FLUSHDB) pendant le parcours : gardé
+//!   (sa libération attend la fin de la save) et parcouru dans les correctifs.
 //!
 //! # Pipeline d'écriture (SAVE_DESIGN.md §4bis)
 //!
-//! Un enregistrement est visité (`save_node` : `take` T0, prefetch de la
-//! valeur, enfants, en-tête encodé) puis mis en attente dans
-//! `SaveCursor::pending` ; il est écrit (`emit_oldest`) `PIPE_DEPTH`
-//! enregistrements plus tard, quand sa valeur est en cache. Pour un Hash/Set,
-//! la visite intermédiaire prefetch les entrées de la racine (`warm`).
+//! Un enregistrement est visité (prefetch de la valeur, en-tête encodé) puis mis en
+//! attente dans `SaveCursor::pending` ; il est écrit (`emit_oldest`) `PIPE_DEPTH`
+//! enregistrements plus tard, quand sa valeur est en cache. Pour un Hash/Set, la
+//! visite intermédiaire prefetch les entrées de la racine (`warm`).
 //!
-//! Invariants (détail et justification dans SAVE_DESIGN.md §4bis) :
-//! - **I1 ordre** : FIFO + conteneur bloquant ⇒ écriture dans l'ordre de
-//!   visite ; le lcp est calculé à la visite.
+//! Invariants :
+//! - **I1 ordre** : FIFO + conteneur bloquant ⇒ écriture dans l'ordre de visite ; le
+//!   lcp est calculé à la visite.
 //! - **I2** : aucune mutation de la base pendant une tranche (`save_step`).
-//! - **I3** : `PVal::Bytes { owned: false }` (copie sans refcount d'une
-//!   valeur du slab) ne vit que pendant la tranche.
-//! - **I4** : valeur lue dans une image ⇒ clone immédiat (image droppée au
-//!   `take` suivant).
-//! - **I5** : `own_pending()` avant **chaque** `return false` de `save_step`.
-//! - **I6** : conteneur en attente = idx de racine ; `peek` jusqu'à l'écriture,
-//!   `take` seulement dans `*_ser_step`.
-//! - **I7** : les prefetch ne lisent que la vue T0 (`peek`).
-//! - **I8** : `T_END` seulement si pile, file et conteneur sont vides.
-//! - **I9** : jamais de pause au milieu d'un nœud ou d'un enregistrement.
+//! - **I3** : `PVal::Bytes { owned: false }` (copie sans refcount d'une valeur du slab)
+//!   ne vit que pendant la tranche ; `own_pending()` avant chaque pause.
+//! - **I6** : conteneur en attente = idx de racine ; sa vue T0 est gardée par sa
+//!   propre barrière jusqu'à la fin de la save.
 //! - **I10** : dropper un `SaveCursor` entre deux tranches est sûr.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 use core::mem::ManuallyDrop;
 
-use radixox_lib::save_barrier::SaveBarrier;
+use radixox_lib::save_barrier::BitSet;
 
-use crate::compact_path::CompactPath;
 use crate::node::{EntryRef, Node};
 use crate::value::{Tag, ValUnion};
 
-/// Copie possédée d'une valeur pour une image : String clonée (rc+1), le
-/// reste copié tel quel (Int, ou idx d'un conteneur qui n'est pas détruit
-/// pendant la save, SAVE_DESIGN.md §2.B).
-fn image_val(tag: Tag, val: &ValUnion) -> ValUnion {
-    match tag {
-        Tag::Bytes => ValUnion {
-            bytes: ManuallyDrop::new(unsafe { (*val.bytes).clone() }),
-        },
-        // petit conteneur : le bloc appartient au nœud, copie profonde
-        Tag::HashSmall => ValUnion {
-            ptr: unsafe { crate::packed::deep_clone(val.ptr) },
-        },
-        Tag::SetSmall => ValUnion {
-            ptr: unsafe { crate::small::deep_clone::<1>(val.ptr) },
-        },
-        // SAFETY: pas de ressource possédée hors Bytes : copie bit à bit.
-        _ => unsafe { core::ptr::read(val) },
-    }
+/// Chaîne écrite telle quelle dans les correctifs au vidage d'un nœud : au-delà, elle
+/// est clonée (rc + 1, aucune copie) et sérialisée par les tranches de la save à la fin
+/// (SAVE_DESIGN.md, « grosse valeur »). Même seuil que les chaînes du pool.
+pub const COW_INLINE_MAX: usize = SharedByte::POOL_MAX_LEN;
+
+/// Valeur que la section de correctifs écrira à la fin : grande chaîne clonée (rc + 1),
+/// ou conteneur (idx copié bit à bit : sa vue T0 reste gardée par sa propre barrière
+/// jusqu'à la fin de la save, ses libérations sont différées).
+pub(crate) struct Heavy {
+    pub(crate) key: Vec<u8>,
+    pub(crate) tag: Tag,
+    pub(crate) val: ValUnion,
+    pub(crate) exp: Option<u64>,
 }
 
-fn drop_image_val(tag: Tag, val: &mut ValUnion) {
-    unsafe {
-        match tag {
-            Tag::Bytes => ManuallyDrop::drop(&mut val.bytes),
-            Tag::HashSmall => crate::packed::free(val.ptr),
-            Tag::SetSmall => crate::small::free::<1>(val.ptr),
-            _ => {}
+impl Drop for Heavy {
+    fn drop(&mut self) {
+        if self.tag == Tag::Bytes {
+            // SAFETY: tag Bytes ⇒ clone possédé pris au vidage.
+            unsafe { ManuallyDrop::drop(&mut self.val.bytes) };
         }
     }
 }
 
-/// Feuille d'une image (suffixe copié, valeur possédée).
-pub(crate) struct ImgLeaf {
+/// Sous-arbre détaché pendant le parcours : chemin de son parent et radix qui y menait.
+pub(crate) struct DetachedRoot {
+    pub(crate) idx: u32,
+    pub(crate) parent_path: Vec<u8>,
     pub(crate) radix: u8,
-    pub(crate) tag: Tag,
-    pub(crate) val: ValUnion,
-    pub(crate) exp: Option<u64>,
-    pub(crate) sfx: CompactPath,
-}
-
-impl Drop for ImgLeaf {
-    fn drop(&mut self) {
-        drop_image_val(self.tag, &mut self.val);
-    }
-}
-
-/// Copie T0 d'un nœud oxidart, autonome :
-/// - préfixe copié en profondeur ;
-/// - self-val possédée (voir `image_val`) ;
-/// - enfants recopiés dans [`OxidSave::childs`], feuilles (suffixe, valeur
-///   possédée) dans [`OxidSave::leaves`].
-///
-/// Jamais converti en `Node` : le `Drop` de `Node` détruirait les conteneurs.
-pub(crate) struct NodeImage {
-    pub(crate) prefix: CompactPath,
-    pub(crate) tag: Tag,
-    pub(crate) val: ValUnion,
-    pub(crate) exp: Option<u64>,
-    pub(crate) childs: (u32, u32),
-    pub(crate) leaves: (u32, u32),
-}
-
-impl NodeImage {
-    pub(crate) fn capture(node: &Node, childs: &mut Vec<(u8, u32)>, leaves: &mut Vec<ImgLeaf>) -> Self {
-        let (c0, l0) = (childs.len(), leaves.len());
-        for (radix, e) in node.iter() {
-            match e {
-                EntryRef::Child(idx) => childs.push((radix, idx)),
-                EntryRef::Leaf { tag, val, ttl, sfx } => leaves.push(ImgLeaf {
-                    radix,
-                    tag,
-                    val: image_val(tag, val),
-                    exp: ttl,
-                    sfx: sfx.map_or_else(CompactPath::new, |p| CompactPath::from_slice(p)),
-                }),
-            }
-        }
-        Self {
-            prefix: CompactPath::from_slice(&node.prefix),
-            tag: node.tag,
-            val: image_val(node.tag, &node.val),
-            exp: node.exp_and_radix.exp(),
-            childs: (c0 as u32, (childs.len() - c0) as u32),
-            leaves: (l0 as u32, (leaves.len() - l0) as u32),
-        }
-    }
-}
-
-impl Drop for NodeImage {
-    fn drop(&mut self) {
-        drop_image_val(self.tag, &mut self.val);
-    }
 }
 
 /// État de save d'un `OxidArt`.
 #[derive(Default)]
 pub(crate) struct OxidSave {
-    pub(crate) barrier: SaveBarrier<NodeImage>,
-    /// Enfants des images, aplatis. Vidé à `finish` (capacité gardée).
-    pub(crate) childs: Vec<(u8, u32)>,
-    /// Feuilles des images, aplaties. Déplacées dans `leftover` à `end_save`.
-    pub(crate) leaves: Vec<ImgLeaf>,
-    /// Feuilles de la save terminée, libérées par tranches (`drain_deferred`) :
-    /// chacune tient une copie de valeur ; les libérer d'un bloc prenait ~9 ms
-    /// pour ~480 000 feuilles (1 M clés sous écriture).
-    pub(crate) leftover: Vec<ImgLeaf>,
+    pub(crate) active: bool,
+    /// Présent à T0, ni vidé ni fini par le parcours.
+    pub(crate) intact: BitSet,
+    /// Dernière clé traitée par le parcours (valable si `started`).
+    pub(crate) pos: Vec<u8>,
+    pub(crate) started: bool,
+    /// Parcours principal fini : plus aucun nœud intact sous la racine des clés.
+    pub(crate) walk_done: bool,
+    /// Correctifs encodés (clé complète, lcp 0), recopiés à la fin du dump.
+    pub(crate) cow: Vec<u8>,
+    /// Condensé des correctifs de `cow`.
+    pub(crate) cow_digest: Digest,
+    pub(crate) heavy: Vec<Heavy>,
+    pub(crate) detached: Vec<DetachedRoot>,
+    /// Sous-arbres supprimés par `deln` pendant la save : libérés après.
+    pub(crate) free_after: Vec<u32>,
     /// `now` au begin : une clé expirée à T0 n'est pas écrite.
     pub(crate) t0: u64,
-    /// Nœuds capturés pendant la save en cours.
-    pub(crate) captures: u64,
-    /// Tas et pool alloués par les captures de la save en cours (net).
-    pub(crate) cow_alloc: (i64, i64),
-    /// Coût du COW de la dernière save terminée (relevé à `end_save`).
+    /// Coût de la save en cours (relevé dans `last_cow` à `end_save`).
+    pub(crate) stats: SaveCow,
+    /// Coût de la dernière save terminée.
     pub(crate) last_cow: SaveCow,
 }
 
-/// Coût du COW d'oxidart pendant une save (mesure, SAVE_DESIGN.md) : images capturées,
-/// leurs feuilles et enfants copiés, capacité des tampons d'images, valeurs que seule une
-/// image retenait à la fin (écrasées, supprimées ou évincées pendant la save).
+/// Coût des vidages d'oxidart pendant une save (mesure, SAVE_DESIGN.md).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct SaveCow {
+    /// Nœuds vidés avant leur première modification.
     pub captures: u64,
+    /// Clés écrites dans les correctifs au vidage.
     pub leaves: u64,
-    pub childs: u64,
-    /// Capacité de `leaves` et `childs` (octets).
-    pub vec_bytes: u64,
-    /// Estimation du `BTreeMap` des images : entrées × (clé + image) / remplissage ⅔.
-    pub index_bytes: u64,
-    /// Valeurs `Bytes` tenues par la seule image (rc = 1) à la fin.
-    pub retained_bytes: u64,
-    pub retained_values: u64,
-    /// Alloué (net) par les captures : tas (images, tampons, index), pool (suffixes,
-    /// copies des petits conteneurs).
+    /// Octets des correctifs écrits au vidage.
+    pub cow_bytes: u64,
+    /// Grandes chaînes et conteneurs gardés pour la fin.
+    pub heavy: u64,
+    /// Octets des grandes chaînes gardées.
+    pub heavy_bytes: u64,
+    /// Sous-arbres détachés parcourus dans les correctifs.
+    pub detached: u64,
+    /// Alloué (net) par les vidages : tas et pool.
     pub heap_bytes: i64,
     pub pool_bytes: i64,
 }
 
 impl OxidSave {
-    /// Fin de save : les enfants (sans destructeur) sont vidés tout de suite,
-    /// les feuilles mises de côté pour une libération par tranches.
-    pub(crate) fn clear_images(&mut self) {
-        let mut cow = SaveCow {
-            captures: self.captures,
-            leaves: self.leaves.len() as u64,
-            childs: self.childs.len() as u64,
-            vec_bytes: (self.leaves.capacity() * size_of::<ImgLeaf>() + self.childs.capacity() * size_of::<(u8, u32)>()) as u64,
-            index_bytes: self.captures * (size_of::<u32>() + size_of::<NodeImage>()) as u64 * 3 / 2,
-            ..SaveCow::default()
-        };
-        for l in &self.leaves {
-            if l.tag == Tag::Bytes {
-                // SAFETY: tag Bytes ⇒ `val.bytes` initialisé (clone pris à la capture).
-                let b = unsafe { &*l.val.bytes };
-                if b.rc() == 1 {
-                    cow.retained_values += 1;
-                    cow.retained_bytes += b.len() as u64;
+    /// Fin de save : correctifs, valeurs gardées et sous-arbres oubliés (les clones des
+    /// grandes chaînes sont rendus ici).
+    pub(crate) fn clear(&mut self) {
+        self.last_cow = self.stats;
+        self.stats = SaveCow::default();
+        self.active = false;
+        self.started = false;
+        self.walk_done = false;
+        self.pos = Vec::new();
+        self.cow = Vec::new();
+        self.cow_digest = Digest::default();
+        self.heavy = Vec::new();
+        self.detached = Vec::new();
+    }
+}
+
+/// Type d'enregistrement d'une valeur.
+fn ty_of(tag: Tag) -> u8 {
+    match tag {
+        Tag::Bytes => format::T_STRING,
+        Tag::Int => format::T_INT,
+        Tag::Hash | Tag::HashSmall => format::T_HASH,
+        Tag::Set | Tag::SetSmall => format::T_SET,
+        Tag::ZSet => format::T_ZSET,
+        Tag::List => format::T_LIST,
+        Tag::Bitset => format::T_BITSET,
+        Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
+    }
+}
+
+/// Valeur écrite en ligne (chaîne, entier, petit Hash/Set) : `true` si `tag` en est une.
+fn is_inline(tag: Tag) -> bool {
+    matches!(tag, Tag::Bytes | Tag::Int | Tag::HashSmall | Tag::SetSmall)
+}
+
+/// Termes du condensé d'une valeur en ligne de clé `key`.
+///
+/// # Safety
+/// `val` est la valeur active de `tag`, `is_inline(tag)`.
+unsafe fn inline_terms(d: &mut Digest, key: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>) {
+    let ty = ty_of(tag);
+    let p = || digest::prefix(key, ty, exp);
+    unsafe {
+        match tag {
+            Tag::Bytes => {
+                let mut h = p();
+                digest::part(&mut h, &val.bytes);
+                d.add(h);
+            }
+            Tag::Int => {
+                let mut h = p();
+                digest::part(&mut h, &val.integer.to_le_bytes());
+                d.add(h);
+            }
+            Tag::HashSmall => {
+                let pre = p();
+                for (f, v) in crate::packed::iter(val.ptr) {
+                    let mut h = pre.clone();
+                    digest::part(&mut h, f);
+                    digest::part(&mut h, v);
+                    d.add(h);
+                }
+                d.add(digest::head_term(key, ty, exp, crate::packed::len(val.ptr) as u64));
+            }
+            Tag::SetSmall => {
+                let members = crate::small::entries::<1>(val.ptr);
+                let pre = p();
+                for [m] in members {
+                    let mut h = pre.clone();
+                    digest::part(&mut h, m);
+                    d.add(h);
+                }
+                d.add(digest::head_term(key, ty, exp, members.len() as u64));
+            }
+            _ => unreachable!("valeur en ligne"),
+        }
+    }
+}
+
+/// Encodage d'une valeur en ligne.
+///
+/// # Safety
+/// Comme [`inline_terms`].
+unsafe fn encode_inline(out: &mut Vec<u8>, tag: Tag, val: &ValUnion) {
+    unsafe {
+        match tag {
+            Tag::Bytes => put_bytes(out, &val.bytes),
+            Tag::Int => put_varint(out, zigzag(val.integer)),
+            Tag::HashSmall => {
+                put_varint(out, crate::packed::len(val.ptr) as u64);
+                for (f, v) in crate::packed::iter(val.ptr) {
+                    put_bytes(out, f);
+                    put_bytes(out, v);
                 }
             }
+            Tag::SetSmall => {
+                let members = crate::small::entries::<1>(val.ptr);
+                put_varint(out, members.len() as u64);
+                for [m] in members {
+                    put_bytes(out, m);
+                }
+            }
+            _ => unreachable!("valeur en ligne"),
         }
-        cow.heap_bytes = self.cow_alloc.0;
-        cow.pool_bytes = self.cow_alloc.1;
-        self.last_cow = cow;
-        self.captures = 0;
-        self.cow_alloc = (0, 0);
-        self.childs.clear();
-        if self.leftover.is_empty() {
-            core::mem::swap(&mut self.leaves, &mut self.leftover);
-        } else {
-            self.leftover.append(&mut self.leaves);
+    }
+}
+
+/// En-tête d'un enregistrement : `lcp` avec la clé précédente, reste de `key`.
+fn put_head(out: &mut Vec<u8>, ty: u8, lcp: usize, key: &[u8], ttl: Option<u64>) {
+    out.push(ty | if ttl.is_some() { format::TTL_BIT } else { 0 });
+    put_varint(out, lcp as u64);
+    put_varint(out, (key.len() - lcp) as u64);
+    if let Some(ttl) = ttl {
+        put_varint(out, ttl);
+    }
+    out.extend_from_slice(&key[lcp..]);
+}
+
+/// Quelles clés d'un nœud un vidage doit écrire, d'après la position du parcours.
+enum Ahead<'a> {
+    /// Tout le nœud est devant le parcours.
+    All,
+    /// Valeur propre déjà traitée ; feuilles de radix > `r`, ou = `r` de suffixe > `rest`.
+    After(Option<(u8, &'a [u8])>),
+    /// Tout le nœud est derrière (déjà réglé).
+    Nothing,
+}
+
+impl OxidSave {
+    fn ahead<'a>(&'a self, path: &[u8]) -> Ahead<'a> {
+        if !self.started {
+            return Ahead::All;
+        }
+        let pos = &self.pos[..];
+        if pos.starts_with(path) {
+            let d = path.len();
+            return Ahead::After(pos.get(d).map(|&r| (r, &pos[d + 1..])));
+        }
+        if path > pos { Ahead::All } else { Ahead::Nothing }
+    }
+
+    /// Clé T0 `key` à régler : écrite dans les correctifs, ou gardée pour la fin.
+    fn patch(&mut self, key: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>) {
+        if exp.is_some_and(|e| e < self.t0) {
+            return;
+        }
+        // SAFETY: `tag` est le tag actif de `val`.
+        let big = tag == Tag::Bytes && unsafe { val.bytes.len() } > COW_INLINE_MAX;
+        if !is_inline(tag) || big {
+            let val = match tag {
+                // SAFETY: tag Bytes.
+                Tag::Bytes => {
+                    let b = unsafe { (*val.bytes).clone() };
+                    self.stats.heavy_bytes += b.len() as u64;
+                    ValUnion { bytes: ManuallyDrop::new(b) }
+                }
+                // SAFETY: conteneur : idx (et cardinal) copiés bit à bit, sans ressource possédée.
+                _ => unsafe { core::ptr::read(val) },
+            };
+            self.stats.heavy += 1;
+            self.heavy.push(Heavy { key: key.to_vec(), tag, val, exp });
+            return;
+        }
+        let before = self.cow.len();
+        put_head(&mut self.cow, ty_of(tag), 0, key, exp.map(|e| e - self.t0));
+        // SAFETY: comme plus haut.
+        unsafe {
+            encode_inline(&mut self.cow, tag, val);
+            inline_terms(&mut self.cow_digest, key, tag, val, exp);
+        }
+        self.stats.leaves += 1;
+        self.stats.cow_bytes += (self.cow.len() - before) as u64;
+    }
+}
+
+impl OxidArt {
+    /// Chemin complet (clé) du nœud `idx` par ses `parent_idx`. `false` s'il n'est pas
+    /// sous la racine des clés (espace interne, sous-arbre détaché).
+    pub(crate) fn node_path(&self, idx: u32, out: &mut Vec<u8>) -> bool {
+        let mut chain = Vec::new();
+        let mut x = idx;
+        while x >= crate::ROOTS {
+            chain.push(x);
+            x = self.node(x).parent_idx;
+            if x == crate::DETACHED {
+                return false;
+            }
+        }
+        if x != crate::KEYS {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(&self.node(crate::KEYS).prefix);
+        for &n in chain.iter().rev() {
+            let node = self.node(n);
+            out.push(node.exp_and_radix.parent_radix());
+            out.extend_from_slice(&node.prefix);
+        }
+        true
+    }
+
+    /// Vidage du nœud intact `idx` (bit déjà baissé), de chemin complet `path` : ses
+    /// clés T0 encore devant le parcours vont dans les correctifs.
+    pub(crate) fn flush_node_at(&mut self, idx: u32, path: &mut Vec<u8>) {
+        let OxidArt { map, save, .. } = self;
+        let node = map.get(idx).expect("intact ⇒ occupé");
+        save.stats.captures += 1;
+        let ahead = save.ahead(path);
+        let (all, after) = match ahead {
+            Ahead::All => (true, None),
+            Ahead::After(a) => (false, a.map(|(r, rest)| (r, rest.to_vec()))),
+            Ahead::Nothing => {
+                debug_assert!(false, "nœud intact derrière le parcours");
+                return;
+            }
+        };
+        if all && node.has_val() {
+            save.patch(path, node.tag, &node.val, node.exp_and_radix.exp());
+        }
+        let len = path.len();
+        for (radix, e) in node.iter() {
+            let EntryRef::Leaf { tag, val, ttl, sfx } = e else { continue };
+            let sfx: &[u8] = sfx.map_or(&[], |p| p);
+            if let Some((r, rest)) = &after
+                && (radix < *r || (radix == *r && sfx <= &rest[..]))
+            {
+                continue;
+            }
+            path.push(radix);
+            path.extend_from_slice(sfx);
+            save.patch(path, tag, val, ttl);
+            path.truncate(len);
         }
     }
 
-    /// Libère au plus `budget` feuilles mises de côté ; rend le budget restant.
-    pub(crate) fn drain_leftover(&mut self, budget: u32) -> u32 {
-        let n = (budget as usize).min(self.leftover.len());
-        self.leftover.truncate(self.leftover.len() - n);
-        budget - n as u32
+    /// Avant la première modification d'un nœud intact pendant la save (`before_write`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn save_flush(&mut self, idx: u32) {
+        let mut path = Vec::new();
+        if self.node_path(idx, &mut path) {
+            self.flush_node_at(idx, &mut path);
+        }
+    }
+
+    /// Le sous-arbre `idx`, encore rattaché, va être détaché pendant la save : ses nœuds
+    /// partiellement parcourus (sur le chemin de `pos`) sont vidés, puis il est noté pour
+    /// la section de correctifs. À appeler avant de toucher à son parent.
+    pub(crate) fn save_detach(&mut self, idx: u32) {
+        if !self.save.active || self.save.walk_done || self.cow_off {
+            return;
+        }
+        let node = self.node(idx);
+        let (p, radix) = (node.parent_idx, node.exp_and_radix.parent_radix());
+        let mut parent_path = Vec::new();
+        if !self.node_path(p, &mut parent_path) {
+            return;
+        }
+        if self.save.started {
+            let mut np = parent_path.clone();
+            np.push(radix);
+            np.extend_from_slice(&self.node(idx).prefix);
+            let mut x = idx;
+            while self.save.pos.starts_with(&np) {
+                if self.save.intact.get(x as usize) {
+                    self.save.intact.clear(x as usize);
+                    let mut path = np.clone();
+                    self.flush_node_at(x, &mut path);
+                }
+                let Some(&r) = self.save.pos.get(np.len()) else { break };
+                match self.node(x).get(r) {
+                    Some(EntryRef::Child(c)) => {
+                        np.push(r);
+                        np.extend_from_slice(&self.node(c).prefix);
+                        x = c;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.save.stats.detached += 1;
+        self.save.detached.push(DetachedRoot { idx, parent_path, radix });
     }
 }
 
@@ -344,6 +541,7 @@ pub struct JournalPos {
 ///            v3 : ZSet → varint n | (f64 LE | bytes membre)* (v1, v2 : varint idx, section) ;
 ///            v4 : List → varint n | bytes élément* (v1 à v3 : varint idx, section)
 /// fin      : u8 T_END
+/// v5       : correctifs (mêmes enregistrements, lcp avec la clé précédente du flux) | u8 T_END
 /// pied     : u32 LE crc32 (IEEE) de tout ce qui précède | v2 : u32 LE condensé
 ///            (`digest.rs`) | "RXDE"   (fichier seulement)
 /// ```
@@ -351,11 +549,14 @@ pub struct JournalPos {
 /// précédente (le DFS écrit chaque sous-arbre d'un bloc).
 pub mod format {
     pub const MAGIC: [u8; 4] = *b"RXDB";
-    /// Écrite : 4 (List aussi dans l'enregistrement de sa clé, en flux sur sa vue T0 ;
+    /// Écrite : 5 (section de correctifs après le premier `T_END` : clés réglées pendant
+    /// la save, insérées après la construction en masse, terminée par un second `T_END`).
+    /// 4 : List aussi dans l'enregistrement de sa clé, en flux sur sa vue T0 ;
     /// section vide). 3 : ZSet dans l'enregistrement de sa clé, List dans la section.
     /// 2 : position du journal dans l'en-tête, condensé dans le pied (DURABILITY_DESIGN.md
     /// §6.3), ZSet dans la section du début. Lues : 1 à 4.
-    pub const VERSION: u8 = 4;
+    pub const VERSION: u8 = 5;
+    pub const VERSION_4: u8 = 4;
     pub const VERSION_3: u8 = 3;
     pub const VERSION_2: u8 = 2;
     pub const VERSION_1: u8 = 1;
@@ -397,7 +598,6 @@ use alloc::collections::VecDeque;
 
 use radixox_lib::prefetch::prefetch_l1;
 use radixox_lib::shared_byte::SharedByte;
-use radixox_lib::save_barrier::T0;
 use radixox_lib::varint::{put_bytes, put_varint, zigzag};
 use valart::ValSer;
 
@@ -408,14 +608,19 @@ use crate::value::valart;
 use crate::zset::save::ZSer;
 
 const ROOT_RADIX: u16 = u16::MAX;
+/// `Frame::next` : plus aucune entrée à traiter.
+const NEXT_END: u16 = 256;
 
-/// Nœud oxidart à visiter : `depth` = longueur du chemin au parent (après
-/// sa compression), `radix` = octet qui y mène (`ROOT_RADIX` pour la racine).
+/// Nœud oxidart à traiter : `depth` = longueur du chemin au parent (après sa
+/// compression), `radix` = octet qui y mène (`ROOT_RADIX` pour la racine), `next` =
+/// premier radix d'entrée encore à traiter, `self_done` : valeur propre déjà traitée.
 #[derive(Clone, Copy)]
 struct Frame {
     idx: u32,
     depth: u32,
     radix: u16,
+    next: u16,
+    self_done: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -428,19 +633,35 @@ enum Container {
     Bitset,
 }
 
-/// Curseur d'une save en cours : un seul DFS, reprenable d'une tranche à
-/// l'autre. Entre deux tranches il ne contient que des idx (vue T0 stable
-/// grâce à la barrière) et le chemin courant.
+/// Étape de la save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Parcours de l'arbre vivant (section principale).
+    Walk,
+    /// Section de correctifs : sous-arbres détachés pendant le parcours.
+    Detached,
+    /// Section de correctifs : grandes chaînes et conteneurs gardés au vidage.
+    Heavy,
+    /// Section de correctifs : correctifs encodés au vidage, puis fin.
+    Tail,
+}
+
+/// Curseur d'une save en cours, reprenable d'une tranche à l'autre. Pendant le
+/// parcours, il ne garde aucun idx entre deux tranches : la pile est reconstruite
+/// depuis `OxidSave::pos` (`seek`).
 pub struct SaveCursor {
     stack: Vec<Frame>,
+    /// La pile décrit l'arbre actuel (faux après une pause du parcours).
+    stack_valid: bool,
+    /// Le parcours a avancé `pos` dans cette tranche : une pause n'y est permise
+    /// qu'ensuite (sinon la tranche suivante, repartie de `pos`, referait la même
+    /// descente sans fin).
+    moved: bool,
+    phase: Phase,
     /// Clé du nœud courant.
     path: Vec<u8>,
-    /// Longueur de la dernière clé écrite.
-    prev_len: usize,
-    /// Plus petite profondeur de troncature du chemin depuis la dernière clé
-    /// écrite : `lcp = min(min_trunc, prev_len)`, exact en O(1) (deux frères
-    /// ont des radix différents).
-    min_trunc: usize,
+    /// Dernière clé écrite (lcp de la suivante).
+    prev: Vec<u8>,
     container: Container,
     ser: ValSer,
     /// Grand ZSet en cours d'écriture (`Container::ZSet`).
@@ -450,7 +671,7 @@ pub struct SaveCursor {
     /// Bitset en cours d'écriture (`Container::Bitset`).
     bser: Option<crate::bitset::save::BSer>,
     /// Enregistrements visités pas encore écrits (au plus `PIPE_DEPTH + 1`),
-    /// dans l'ordre du DFS. Voir `PIPE_DEPTH`.
+    /// dans l'ordre du parcours. Voir `PIPE_DEPTH`.
     pending: VecDeque<Pending>,
     /// Buffers d'en-tête recyclés.
     spare: Vec<Vec<u8>>,
@@ -499,11 +720,19 @@ impl SaveCursor {
         }
     }
 
-    /// Avant de rendre la main : plus aucun pointeur emprunté au slab dans
-    /// les enregistrements en attente.
-    fn own_pending(&mut self) {
+    /// Avant de rendre la main : plus aucun pointeur emprunté au slab dans les
+    /// enregistrements en attente (I3), et pendant le parcours, pile à reconstruire.
+    /// Une pause est permise : hors du parcours, ou après qu'il a avancé.
+    fn may_pause(&self) -> bool {
+        self.phase != Phase::Walk || self.moved
+    }
+
+    fn pause(&mut self) {
         for p in self.pending.iter_mut() {
             p.val.own();
+        }
+        if self.phase == Phase::Walk {
+            self.stack_valid = false;
         }
     }
 }
@@ -515,7 +744,7 @@ impl SaveCursor {
 /// - visite k+2 : écriture (tout est en cache).
 ///
 /// L'en-tête (tag, lcp, suffixe, TTL) est encodé à la visite : l'ordre des
-/// enregistrements reste celui du DFS.
+/// enregistrements reste celui du parcours.
 const PIPE_DEPTH: usize = 2;
 
 /// Valeur d'un enregistrement en attente.
@@ -594,9 +823,14 @@ fn sub(budget: &mut u32, n: u32) {
     *budget = budget.saturating_sub(n);
 }
 
+#[inline]
+fn common_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 impl OxidArt {
     /// Démarre une save : fige la vue T0, écrit l'en-tête et la section
-    /// ZSet/List (bloquant, v1) dans `out`. Avancer ensuite avec
+    /// ZSet/List (vide depuis v4) dans `out`. Avancer ensuite avec
     /// [`OxidArt::save_step`] puis terminer par [`OxidArt::finish_save`].
     pub fn save_start(&mut self, out: &mut Vec<u8>) -> SaveCursor {
         self.save_start_at(out, &JournalPos::default())
@@ -620,14 +854,12 @@ impl OxidArt {
         put_varint(out, 0);
 
         SaveCursor {
-            stack: vec![Frame {
-                idx: crate::KEYS,
-                depth: 0,
-                radix: ROOT_RADIX,
-            }],
+            stack: Vec::new(),
+            stack_valid: false,
+            moved: false,
+            phase: Phase::Walk,
             path: Vec::new(),
-            prev_len: 0,
-            min_trunc: usize::MAX,
+            prev: Vec::new(),
             container: Container::None,
             ser: ValSer::default(),
             zser: None,
@@ -642,13 +874,13 @@ impl OxidArt {
     }
 
     /// Une tranche de save : écrit dans `out` jusqu'à épuiser `budget`
-    /// (1 par nœud, 1 par valeur ou entrée, +1 par 4 KB ; un nœud est
-    /// toujours traité en entier). Retourne `true` quand le dump est complet
-    /// (marqueur de fin écrit).
+    /// (1 par nœud, 1 par valeur ou entrée, +1 par 4 KB). Retourne `true` quand le
+    /// dump est complet (marqueur de fin écrit).
     pub fn save_step(&mut self, cur: &mut SaveCursor, out: &mut Vec<u8>, mut budget: u32) -> bool {
         if cur.done {
             return true;
         }
+        cur.moved = false;
         loop {
             let mark = out.len();
             let finished = match cur.container {
@@ -663,15 +895,15 @@ impl OxidArt {
                 cur.digest_entries(&out[mark..], cur.container == Container::Hash);
             }
             if !finished {
-                cur.own_pending(); // I5
+                cur.pause();
                 return false;
             }
             cur.container = Container::None;
             cur.zser = None;
             cur.lser = None;
             cur.bser = None;
-            if budget == 0 {
-                cur.own_pending(); // I5
+            if budget == 0 && cur.may_pause() {
+                cur.pause();
                 return false;
             }
             if cur.pending.len() > PIPE_DEPTH {
@@ -681,212 +913,246 @@ impl OxidArt {
                 emit_oldest(cur, out, &mut budget);
                 continue;
             }
-            match cur.stack.pop() {
-                Some(frame) => self.save_node(cur, frame, &mut budget),
-                None => {
-                    if cur.pending.is_empty() {
-                        out.push(format::T_END);
-                        cur.done = true;
-                        return true;
+            if cur.phase == Phase::Walk && !cur.stack_valid {
+                self.seek(cur);
+                cur.stack_valid = true;
+            }
+            if let Some(frame) = cur.stack.pop() {
+                self.save_node(cur, frame, &mut budget);
+                continue;
+            }
+            if !cur.pending.is_empty() {
+                if let Some(next) = cur.pending.get(1) {
+                    warm(next);
+                }
+                emit_oldest(cur, out, &mut budget);
+                continue;
+            }
+            match cur.phase {
+                Phase::Walk => {
+                    // Fin de la section principale : tous les nœuds sous la racine des
+                    // clés sont réglés, plus aucun vidage.
+                    out.push(format::T_END);
+                    self.save.walk_done = true;
+                    cur.phase = Phase::Detached;
+                }
+                Phase::Detached => match self.save.detached.pop() {
+                    Some(d) => {
+                        cur.path.clear();
+                        cur.path.extend_from_slice(&d.parent_path);
+                        cur.stack.push(Frame {
+                            idx: d.idx,
+                            depth: d.parent_path.len() as u32,
+                            radix: d.radix as u16,
+                            next: 0,
+                            self_done: false,
+                        });
                     }
-                    if let Some(next) = cur.pending.get(1) {
-                        warm(next);
+                    None => cur.phase = Phase::Heavy,
+                },
+                Phase::Heavy => match self.save.heavy.pop() {
+                    Some(h) => {
+                        cur.path.clear();
+                        cur.path.extend_from_slice(&h.key);
+                        prefetch_value(h.tag, &h.val);
+                        sub(&mut budget, 1);
+                        cur.record(h.tag, &h.val, h.exp, true, self.save.t0);
+                        // le clone d'une grande chaîne est rendu ici, hors des commandes
                     }
-                    emit_oldest(cur, out, &mut budget);
+                    None => cur.phase = Phase::Tail,
+                },
+                Phase::Tail => {
+                    out.extend_from_slice(&self.save.cow);
+                    self.save.cow = Vec::new();
+                    cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
+                    out.push(format::T_END);
+                    cur.done = true;
+                    return true;
                 }
             }
         }
     }
 
-    /// Visite d'un nœud : `take` T0, chemin, puis un enregistrement pour sa
-    /// self-val et pour chacune de ses feuilles (valeurs préchargées), enfants
-    /// empilés, prefetch du nouveau haut de pile. Le nœud est traité en
-    /// entier (I9).
+    /// Pile du parcours reconstruite depuis la racine : toutes les positions
+    /// strictement après `pos`, la plus proche en haut.
+    fn seek(&self, cur: &mut SaveCursor) {
+        cur.stack.clear();
+        cur.path.clear();
+        let root = Frame { idx: crate::KEYS, depth: 0, radix: ROOT_RADIX, next: 0, self_done: false };
+        if !self.save.started {
+            cur.stack.push(root);
+            return;
+        }
+        let k = &self.save.pos[..];
+        let mut f = root;
+        loop {
+            let node = self.node(f.idx);
+            let start = f.depth as usize + (f.radix != ROOT_RADIX) as usize;
+            let p: &[u8] = &node.prefix;
+            let rest = &k[start..];
+            let c = common_len(p, rest);
+            if c < p.len() {
+                // `pos` sort du préfixe : nœud entier devant ou derrière
+                if c == rest.len() || rest[c] < p[c] {
+                    cur.stack.push(f);
+                }
+                break;
+            }
+            let end = start + p.len();
+            if k.len() == end {
+                cur.stack.push(Frame { self_done: true, ..f });
+                break;
+            }
+            let r = k[end];
+            match node.get(r) {
+                None => cur.stack.push(Frame { next: r as u16 + 1, self_done: true, ..f }),
+                Some(EntryRef::Leaf { sfx, .. }) => {
+                    let sfx: &[u8] = sfx.map_or(&[], |s| s);
+                    let next = if sfx > &k[end + 1..] { r as u16 } else { r as u16 + 1 };
+                    cur.stack.push(Frame { next, self_done: true, ..f });
+                }
+                Some(EntryRef::Child(c)) => {
+                    cur.stack.push(Frame { next: r as u16 + 1, self_done: true, ..f });
+                    f = Frame { idx: c, depth: end as u32, radix: r as u16, next: 0, self_done: false };
+                    continue;
+                }
+            }
+            break;
+        }
+        cur.path.extend_from_slice(k);
+    }
+
+    /// Traite le nœud de `f` à partir de son entrée `f.next` : valeur propre puis
+    /// feuilles en ordre de radix, jusqu'au premier enfant (empilé avec la suite du
+    /// nœud) ou à l'épuisement du budget. Un nœud intact n'écrit que tant que son bit
+    /// est à 1 ; fini, son bit tombe.
     fn save_node(&mut self, cur: &mut SaveCursor, f: Frame, budget: &mut u32) {
         let depth = f.depth as usize;
         cur.path.truncate(depth);
-        cur.min_trunc = cur.min_trunc.min(depth);
         if f.radix != ROOT_RADIX {
             cur.path.push(f.radix as u8);
         }
-        sub(budget, 1);
-
+        if !f.self_done && f.next == 0 {
+            sub(budget, 1);
+        }
+        let walk = cur.phase == Phase::Walk;
         let t0 = self.save.t0;
         let OxidArt { map, save, .. } = self;
-        let OxidSave { barrier, childs: img_childs, leaves: img_leaves, .. } = save;
-        match barrier.take(f.idx) {
-            Some(T0::Slab) => {
-                let n = map.get(f.idx).expect("intact à T0 ⇒ occupé");
-                cur.path.extend_from_slice(&n.prefix);
-                let node_len = cur.path.len();
-                if n.has_val() {
-                    prefetch_value(n.tag, &n.val);
-                    cur.record(n.tag, &n.val, n.exp_and_radix.exp(), false, t0);
-                }
-                for (radix, e) in n.iter() {
-                    match e {
-                        EntryRef::Child(idx) => {
-                            cur.stack.push(Frame { idx, depth: node_len as u32, radix: radix as u16 })
-                        }
-                        EntryRef::Leaf { tag, val, ttl, sfx } => {
-                            prefetch_value(tag, val);
-                            cur.path.push(radix);
-                            if let Some(sfx) = sfx {
-                                cur.path.extend_from_slice(sfx);
-                            }
-                            sub(budget, 1);
-                            cur.record(tag, val, ttl, false, t0);
-                            cur.path.truncate(node_len);
-                            cur.min_trunc = cur.min_trunc.min(node_len);
-                        }
-                    }
-                }
+        let n = map.get(f.idx).expect("nœud du parcours");
+        let intact = save.intact.get(f.idx as usize);
+        cur.path.extend_from_slice(&n.prefix);
+        let node_len = cur.path.len();
+        let mark = |save: &mut OxidSave, moved: &mut bool, path: &[u8]| {
+            if walk {
+                save.pos.clear();
+                save.pos.extend_from_slice(path);
+                save.started = true;
+                *moved = true;
             }
-            Some(T0::Image(img)) => {
-                cur.path.extend_from_slice(&img.prefix);
-                let node_len = cur.path.len();
-                if img.tag != Tag::None {
-                    prefetch_value(img.tag, &img.val);
-                    cur.record(img.tag, &img.val, img.exp, true, t0);
-                }
-                let (s, n) = (img.childs.0 as usize, img.childs.1 as usize);
-                for &(radix, idx) in &img_childs[s..s + n] {
-                    cur.stack.push(Frame { idx, depth: node_len as u32, radix: radix as u16 });
-                }
-                let (s, n) = (img.leaves.0 as usize, img.leaves.1 as usize);
-                for l in &img_leaves[s..s + n] {
-                    cur.path.push(l.radix);
-                    cur.path.extend_from_slice(&l.sfx);
-                    sub(budget, 1);
-                    cur.record(l.tag, &l.val, l.exp, true, t0);
-                    cur.path.truncate(node_len);
-                    cur.min_trunc = cur.min_trunc.min(node_len);
-                }
+        };
+        if !f.self_done && n.has_val() {
+            if intact {
+                prefetch_value(n.tag, &n.val);
+                cur.record(n.tag, &n.val, n.exp_and_radix.exp(), false, t0);
             }
-            None => panic!("nœud {} absent de la vue T0", f.idx),
+            mark(save, &mut cur.moved, &cur.path);
         }
-        if let Some(top) = cur.stack.last()
-            && let Some(next) = map.get(top.idx)
-        {
-            prefetch_l1(next as *const Node as *const u8);
-            next.prefetch_body();
+        let len = n.len();
+        let mut e = match f.next {
+            NEXT_END => len,
+            r => match n.search(r as u8) {
+                Ok(e) | Err(e) => e,
+            },
+        };
+        while e < len {
+            let radix = n.radix_at(e);
+            if *budget == 0 && cur.may_pause() {
+                // pause : suite du nœud empilée (le parcours principal la retrouve aussi
+                // par `pos` ; les sous-arbres détachés ne bougent plus)
+                cur.stack.push(Frame { next: radix as u16, self_done: true, ..f });
+                return;
+            }
+            match n.entry_ref(e) {
+                EntryRef::Child(c) => {
+                    cur.stack.push(Frame { next: radix as u16 + 1, self_done: true, ..f });
+                    cur.stack.push(Frame { idx: c, depth: node_len as u32, radix: radix as u16, next: 0, self_done: false });
+                    if let Some(next) = map.get(c) {
+                        prefetch_l1(next as *const Node as *const u8);
+                        next.prefetch_body();
+                    }
+                    return;
+                }
+                EntryRef::Leaf { tag, val, ttl, sfx } => {
+                    cur.path.push(radix);
+                    if let Some(sfx) = sfx {
+                        cur.path.extend_from_slice(sfx);
+                    }
+                    sub(budget, 1);
+                    if intact {
+                        prefetch_value(tag, val);
+                        cur.record(tag, val, ttl, false, t0);
+                    }
+                    mark(save, &mut cur.moved, &cur.path);
+                    cur.path.truncate(node_len);
+                }
+            }
+            e += 1;
+        }
+        if intact {
+            save.intact.clear(f.idx as usize);
         }
     }
 }
 
 impl SaveCursor {
     /// Met en attente l'enregistrement de la clé `self.path` (valeur `tag` /
-    /// `val`), sauf si elle est expirée à T0. `from_image` : valeur lue dans
-    /// une image, clonée tout de suite (I4).
-    fn record(&mut self, tag: Tag, val: &ValUnion, exp: Option<u64>, from_image: bool, t0: u64) {
+    /// `val`), sauf si elle est expirée à T0. `own` : clone possédé tout de suite
+    /// (valeur gardée pour les correctifs, rendue après l'appel).
+    fn record(&mut self, tag: Tag, val: &ValUnion, exp: Option<u64>, own: bool, t0: u64) {
         if exp.is_some_and(|e| e < t0) {
             return;
         }
-        let ty = match tag {
-            Tag::Bytes => format::T_STRING,
-            Tag::Int => format::T_INT,
-            Tag::Hash | Tag::HashSmall => format::T_HASH,
-            Tag::Set | Tag::SetSmall => format::T_SET,
-            Tag::ZSet => format::T_ZSET,
-            Tag::List => format::T_LIST,
-            Tag::Bitset => format::T_BITSET,
-            Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
-        };
+        let ty = ty_of(tag);
         // I1 : lcp calculé à la visite, valide à l'écriture (ordre FIFO).
-        let lcp = self.min_trunc.min(self.prev_len);
+        let lcp = common_len(&self.prev, &self.path);
         let ttl = exp.map(|e| e - t0);
         let mut head = self.spare.pop().unwrap_or_default();
         head.clear();
-        head.push(ty | if ttl.is_some() { format::TTL_BIT } else { 0 });
-        put_varint(&mut head, lcp as u64);
-        put_varint(&mut head, (self.path.len() - lcp) as u64);
-        if let Some(ttl) = ttl {
-            put_varint(&mut head, ttl);
-        }
-        head.extend_from_slice(&self.path[lcp..]);
-        // Condensé : termes de la clé tant que son chemin est là (§6.4) ;
-        // ceux des entrées d'un conteneur valart, à son écriture.
+        put_head(&mut head, ty, lcp, &self.path, ttl);
         let mut key = None;
-        unsafe {
-            let p = || digest::prefix(&self.path, ty, exp);
-            match tag {
-                Tag::Bytes => {
-                    let mut h = p();
-                    digest::part(&mut h, &val.bytes);
-                    self.digest.add(h);
-                }
-                Tag::Int => {
-                    let mut h = p();
-                    digest::part(&mut h, &val.integer.to_le_bytes());
-                    self.digest.add(h);
-                }
-                Tag::HashSmall => {
-                    let pre = p();
-                    for (f, v) in crate::packed::iter(val.ptr) {
-                        let mut h = pre.clone();
-                        digest::part(&mut h, f);
-                        digest::part(&mut h, v);
-                        self.digest.add(h);
-                    }
-                    self.digest.add(digest::head_term(&self.path, ty, exp, crate::packed::len(val.ptr) as u64));
-                }
-                Tag::SetSmall => {
-                    let members = crate::small::entries::<1>(val.ptr);
-                    let pre = p();
-                    for [m] in members {
-                        let mut h = pre.clone();
-                        digest::part(&mut h, m);
-                        self.digest.add(h);
-                    }
-                    self.digest.add(digest::head_term(&self.path, ty, exp, members.len() as u64));
-                }
-                // ZSet, List : terme ajouté par leur sérialiseur, qui lit la vue T0
-                Tag::Hash | Tag::Set | Tag::ZSet | Tag::List | Tag::Bitset => key = Some((p(), self.path.clone(), exp)),
-                Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
-            }
-        }
         let val = unsafe {
             match tag {
-                // I4 : l'image est droppée au prochain `take` : clone possédé.
-                Tag::Bytes if from_image => PVal::Bytes {
-                    sb: ManuallyDrop::new((*val.bytes).clone()),
-                    owned: true,
-                },
-                // I3 : copie sans refcount, valide jusqu'à la fin de la tranche.
-                Tag::Bytes => PVal::Bytes {
-                    sb: ManuallyDrop::new(core::ptr::read(&*val.bytes)),
-                    owned: false,
-                },
-                Tag::Int => PVal::Int(val.integer),
-                Tag::Hash => PVal::Hash(val.idx, val.cont.card),
-                Tag::Set => PVal::Set(val.idx, val.cont.card),
-                Tag::HashSmall => {
-                    let mut buf = Vec::new();
-                    put_varint(&mut buf, crate::packed::len(val.ptr) as u64);
-                    for (f, v) in crate::packed::iter(val.ptr) {
-                        put_bytes(&mut buf, f);
-                        put_bytes(&mut buf, v);
+                _ if is_inline(tag) => {
+                    inline_terms(&mut self.digest, &self.path, tag, val, exp);
+                    match tag {
+                        Tag::Bytes if own => PVal::Bytes { sb: ManuallyDrop::new((*val.bytes).clone()), owned: true },
+                        // I3 : copie sans refcount, valide jusqu'à la fin de la tranche.
+                        Tag::Bytes => PVal::Bytes { sb: ManuallyDrop::new(core::ptr::read(&*val.bytes)), owned: false },
+                        Tag::Int => PVal::Int(val.integer),
+                        _ => {
+                            let mut enc = Vec::new();
+                            encode_inline(&mut enc, tag, val);
+                            PVal::Encoded(enc)
+                        }
                     }
-                    PVal::Encoded(buf)
                 }
-                Tag::SetSmall => {
-                    let members = crate::small::entries::<1>(val.ptr);
-                    let mut buf = Vec::new();
-                    put_varint(&mut buf, members.len() as u64);
-                    for [m] in members {
-                        put_bytes(&mut buf, m);
+                // ZSet, List, Bitset : terme ajouté par leur sérialiseur, qui lit la vue T0
+                _ => {
+                    key = Some((digest::prefix(&self.path, ty, exp), self.path.clone(), exp));
+                    match tag {
+                        Tag::Hash => PVal::Hash(val.idx, val.cont.card),
+                        Tag::Set => PVal::Set(val.idx, val.cont.card),
+                        Tag::ZSet => PVal::ZSet(val.idx),
+                        Tag::List => PVal::List(val.idx),
+                        Tag::Bitset => PVal::Bitset(val.idx),
+                        _ => unreachable!("espace interne dans la save"),
                     }
-                    PVal::Encoded(buf)
                 }
-                Tag::ZSet => PVal::ZSet(val.idx),
-                Tag::List => PVal::List(val.idx),
-                Tag::Bitset => PVal::Bitset(val.idx),
-                Tag::None | Tag::Subs | Tag::Pos => unreachable!("espace interne dans la save"),
             }
         };
         self.pending.push_back(Pending { head, val, key });
-        self.prev_len = self.path.len();
-        self.min_trunc = usize::MAX;
+        self.prev.clear();
+        self.prev.extend_from_slice(&self.path);
     }
 }
 
@@ -990,9 +1256,11 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
     let parse = || -> Result<Dump, LoadError> {
         let mut rd = DumpReader::new(buf, Footer::None)?;
         let mut entries = Vec::new();
-        while let Some(head) = rd.next_head()? {
-            let value = rd.value(head.ty)?;
-            entries.push(DumpEntry { key: rd.key().to_vec(), ttl: head.ttl, value });
+        while !rd.done {
+            while let Some(head) = rd.next_head()? {
+                let value = rd.value(head.ty)?;
+                entries.push(DumpEntry { key: rd.key().to_vec(), ttl: head.ttl, value });
+            }
         }
         Ok(Dump { t0: rd.t0, seed: rd.seed, pos: rd.jpos, entries })
     };

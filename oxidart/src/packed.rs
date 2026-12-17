@@ -16,7 +16,7 @@
 //! longueur se fait en place ; sinon la fin des données glisse (`memmove`).
 //!
 //! Le bloc appartient à la valeur du nœud oxidart : le modifier, c'est modifier le nœud
-//! (`value_mut` → barrière de save, qui en garde une copie : [`deep_clone`]). Objet de
+//! (`value_mut` → barrière de save, qui l'écrit dans les correctifs avant). Objet de
 //! structure du pool : le GC le déplace d'un bloc, il ne contient aucun pointeur.
 
 #[allow(unused_imports)]
@@ -145,7 +145,8 @@ pub(crate) unsafe fn free(p: *mut u8) {
     unsafe { pool::struct_free(p, block_bytes(p)) }
 }
 
-/// Copie profonde (le bloc ne contient aucun pointeur), pour une image de save.
+/// Copie profonde (le bloc ne contient aucun pointeur) : tests.
+#[cfg(test)]
 ///
 /// # Safety
 /// `p` est un bloc vivant.

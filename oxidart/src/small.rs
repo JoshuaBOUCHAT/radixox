@@ -12,8 +12,8 @@
 //! passe en valart (et n'en revient pas). Ordre des entrées : insertion.
 //!
 //! Le bloc appartient à la valeur du nœud oxidart : le modifier, c'est
-//! modifier le nœud (`value_mut` → barrière de save), et l'image de save en
-//! garde une copie profonde ([`deep_clone`]).
+//! modifier le nœud (`value_mut` → barrière de save, qui l'écrit dans les
+//! correctifs avant).
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -185,7 +185,8 @@ pub(crate) unsafe fn free<const W: usize>(p: *mut u8) {
     unsafe { drop(into_entries::<W>(p)) }
 }
 
-/// Copie profonde (entrées à refcount +1), pour une image de save.
+/// Copie profonde (entrées à refcount +1) : tests.
+#[cfg(test)]
 ///
 /// # Safety
 /// `p` est un bloc vivant.

@@ -97,11 +97,11 @@ impl GcPass {
         /// froids ≈ 10 µs).
         const CHUNK: u32 = 64;
         let t0 = radixox_lib::sys::Instant::now();
-        // Par tranche : une save peut démarrer ou finir entre deux. Ses images tiennent des
-        // clones, encore après `end_save` tant que `leftover` n'est pas vidé : recopier ce
-        // qu'elles tiennent doublerait la mémoire des blocs marqués pendant toute la save.
-        // Ce n'est qu'une question de mémoire : recopier resterait correct.
-        let copy_shared = !art.save_busy() && art.save.leftover.is_empty();
+        // Par tranche : une save peut démarrer ou finir entre deux. Elle tient des clones
+        // (enregistrements en attente, grandes chaînes des correctifs) jusqu'à sa fin :
+        // recopier ce qu'elle tient doublerait la mémoire des blocs marqués. Ce n'est
+        // qu'une question de mémoire : recopier resterait correct.
+        let copy_shared = !art.save_busy();
         let mut v = Relocate { moved: 0, copy_shared };
         let mut slots = 0;
         while slots < max_slots && v.moved < max_bytes && (slots == 0 || t0.elapsed() < max_time) {
@@ -284,9 +284,8 @@ impl OxidArt {
     /// hors de l'arbre (clones en cours d'envoi dans les files de sortie du serveur).
     pub fn gc_audit_unique_except(&mut self, held: &dyn Fn(*const u8) -> u32) -> Vec<(&'static str, Vec<u8>, u32)> {
         let mut shared = Vec::new();
-        // Les images d'une save tiennent des clones, encore après `end_save` tant que
-        // `drain_deferred` n'a pas vidé leurs feuilles : partage légitime, temporaire.
-        if self.is_saving() || !self.save.leftover.is_empty() {
+        // Une save tient des clones jusqu'à sa fin : partage légitime, temporaire.
+        if self.is_saving() {
             return shared;
         }
         // Slabs globaux : audités seulement si cet arbre est seul (toujours le cas en

@@ -224,7 +224,8 @@ fn save_ignores_internal_spaces() {
             }
             // des clés neuves reprennent les slots libérés par l'espace interne
             a.set(sb(&format!("new:{i}")), Value::String(sb("x")));
-            assert_eq!(a.save.barrier.pending_images(), 0, "nœud interne capturé");
+            // seule la racine des clés (pas finie par le parcours) peut être vidée
+            assert!(a.save.stats.captures <= 1, "nœud interne vidé");
         }
     });
     assert_eq!(got, expect);

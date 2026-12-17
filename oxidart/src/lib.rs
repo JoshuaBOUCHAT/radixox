@@ -131,7 +131,7 @@ use radixox_lib::shared_byte::SharedByte;
 
 use crate::compact_path::CompactPath;
 use crate::node::{Entry, EntryRef, Leaf, Node};
-use crate::save::{NodeImage, OxidSave};
+use crate::save::OxidSave;
 
 pub use crate::load::{LoadError, LoadStats, Source};
 pub use crate::save::{Dump, DumpEntry, DumpError, JournalPos, SaveCursor, check_footer, parse_dump};
@@ -431,7 +431,7 @@ impl OxidArt {
     /// modifient rien et l'évicteur est en pause (SAVE_DESIGN.md §2.C).
     #[inline]
     pub fn is_saving(&self) -> bool {
-        self.save.barrier.is_active()
+        self.save.active
     }
 
     /// Une save tient les slabs globaux (ZSet, List, valart) : celle de cet arbre, ou celle
@@ -444,12 +444,12 @@ impl OxidArt {
     /// Démarre une save : fige la vue T0 (bitmap de présence d'oxidart et
     /// de valart).
     pub fn begin_save(&mut self) {
-        // Reliquat d'une save précédente pas encore vidé : d'un coup (rare).
-        self.save.leftover.clear();
-        let map = &self.map;
-        self.save.barrier.begin_with(|buf| {
-            map.copy_occupancy(buf);
-        });
+        assert!(!self.save.active, "save déjà en cours");
+        // Sous-arbres d'une save précédente pas encore libérés : d'un coup (rare).
+        let mut stack = core::mem::take(&mut self.save.free_after);
+        self.free_subtrees(&mut stack, usize::MAX, false);
+        self.map.copy_occupancy(self.save.intact.words_mut());
+        self.save.active = true;
         self.save.t0 = self.now;
         valart().begin_save();
         zset::save::begin();
@@ -473,8 +473,7 @@ impl OxidArt {
 
     /// Ferme la barrière (images libérées) sans vider la liste différée valart.
     pub fn end_save(&mut self) {
-        self.save.barrier.finish();
-        self.save.clear_images();
+        self.save.clear();
         valart().end_save();
         zset::save::end();
         list::save::end();
@@ -486,9 +485,16 @@ impl OxidArt {
     /// save). `budget` : feuilles + coût valart (`ValTrees::drain_deferred`).
     /// `true` quand tout est libéré.
     pub fn drain_deferred(&mut self, budget: u32) -> bool {
-        let rest = self.save.drain_leftover(budget);
-        if !self.save.leftover.is_empty() {
-            return false;
+        let mut rest = budget;
+        if !self.save.free_after.is_empty() {
+            let mut stack = core::mem::take(&mut self.save.free_after);
+            let before = self.map.len();
+            self.free_subtrees(&mut stack, budget as usize, false);
+            rest = budget.saturating_sub((before - self.map.len()) as u32);
+            self.save.free_after = stack;
+            if !self.save.free_after.is_empty() {
+                return false;
+            }
         }
         // Slabs globaux (ZSet, List, valart) : une save active est celle d'un autre arbre du
         // processus (tests à plusieurs nœuds) ; ses images peuvent encore lire ce qui est
@@ -649,27 +655,25 @@ impl OxidArt {
         self.map.remove(idx).expect("remove_node : slot libre")
     }
 
-    /// Barrière : capture l'image T0 du nœud s'il est encore intact. Dans un espace sans
-    /// COW (`cow_off`, [`space`]), le nœud est seulement oublié : la save ne le lit jamais,
-    /// et son slot, s'il est réutilisé par une clé, ne passe plus pour intact.
+    /// Barrière de save : avant la première modification d'un nœud intact, ses clés T0
+    /// encore devant le parcours sont écrites dans les correctifs (SAVE_DESIGN.md, « Save
+    /// sans COW »). Dans un espace sans save (`cow_off`, [`space`]), le nœud est seulement
+    /// oublié : la save ne le lit jamais, et son slot réutilisé ne passe plus pour intact.
     #[inline]
     fn before_write(&mut self, idx: u32) {
-        let Self { map, save, cow_off, .. } = self;
-        let OxidSave { barrier, childs, leaves, captures, cow_alloc, .. } = save;
-        if !barrier.is_active() {
+        if !self.save.active || !self.save.intact.get(idx as usize) {
             return;
         }
-        // mesure du COW (SAVE_DESIGN.md) : tas (images, tampons, index) et pool (suffixes,
-        // copies des petits conteneurs) alloués par la capture
+        self.save.intact.clear(idx as usize);
+        if self.cow_off {
+            return;
+        }
+        // mesure (SAVE_DESIGN.md) : tas et pool alloués par le vidage
         let before = cow_alloc_now();
-        barrier.before_write_or_forget(idx, *cow_off, || {
-            *captures += 1;
-            let node = map.get(idx).expect("intact à T0 ⇒ encore occupé");
-            NodeImage::capture(node, childs, leaves)
-        });
+        self.save_flush(idx);
         let after = cow_alloc_now();
-        cow_alloc.0 += after.0.wrapping_sub(before.0) as i64;
-        cow_alloc.1 += after.1.wrapping_sub(before.1) as i64;
+        self.save.stats.heap_bytes += after.0.wrapping_sub(before.0) as i64;
+        self.save.stats.pool_bytes += after.1.wrapping_sub(before.1) as i64;
     }
 
     /// Parent et radix ne sont pas sérialisés : pas de barrière.
@@ -1280,6 +1284,11 @@ impl OxidArt {
                 // une seule entrée : fusion avec elle
                 (1, false) => {
                     let q = node.radix_at(0);
+                    // save : l'enfant absorbé est vidé tant que son parent existe (son
+                    // chemin se lit par les `parent_idx`)
+                    if let Some(EntryRef::Child(c)) = node.get(q) {
+                        self.before_write(c);
+                    }
                     let mut gone = self.remove_node(x);
                     let entry = gone.remove(q).expect("entrée");
                     let mut joined = gone.prefix.to_vec();
@@ -1424,7 +1433,40 @@ impl OxidArt {
     /// is empty). Returns the number of deleted live (non-expired) values.
     pub fn deln(&mut self, prefix: &[u8]) -> usize {
         let (mut stack, count) = self.cut_prefix(prefix);
+        if self.is_saving() {
+            // la save parcourt encore ces sous-arbres : clés comptées maintenant, mémoire
+            // rendue après la save (`drain_deferred`)
+            let live = self.count_subtrees(&stack);
+            self.save.free_after.extend(stack);
+            return count + live;
+        }
         count + self.free_subtrees(&mut stack, usize::MAX, true)
+    }
+
+    /// Valeurs vivantes des sous-arbres détachés `roots`, retirées de `key_count` sans
+    /// rien libérer.
+    fn count_subtrees(&mut self, roots: &[u32]) -> usize {
+        let now = self.now;
+        let (mut live, mut removed) = (0, 0);
+        let mut stack = roots.to_vec();
+        while let Some(idx) = stack.pop() {
+            let node = self.node(idx);
+            if node.has_val() {
+                removed += 1;
+                live += !expired(node.exp_and_radix.exp(), now) as usize;
+            }
+            for (_, e) in node.iter() {
+                match e {
+                    EntryRef::Child(c) => stack.push(c),
+                    EntryRef::Leaf { ttl, .. } => {
+                        removed += 1;
+                        live += !expired(ttl, now) as usize;
+                    }
+                }
+            }
+        }
+        self.key_count -= removed;
+        live
     }
 
     /// Détache tout ce qui commence par `prefix` (tout si vide) : les clés
@@ -1484,6 +1526,14 @@ impl OxidArt {
                 let now = self.now;
                 let root = KEYS;
                 let mut freed = 0;
+                // la save parcourra les sous-arbres détachés dans ses correctifs
+                let subtrees: Vec<u32> = self.node(root).iter().filter_map(|(_, e)| match e {
+                    EntryRef::Child(c) => Some(c),
+                    EntryRef::Leaf { .. } => None,
+                }).collect();
+                for c in subtrees {
+                    self.save_detach(c);
+                }
                 let mut kids = Vec::new();
                 let mut removed = 0;
                 let root_node = self.node_mut(root);
@@ -1509,6 +1559,7 @@ impl OxidArt {
                 (kids, freed)
             }
             PrefixHit::Node(idx) => {
+                self.save_detach(idx);
                 let node = self.node(idx);
                 let (p, r) = (node.parent_idx, node.exp_and_radix.parent_radix());
                 let before = self.node(p).has_any_ttl();
