@@ -452,6 +452,17 @@ impl BgSave {
         }
     }
 
+    /// Correctifs en mémoire que le disque rendra sans autre action : vidage en attente ou
+    /// en vol, et ce que le parcours prendra à sa prochaine tranche (`SPILL_CHUNK` atteint).
+    /// Une écriture refusée faute de place peut attendre qu'ils partent plutôt qu'évincer
+    /// (évincer viderait des nœuds : plus de correctifs encore).
+    pub fn draining(&self, art: &OxidArt) -> u64 {
+        let queued = self.spill.len() + if self.writing_cow { self.writing.len() } else { 0 };
+        let next = art.save_cow_len();
+        let next = if next >= SPILL_CHUNK && self.cur.as_ref().is_some_and(|c| !c.at_tail()) { next } else { 0 };
+        (queued + next) as u64
+    }
+
     /// Correctifs vidés sur disque pendant cette save (octets).
     pub fn cow_spilled(&self) -> u64 {
         self.cow_len

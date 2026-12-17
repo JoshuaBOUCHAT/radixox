@@ -110,6 +110,8 @@ struct MemBudget {
     /// Coût déjà admis dans la fenêtre : il a pu consommer du réutilisable sans faire
     /// monter le registre (compté deux fois sinon : prudent).
     admitted: u64,
+    /// Correctifs de la save en cours que le disque rendra (`BgSave::draining`).
+    save_draining: u64,
     now: Instant,
 }
 
@@ -176,7 +178,8 @@ impl Core {
         let mut outcome = Outcome::new();
         {
             let gate = self.window_gate();
-            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, now: self.now });
+            let save_draining = self.bgsave.as_ref().map_or(0, |b| b.draining(&self.art));
+            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, save_draining, now: self.now });
             let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, .. } =
                 self;
             // Les frames ne bougent plus une fois découpées : l'AMAC garde des pointeurs
@@ -813,19 +816,20 @@ impl Exec<'_> {
             radixox_lib::pool::release_for(need(mem));
         }
         let mut fits = need(mem) == 0;
-        // Pendant une save, ce qu'une clé évincée ou écrasée tenait reste à l'image jusqu'à la
-        // fin de la save, et le GC n'évacue pas ce qu'elle épingle : ni attente ni éviction,
-        // elles ne rendraient rien (mesuré : écritures à 200 ms puis -OOM, débit ÷ 4 à 1 Gio).
-        let saving = self.art.save_busy();
+        // Pendant une save aussi : sans images, une clé écrasée ou évincée rend sa mémoire
+        // tout de suite (ses octets T0 partent dans les correctifs, vidés sur disque). Du
+        // temps des images COW, ni attente ni éviction ne rendaient rien (écritures à 200 ms
+        // puis -OOM, débit ÷ 4 à 1 Gio).
         let o = &mut self.outs[slot as usize];
         if fits {
             o.mem_wait_since = None;
-        } else if !saving
-            && radixox_lib::pool::gc_can_recover(need(mem))
+        } else if (radixox_lib::pool::gc_can_recover(need(mem)) || need(mem) <= mem.save_draining)
             && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX)
         {
             // le manque tient dans des blocs entamés : le GC le rend, l'écriture attend
-            // plutôt qu'évincer (les trous ne rendraient rien tout de suite) ou refuser
+            // plutôt qu'évincer (les trous ne rendraient rien tout de suite) ou refuser ;
+            // de même pour les correctifs de la save que le disque va rendre (évincer
+            // viderait des nœuds : plus de correctifs encore)
             o.mem_wait_since.get_or_insert(mem.now);
             return Admit::Wait;
         }
@@ -838,7 +842,10 @@ impl Exec<'_> {
             let used = radixox_lib::pages::charged().saturating_sub(reusable_bytes(art));
             used.saturating_sub(radixox_lib::pool::fragment_free_bytes()) > mem.limit / EVICT_FLOOR_DIV
         };
-        if !fits && !saving && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
+        // pendant le parcours d'une save, une écriture qui attend déjà n'évince plus à chaque
+        // réveil (une tranche de 64 clés par milliseconde : la base se vidait)
+        let walk_wait = self.art.save_walking() && self.outs[slot as usize].mem_wait_since.is_some();
+        if !fits && !walk_wait && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
             // Une petite tranche tout de suite, puis la même vérification stricte : ce
             // qu'elle libère dans des blocs entamés ne compte qu'après le GC.
             let journal = self.journal.as_mut().filter(|_| !gate.read_only);
@@ -847,7 +854,18 @@ impl Exec<'_> {
             radixox_lib::pool::release_for(need(mem));
             fits = need(mem) == 0;
         }
-        self.outs[slot as usize].mem_wait_since = None;
+        let o = &mut self.outs[slot as usize];
+        if !fits
+            && self.art.save_walking()
+            && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX)
+        {
+            // pendant une save, l'éviction ne touche que les nœuds déjà réglés (sinon elle
+            // les viderait dans les correctifs) : le parcours en règle d'autres à chaque
+            // tranche, l'écriture attend plutôt que refuser
+            o.mem_wait_since.get_or_insert(mem.now);
+            return Admit::Wait;
+        }
+        o.mem_wait_since = None;
         if fits {
             mem.admitted += cost;
             Admit::Yes

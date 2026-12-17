@@ -655,6 +655,52 @@ fn overwritten_before_walk_go_to_patches() {
     assert_eq!(expected(&back), expect, "rechargé = T0");
 }
 
+/// Éviction `maxmemory` et évicteur TTL pendant une save : seuls les nœuds déjà réglés par
+/// le parcours sont touchés (aucun vidage, donc aucune mémoire en plus), le dump reste la vue
+/// T0. Seules les valeurs que la save ne tient pas sont évincées : grandes chaînes et
+/// conteneurs restent jusqu'à la fin de la save.
+#[test]
+fn eviction_during_save_keeps_t0_and_spares_held_values() {
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    for i in 0..3000 {
+        art.set(sb(&format!("k:{i:04}")), Value::from_str("v"));
+    }
+    for i in 0..100 {
+        art.set_ttl(sb(&format!("a:{i:03}")), core::time::Duration::from_secs(5), Value::from_str("ttl"));
+    }
+    let fields: Vec<_> = (0..300).map(|i| (sb(&format!("f{i}")), sb("x"))).collect();
+    art.cmd_hset(b"k:hash", &fields, None).unwrap();
+    let big = "x".repeat(crate::save::COW_INLINE_MAX + 1);
+    art.set(sb("k:big"), Value::String(sb(&big)));
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    art.set_now(10_000);
+    assert_eq!(art.evict_expired(), 0, "nœuds intacts sautés");
+    let (mut evicted, mut expired) = (0, 0);
+    let mut keys = Vec::new();
+    while art.save_step(&mut cur, &mut out, 4) == false {
+        let st = art.evict_for_memory(false, false, crate::Heat::None, 32, 64, &mut |k: &[u8]| keys.push(k.to_vec()));
+        evicted += st.evicted;
+        expired += art.evict_expired();
+    }
+    // les seuls vidages : un parent encore sur le chemin du parcours dont un enfant évincé
+    // se vide (`normalize`), une fois par nœud au plus
+    let captures = art.save.stats.captures as usize;
+    assert!(captures * 10 < evicted, "{captures} vidages pour {evicted} clés évincées");
+    drop(cur);
+    art.finish_save();
+    assert!(evicted > 1000, "éviction pendant la save : {evicted}");
+    assert!(expired > 0, "clés expirées retirées derrière le parcours : {expired}");
+    assert!(!keys.iter().any(|k| k == b"k:hash" || k == b"k:big"), "valeurs tenues par la save épargnées");
+    assert!(art.get(b"k:big").is_some());
+    assert_eq!(decoded(&out), expect, "vue T0 intacte");
+    let (back, _) = reload(&out, 1_000);
+    assert_eq!(expected(&back), expect, "rechargé = T0");
+    art.check();
+}
+
 // ─── Condensé du contenu (DURABILITY_DESIGN.md §6.4, test 3) ─────────────────
 
 /// Le condensé calculé par le DFS de la save (tranches minimales, mutations

@@ -1442,18 +1442,15 @@ impl Core {
             self.timers.pop();
             match timer {
                 Timer::Evict => {
-                    // Pendant une save, l'évicteur est en pause (SAVE_DESIGN.md §2.C).
-                    let next = if self.art.is_saving() {
+                    // Aussi pendant une save : les nœuds touchés sont d'abord vidés dans ses
+                    // correctifs (SAVE_DESIGN.md, « Save sans COW »).
+                    let st = self.art.evict_step(OxidArt::EVICT_SLICE);
+                    let next = if st.lap_done {
                         EVICT_EVERY
+                    } else if st.hit * 4 >= st.visited {
+                        EVICT_HOT
                     } else {
-                        let st = self.art.evict_step(OxidArt::EVICT_SLICE);
-                        if st.lap_done {
-                            EVICT_EVERY
-                        } else if st.hit * 4 >= st.visited {
-                            EVICT_HOT
-                        } else {
-                            EVICT_AGAIN
-                        }
+                        EVICT_AGAIN
                     };
                     self.timers.push(Reverse((self.now + next, Timer::Evict)));
                 }
@@ -1941,7 +1938,7 @@ impl Core {
         if need(self) > 0 {
             radixox_lib::pool::release_for(need(self));
         }
-        if need(self) > 0 && evict && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && !self.art.save_busy() {
+        if need(self) > 0 && evict && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction {
             let journal = self.journal.as_mut().filter(|_| self.follow.is_none());
             self.evicted_keys += evict_round(&mut self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, MAXMEM_KEYS).evicted as u64;
             radixox_lib::pool::release_for(need(self));
@@ -2608,12 +2605,12 @@ impl Core {
 
     /// Éviction de fond (MEMORY_ARCH.md §10.3) : au-delà de `limite − 5 %` de données
     /// vivantes estimées, une tranche, puis la suivante dans `MAXMEM_AGAIN` jusqu'à la
-    /// cible. Rien en `noeviction`, ni pendant une save (évincer une clé intacte forcerait
-    /// une copie).
+    /// cible. Rien en `noeviction`. Pendant une save, seules les valeurs que ses correctifs
+    /// recopient sont évincées (`OxidArt::evict_for_memory`).
     fn maxmem_step(&mut self) {
         use crate::exec::maxmem::Policy;
         let Some(limit) = self.oom_limit() else { return };
-        if self.cfg.maxmemory_policy == Policy::NoEviction || self.art.save_busy() {
+        if self.cfg.maxmemory_policy == Policy::NoEviction {
             return;
         }
         let target = limit - limit / MAXMEM_TARGET_DIV;

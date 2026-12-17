@@ -163,6 +163,17 @@ fn is_inline(tag: Tag) -> bool {
     matches!(tag, Tag::Bytes | Tag::Int | Tag::HashSmall | Tag::SetSmall)
 }
 
+/// La valeur est recopiée dans les correctifs quand son nœud est vidé : ce qu'elle tient
+/// est rendu dès qu'elle est retirée, même pendant une save. Les autres (grandes chaînes,
+/// conteneurs) restent tenus jusqu'à la fin de la save (clone, ou barrière du conteneur) :
+/// les évincer pendant une save perdrait la clé sans rien rendre.
+///
+/// # Safety
+/// `tag` est le tag actif de `val`.
+pub(crate) unsafe fn written_in_patches(tag: Tag, val: &ValUnion) -> bool {
+    is_inline(tag) && (tag != Tag::Bytes || unsafe { val.bytes.len() } <= COW_INLINE_MAX)
+}
+
 /// Termes du condensé d'une valeur en ligne de clé `key`.
 ///
 /// # Safety
@@ -275,8 +286,7 @@ impl OxidSave {
             return;
         }
         // SAFETY: `tag` est le tag actif de `val`.
-        let big = tag == Tag::Bytes && unsafe { val.bytes.len() } > COW_INLINE_MAX;
-        if !is_inline(tag) || big {
+        if !unsafe { written_in_patches(tag, val) } {
             let val = match tag {
                 // SAFETY: tag Bytes.
                 Tag::Bytes => {

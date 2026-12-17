@@ -817,8 +817,13 @@ est résident après coup ; pour refuser avant, il faut compter avant que les pa
     place ; `volatile-ttl` : sur une fenêtre de nœuds tagués, les entrées à l'échéance la
     plus proche. Chaque clé est rendue avant retrait (`key_to_node` : remontée des
     parents) et part dans le journal comme `DEL` (pas sur un réplica, dont le flux est
-    celui du maître). Rien pendant une save. Test : `evict_for_memory_reports_exact_keys`
-    (les clés rendues sont exactement celles qui disparaissent).
+    celui du maître). Pendant une save (depuis la save sans COW, 2026-12-17) : seulement
+    les nœuds déjà réglés par le parcours ou créés après T0 (`save_settled`), et seulement
+    les valeurs que la save ne tient pas (`written_in_patches`) ; une écriture qui ne tient
+    pas attend que le parcours règle d'autres nœuds (≤ `MEM_WAIT_MAX`) ou que les correctifs
+    partent sur disque (`BgSave::draining`) — SAVE_DESIGN.md « État ». Test :
+    `evict_for_memory_reports_exact_keys` (les clés rendues sont exactement celles qui
+    disparaissent).
   - **cible = données vivantes estimées** (`live_estimate` = usage − place libre des blocs
     entamés du pool, que le GC rendra) : sinon l'éviction ne voit pas son effet et vide la
     base. L'admission reste stricte (registre).

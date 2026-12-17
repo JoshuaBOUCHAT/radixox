@@ -905,3 +905,61 @@ fn a_slow_subscriber_is_closed_early_under_maxmemory() {
     assert!(server.peak_anon() <= 48 * MB, "pic {} o pour 48 Mo", server.peak_anon());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Save sous `maxmemory` plein (MEMORY_ARCH.md §10.5, SAVE_DESIGN.md « Save sans COW ») :
+/// pendant le BGSAVE, les écritures continuent par l'éviction des nœuds déjà réglés par le
+/// parcours, ou attendent qu'il en règle d'autres, au lieu de recevoir `-OOM` ; jamais
+/// au-dessus du plafond (évincer dans des nœuds intacts les vidait dans les correctifs :
+/// 12,7 Mio au-dessus de 64 Mio) ; le dump est la vue T0.
+#[test]
+fn writes_keep_evicting_during_a_save() {
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("save-evict");
+    let server = spawn(
+        PORT,
+        &dir,
+        &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random"), ("RADIXOX_SAVE_ZSTD", "0")],
+    );
+    let mut c = common::conn(PORT);
+    let val = vec![b'v'; 200];
+    fill(&mut c, 400, |p, i| {
+        p.cmd("SET").arg(format!("k{i}")).arg(&val).ignore();
+    });
+    let m = settle(&mut c);
+    let t0_keys: u64 = redis::cmd("DBSIZE").query(&mut c).unwrap();
+    assert!(num(&m, "evicted_keys") > 0, "base pleine avant la save");
+    let (oom0, ev0) = (num(&m, "oom_rejected_commands"), num(&m, "evicted_keys"));
+    let reply: String = redis::cmd("BGSAVE").query(&mut c).unwrap();
+    assert_eq!(reply, "Background saving started");
+    let mut during = 0;
+    for b in 0.. {
+        let mut p = redis::pipe();
+        for i in 0..1000 {
+            p.cmd("SET").arg(format!("n{}", b * 1000 + i)).arg(&val).ignore();
+        }
+        let _ = p.query::<()>(&mut c);
+        during += 1000;
+        if info(&mut c)["rdb_bgsave_in_progress"] == "0" {
+            break;
+        }
+        assert!(b < 2000, "save trop longue");
+    }
+    let m = info(&mut c);
+    assert_eq!(m["rdb_last_bgsave_status"], "ok");
+    let (oom, evicted) = (num(&m, "oom_rejected_commands") - oom0, num(&m, "evicted_keys") - ev0);
+    assert!(evicted > 0, "éviction pendant la save");
+    // sans éviction pendant la save, presque toutes recevaient -OOM ; il en reste quand
+    // ce qu'elle a rendu est dans des blocs entamés que le GC n'a pas encore évacués. Les
+    // tampons de la save (morceaux de 2 Mio) sont pris sur les données : à 64 Mo, quelques
+    // milliers de clés évincées pour eux (pas de test de sur-éviction ici)
+    assert!(oom * 2 <= during, "{oom} -OOM sur {during} écritures pendant la save");
+    assert_eq!(num(&m, "maxmemory_cap_violations"), 0);
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mo", server.peak_anon());
+    let file = std::fs::read(dir.join("dump.rxd")).unwrap();
+    let dump = oxidart::parse_dump(oxidart::check_footer(&file).expect("pied valide")).expect("dump lisible");
+    assert_eq!(dump.entries.len() as u64, t0_keys, "dump = vue T0");
+    assert!(dump.entries.iter().all(|e| e.key.starts_with(b"k")), "rien d'écrit après T0");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

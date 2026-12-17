@@ -846,9 +846,32 @@ pendant la save, mais `free_step` la comptait comme du travail : la boucle au re
 dessus sans jamais donner sa tranche à la save (blocage). Elle ne compte plus pendant une
 save (`free_jobs_ready`).
 
-**Reste** : préallocation (`fallocate` / `ftruncate`) et 4 tampons dédiés ; `cow` peut
-encore grossir en mémoire pendant qu'un vidage est en vol (pas de contre-pression : admission
-avant la fenêtre) ; liste des valeurs gardées non bornée ; éviction et GC pendant la save ;
+**Fait : éviction pendant la save** (`maxmemory` et évicteur TTL). Premier essai, éviction
+partout : **12,7 Mio au-dessus d'un plafond de 64 Mio** (22 infractions) — évincer dans un
+nœud intact le vide dans les correctifs (mémoire en plus) alors que ce qu'il rend n'est que
+des trous du pool jusqu'au GC. Règle retenue :
+- l'éviction ne visite que les nœuds **déjà réglés** (`save_settled` : bit `intact` à 0 —
+  finis par le parcours, vidés, ou créés après T0) : aucun vidage, sauf un parent encore sur
+  le chemin du parcours qu'un enfant évincé vide (`normalize`), une fois par nœud au plus ;
+  la part évinçable grandit avec le parcours ;
+- seulement les valeurs que la save ne tient pas (`written_in_patches` : en ligne,
+  ≤ `COW_INLINE_MAX`) : grandes chaînes et conteneurs restent tenus jusqu'à la fin, les
+  évincer perdrait la clé sans rien rendre ;
+- admission : une écriture qui ne tient pas **attend** (≤ `MEM_WAIT_MAX`) que le parcours
+  règle d'autres nœuds (`save_walking`), sans réévincer à chaque réveil (sinon 64 clés par
+  milliseconde : 27k clés évincées pour 1 000 écritures) ; ou que les correctifs partent
+  sur disque (`BgSave::draining`) plutôt qu'évincer.
+Mesuré (test `writes_keep_evicting_during_a_save`, 64 Mio pleins, `allkeys-random`) :
+0 infraction ; `-OOM` pendant la save de ~100 % à 0–42 % ; reste dû aux trous que le GC
+n'a pas encore évacués et aux tampons de la save (morceaux de 2 Mio) pris sur les données
+(quelques Mio évincés pour eux à 64 Mio).
+
+**Reste** : préallocation (`fallocate` / `ftruncate`) et 4 tampons dédiés ; une écriture
+dans un nœud intact le vide sans que l'admission ne compte ce vidage (borné par nœud, mais
+pas réservé) ; liste des valeurs gardées non bornée ; lectures qui ne purgent toujours pas
+les clés expirées pendant une save (§2.C) ; `same_limit.sh` tendu à refaire machine au repos
+(mesuré pendant qu'un jeu prenait 2 cœurs : 49k ops/s contre 139k, -OOM 48 743 contre
+65 160 — chiffres de débit inutilisables) ;
 préchargements PF1/PF2 et pipeline du vidage ; séries triées fusionnées au chargement (v1 :
 insertion clé par clé) ; réécriture de l'AOF par le même mécanisme (elle passe déjà par le
 BGSAVE).

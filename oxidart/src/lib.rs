@@ -676,6 +676,18 @@ impl OxidArt {
         self.save.stats.pool_bytes += after.1.wrapping_sub(before.1) as i64;
     }
 
+    /// Le parcours de la save en cours n'a pas fini : des nœuds encore intacts seront réglés
+    /// (et deviendront évinçables, `save_settled`) au fil de ses tranches.
+    pub fn save_walking(&self) -> bool {
+        self.save.active && !self.save.walk_done
+    }
+
+    /// Le nœud n'a plus rien à donner à la save en cours (vidé, fini par le parcours, ou créé
+    /// après T0), ou pas de save : y écrire ne coûte aucun correctif.
+    fn save_settled(&self, idx: u32) -> bool {
+        !self.save.active || !self.save.intact.get(idx as usize)
+    }
+
     /// Parent et radix ne sont pas sérialisés : pas de barrière.
     pub(crate) fn set_parent(&mut self, idx: u32, parent: u32, radix: u8) {
         // SAFETY: `idx` désigne un nœud vivant (enfant qu'on rattache).
@@ -1619,13 +1631,11 @@ impl OxidArt {
     /// Une tranche de l'évicteur TTL : balayage **linéaire** du bitmap tagué (nœuds qui
     /// portent au moins un TTL) depuis le curseur, au plus `budget` nœuds ; chaque nœud
     /// visité perd ses valeurs expirées. Pas de tirage : chaque nœud tagué est vu une fois
-    /// par tour, la mémoire d'une clé expirée revient en au plus un tour. Rien pendant une
-    /// save (SAVE_DESIGN.md §2.C), le curseur reste où il est.
+    /// par tour, la mémoire d'une clé expirée revient en au plus un tour. Pendant une save,
+    /// les nœuds encore intacts sont sautés (les vider coûterait de la mémoire en plus,
+    /// comme pour l'éviction `maxmemory`) ; ils sont revus au tour suivant.
     pub fn evict_step(&mut self, budget: u32) -> EvictStep {
         let mut st = EvictStep::default();
-        if self.is_saving() {
-            return st;
-        }
         let mut at = self.evict_cursor;
         while st.visited < budget {
             let Some(idx) = self.map.next_tagged(at) else {
@@ -1635,6 +1645,9 @@ impl OxidArt {
             };
             at = idx + 1;
             st.visited += 1;
+            if !self.save_settled(idx) {
+                continue;
+            }
             let n = self.evict_node(idx);
             st.evicted += n;
             st.hit += (n > 0) as u32;
@@ -1646,9 +1659,6 @@ impl OxidArt {
     /// Un tour complet de l'évicteur TTL depuis le début (tests, appels forcés) ; rend le
     /// nombre de valeurs retirées.
     pub fn evict_expired(&mut self) -> usize {
-        if self.is_saving() {
-            return 0;
-        }
         self.evict_cursor = 0;
         self.evict_step(u32::MAX).evicted
     }
@@ -1730,8 +1740,13 @@ impl OxidArt {
     /// chaque nœud visité, ses clés (avec TTL si `volatile`) sont évincées, jusqu'à
     /// `max_keys`. `by_ttl` (`volatile-ttl`) : sur la fenêtre des `scan` nœuds tagués, le nœud
     /// qui porte l'échéance la plus proche. Chaque clé est rendue à `on_key` avant d'être
-    /// retirée (journal : `DEL`, l'éviction n'est pas déterministe). Rien pendant une save :
-    /// évincer une clé intacte forcerait une copie (MEMORY_ARCH.md §10.5).
+    /// retirée (journal : `DEL`, l'éviction n'est pas déterministe). Pendant une save, seuls
+    /// les nœuds déjà réglés sont visités (`save_settled` : finis par le parcours, ou créés
+    /// après T0) : évincer dans un nœud intact le viderait dans les correctifs, de la mémoire
+    /// en plus pour des valeurs qui ne reviennent qu'au GC (mesuré : 12,7 Mio au-dessus de
+    /// 64 Mio). Et seules les valeurs que la save ne tient pas sont évincées
+    /// (`written_in_patches`) : grandes chaînes et conteneurs restent tenus jusqu'à sa fin,
+    /// les évincer perdrait la clé sans rien rendre.
     pub fn evict_for_memory(
         &mut self,
         volatile: bool,
@@ -1742,9 +1757,12 @@ impl OxidArt {
         on_key: &mut impl FnMut(&[u8]),
     ) -> EvictStep {
         let mut st = EvictStep::default();
-        if self.is_saving() || self.window.is_open() {
+        if self.window.is_open() {
             return st;
         }
+        let saving = self.is_saving();
+        // SAFETY: `tag` est le tag actif de `val` (rendus ensemble par `Node::iter`).
+        let frees = move |tag: Tag, val: &ValUnion| !saving || unsafe { save::written_in_patches(tag, val) };
         let next = |a: &Self, at: u32| if volatile { a.map.next_tagged(at) } else { a.map.next_occupied(at) };
         let mut at = self.mem_cursor;
         if by_ttl {
@@ -1758,6 +1776,9 @@ impl OxidArt {
                 };
                 at = idx + 1;
                 st.visited += 1;
+                if !self.save_settled(idx) {
+                    continue;
+                }
                 let node = self.node(idx);
                 let own = node.has_val().then(|| node.exp_and_radix.exp()).flatten();
                 let min = node
@@ -1775,7 +1796,7 @@ impl OxidArt {
                 }
             }
             if let Some((t, idx)) = best {
-                let n = self.evict_entries(idx, |ttl, _, _| ttl.is_some_and(|x| x <= t), on_key);
+                let n = self.evict_entries(idx, |ttl, tag, val| ttl.is_some_and(|x| x <= t) && frees(tag, val), on_key);
                 st.evicted += n;
                 st.hit += (n > 0) as u32;
             }
@@ -1788,7 +1809,10 @@ impl OxidArt {
                 };
                 at = idx + 1;
                 st.visited += 1;
-                let n = self.evict_entries(idx, |ttl, tag, val| (!volatile || ttl.is_some()) && heat.cold(tag, val), on_key);
+                if !self.save_settled(idx) {
+                    continue;
+                }
+                let n = self.evict_entries(idx, |ttl, tag, val| (!volatile || ttl.is_some()) && heat.cold(tag, val) && frees(tag, val), on_key);
                 st.evicted += n;
                 st.hit += (n > 0) as u32;
             }

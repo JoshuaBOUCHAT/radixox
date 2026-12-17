@@ -921,9 +921,6 @@ fn save_mode_expired_get_keeps_node() {
     art.begin_save();
     assert_eq!(art.get(b"sess:a"), None);
     assert_eq!(art.node_count(), nodes, "une lecture ne libère rien pendant une save");
-    assert_eq!(art.evict_expired(), 0, "évicteur en pause pendant une save");
-    assert_eq!(art.node_count(), nodes);
-
     art.finish_save();
     assert_eq!(art.get(b"sess:a"), None);
     assert!(art.node_count() < nodes, "hors save, la clé expirée est nettoyée");
