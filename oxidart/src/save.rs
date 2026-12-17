@@ -703,6 +703,12 @@ pub struct SaveCursor {
     done: bool,
     /// Condensé du contenu écrit (DURABILITY_DESIGN.md §6.4).
     digest: Digest,
+    /// Grande chaîne en cours de copie (au-delà de `COPY_PIECE`) et octets déjà écrits :
+    /// elle part par morceaux, une tranche peut s'arrêter au milieu.
+    copying: Option<(SharedByte, usize)>,
+    /// Taille de sortie à partir de laquelle une tranche s'arrête
+    /// ([`OxidArt::save_step_limited`]).
+    limit: usize,
     /// Préfixe des termes du conteneur valart en cours.
     ctr_prefix: Option<crc32fast::Hasher>,
 }
@@ -778,6 +784,9 @@ impl SaveCursor {
         }
     }
 }
+
+/// Une chaîne plus longue part par morceaux de cette taille au moins.
+const COPY_PIECE: usize = 64 << 10;
 
 /// Profondeur du pipeline d'écriture : un enregistrement est écrit
 /// `PIPE_DEPTH` enregistrements après sa visite.
@@ -913,18 +922,43 @@ impl OxidArt {
             ctr_prefix: None,
             lser: None,
             bser: None,
+            copying: None,
+            limit: usize::MAX,
         }
     }
 
     /// Une tranche de save : écrit dans `out` jusqu'à épuiser `budget`
     /// (1 par nœud, 1 par valeur ou entrée, +1 par 4 KB). Retourne `true` quand le
     /// dump est complet (marqueur de fin écrit).
-    pub fn save_step(&mut self, cur: &mut SaveCursor, out: &mut Vec<u8>, mut budget: u32) -> bool {
+    pub fn save_step(&mut self, cur: &mut SaveCursor, out: &mut Vec<u8>, budget: u32) -> bool {
+        self.save_step_limited(cur, out, budget, usize::MAX)
+    }
+
+    /// Comme [`Self::save_step`], en s'arrêtant aussi dès que `out` atteint `limit` octets
+    /// (au premier point d'arrêt permis) : l'appelant écrit dans des tampons de taille fixe
+    /// (SAVE_DESIGN.md, « Tampons prêtés par la réserve du GC »). Une grande chaîne part par
+    /// morceaux ; une entrée de conteneur part entière (peut dépasser `limit`).
+    pub fn save_step_limited(&mut self, cur: &mut SaveCursor, out: &mut Vec<u8>, mut budget: u32, limit: usize) -> bool {
         if cur.done {
             return true;
         }
         cur.moved = false;
+        cur.limit = limit;
         loop {
+            if let Some((sb, off)) = &mut cur.copying {
+                // au moins un morceau par appel : la copie avance toujours
+                let room = limit.saturating_sub(out.len()).max(COPY_PIECE);
+                let n = (sb.len() - *off).min(room);
+                out.extend_from_slice(&sb[*off..*off + n]);
+                *off += n;
+                sub(&mut budget, 1 + (n >> 12) as u32);
+                if *off < sb.len() {
+                    // la copie elle-même est le progrès : pause permise
+                    cur.pause();
+                    return false;
+                }
+                cur.copying = None;
+            }
             let mark = out.len();
             let finished = match cur.container {
                 Container::None => true,
@@ -945,7 +979,7 @@ impl OxidArt {
             cur.zser = None;
             cur.lser = None;
             cur.bser = None;
-            if budget == 0 && cur.may_pause() {
+            if (budget == 0 || out.len() >= limit) && cur.may_pause() {
                 cur.pause();
                 return false;
             }
@@ -1209,6 +1243,13 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
     let mut p = cur.pending.pop_front().expect("enregistrement en attente");
     out.extend_from_slice(&p.head);
     match &p.val {
+        PVal::Bytes { sb, .. } if sb.len() > COPY_PIECE => {
+            // longueur puis octets par morceaux (`SaveCursor::copying`) : la sortie ne
+            // grossit jamais d'une grande valeur entière
+            put_varint(out, sb.len() as u64);
+            cur.copying = Some(((**sb).clone(), 0));
+            sub(budget, 1);
+        }
         PVal::Bytes { sb, .. } => {
             put_bytes(out, sb);
             sub(budget, 1 + (sb.len() >> 12) as u32);

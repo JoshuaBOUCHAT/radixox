@@ -17,7 +17,7 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 use alloc::collections::VecDeque;
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 use core::time::Duration;
 
 use crate::sys::Instant;
@@ -81,6 +81,8 @@ pub enum PageKind {
     Empty,
     /// Rendue par `MADV_DONTNEED` ; réutilisable comme une page neuve.
     Released,
+    /// Prêtée entière ([`lend_page`]) : prise sur la réserve du GC, tampon d'E/S d'une save.
+    Lent,
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +237,8 @@ pub struct Pool {
     by_free_mask: u32,
     empty_pages: VecDeque<(u32, Instant)>,
     released_pages: Vec<u32>,
+    /// Pages prêtées ([`lend_page`]) : au registre, comptées dans la réserve, hors GC.
+    lent_pages: Vec<u32>,
     cursors: [Cursor; CURSORS],
     windows: [Window; CURSORS],
     decay: Duration,
@@ -328,6 +332,7 @@ impl Pool {
             by_free: [NONE; BLOCKS_PER_PAGE as usize],
             by_free_mask: 0,
             empty_pages: VecDeque::new(),
+            lent_pages: Vec::new(),
             released_pages: Vec::new(),
             cursors: [NO_CURSOR; CURSORS],
             windows: [NO_WINDOW; CURSORS],
@@ -362,7 +367,60 @@ impl Pool {
             .filter(|ps| ps.evacuating)
             .map(|ps| (ps.free_mask & !ps.gone).count_ones() as u64)
             .sum();
-        (self.charged_pages * BLOCKS_PER_PAGE as u64 - self.held_blocks - self.gone_blocks - evac) * BLOCK as u64
+        let lent = self.lent_pages.len() as u64 * BLOCKS_PER_PAGE as u64;
+        (self.charged_pages * BLOCKS_PER_PAGE as u64 - self.held_blocks - self.gone_blocks - evac - lent) * BLOCK as u64
+    }
+
+    /// Ce que la réserve laisse au GC : la réserve moins les pages prêtées.
+    fn gc_budget(&self) -> u64 {
+        self.reserve().saturating_sub((self.lent_pages.len() * PAGE) as u64)
+    }
+
+    /// Prête une page entière (2 Mio, alignée sur la page) prise sur la réserve : une page
+    /// vide si elle en a, sinon une page neuve (déjà retirée de la limite des données avec
+    /// la réserve). `None` si la réserve est entièrement prêtée ou la plage pleine.
+    pub fn lend_page(&mut self) -> Option<NonNull<u8>> {
+        if ((self.lent_pages.len() + 1) * PAGE) as u64 > self.reserve() {
+            return None;
+        }
+        let p = if let Some((p, _)) = self.empty_pages.pop_back() {
+            p
+        } else {
+            let p = if let Some(p) = self.released_pages.pop() {
+                p
+            } else if self.next_page < self.nb_pages {
+                self.pages.push(PageState { free_mask: u32::MAX, gone: 0, state: PageKind::Released, prev: NONE, next: NONE, evacuating: false });
+                self.next_page += 1;
+                self.charge_meta();
+                self.next_page - 1
+            } else {
+                self.range_full += 1;
+                return None;
+            };
+            // toute la page au registre, même sans THP : elle sera écrite entière
+            crate::pages::charge(PAGE);
+            self.charged_pages += 1;
+            p
+        };
+        let ps = &mut self.pages[p as usize];
+        debug_assert!(ps.free_mask == u32::MAX && ps.gone == 0, "page prêtée non vide");
+        ps.state = PageKind::Lent;
+        self.lent_pages.push(p);
+        NonNull::new(self.block_addr(p * BLOCKS_PER_PAGE) as *mut u8)
+    }
+
+    /// Reprend une page de [`Self::lend_page`] : vide, gardée comme les autres pages vides
+    /// (rendue au système au-delà de la réserve, après `decay`).
+    ///
+    /// # Safety
+    /// `ptr` vient de `lend_page` et n'a pas encore été repris ; plus rien ne le lit
+    /// (pas d'écriture du noyau en vol).
+    pub unsafe fn take_back(&mut self, ptr: NonNull<u8>) {
+        let p = ((ptr.as_ptr() as usize - self.base) / PAGE) as u32;
+        let i = self.lent_pages.iter().position(|&q| q == p).expect("page non prêtée");
+        self.lent_pages.swap_remove(i);
+        self.pages[p as usize].state = PageKind::Empty;
+        self.empty_pages.push_back((p, Instant::now()));
     }
 
     pub fn stats(&self) -> Stats {
@@ -1041,7 +1099,9 @@ impl Pool {
     /// dépassent `vivants + réserve` (+ 1 page) ; sous charge à 15 %, 8 Mio récupérables et
     /// moins de blocs libres que la réserve (seuil 75 %).
     pub fn gc_want(&self, idle: bool, now: Instant) -> Option<Mark> {
-        if self.gc.running || self.suspended_until.is_some_and(|t| now < t) || self.held_blocks == 0 {
+        // réserve prêtée à une save : pas de passe (elle marquerait 0 bloc, comptée faible,
+        // et suspendrait le GC au-delà de la save)
+        if self.gc.running || self.suspended_until.is_some_and(|t| now < t) || self.held_blocks == 0 || self.gc_budget() < PAGE as u64 {
             return None;
         }
         let held = self.held_blocks * BLOCK as u64;
@@ -1077,7 +1137,7 @@ impl Pool {
         if mark == Mark::All {
             self.close_cursors(); // les blocs ouverts aussi : passe exhaustive
         }
-        let budget = if mark == Mark::All { u64::MAX } else { self.reserve() };
+        let budget = if mark == Mark::All { u64::MAX } else { self.gc_budget() };
         let mut sum: u64 = self.marked_list.iter().map(|&(b, _)| unsafe { *self.live.add(b as usize) } as u64 * 2).sum();
         // Blocs marquables : pris, fermés, non vides, pas déjà marqués.
         let markable = |me: &Self, ps: PageState, b: u32| {
@@ -1535,7 +1595,9 @@ pub fn gc_can_recover(need: u64) -> bool {
         let free = (p.held_blocks * BLOCK as u64).saturating_sub(p.live_bytes);
         // une passe tourne, ou `gc_want` en lancera une une fois pressée (pas pendant la
         // pause d'après une passe qui n'a rien trouvé à évacuer)
-        free >= need && (p.gc.running || (free >= WEAK_PASS && p.suspended_until.is_none_or(|t| Instant::now() >= t)))
+        free >= need
+            && (p.gc.running
+                || (free >= WEAK_PASS && p.gc_budget() >= PAGE as u64 && p.suspended_until.is_none_or(|t| Instant::now() >= t)))
     })
 }
 
@@ -1556,7 +1618,29 @@ pub fn reserve_bytes() -> u64 {
 /// mais déjà retirées de la limite des données. L'admission stricte les déduit (sinon
 /// comptées deux fois).
 pub fn reserve_held_bytes() -> u64 {
-    global().map_or(0, |p| ((p.empty_pages.len() * PAGE) as u64).min(p.reserve()))
+    global().map_or(0, |p| (((p.empty_pages.len() + p.lent_pages.len()) * PAGE) as u64).min(p.reserve()))
+}
+
+/// Prête une page entière (2 Mio, alignée) de la réserve du GC ([`Pool::lend_page`]) :
+/// tampon d'E/S d'une save, sans mémoire en plus. `None` sans pool ou réserve prêtée.
+pub fn lend_page() -> Option<NonNull<u8>> {
+    match global() {
+        Some(p) => p.lend_page(),
+        None => init().and_then(|p| p.lend_page()),
+    }
+}
+
+/// Reprend une page de [`lend_page`].
+///
+/// # Safety
+/// Comme [`Pool::take_back`].
+pub unsafe fn take_back(ptr: NonNull<u8>) {
+    unsafe { global().expect("pool").take_back(ptr) }
+}
+
+/// Pages que la réserve peut encore prêter (0 sans pool).
+pub fn lendable_pages() -> usize {
+    global().or_else(init).map_or(0, |p| (p.reserve() / PAGE as u64) as usize - p.lent_pages.len())
 }
 
 /// Voir [`Pool::gc_begin`] (0 sans pool).
@@ -1651,6 +1735,45 @@ mod tests {
 
     fn pool(pages: usize) -> Pool {
         Pool::new(pages * PAGE, Duration::ZERO, 16).unwrap()
+    }
+
+    /// Prêt de pages de la réserve (tampons d'une save) : au plus la réserve, au registre,
+    /// pas réutilisables par l'allocation, comptées dans la réserve tenue ; le GC ne démarre
+    /// pas de passe tant qu'il ne lui reste pas une page ; reprises comme pages vides.
+    #[test]
+    fn lent_pages_come_from_the_reserve() {
+        let mut p = pool(8);
+        let pages = (p.reserve() / PAGE as u64) as usize;
+        assert_eq!(pages, 2, "réserve minimale : 2 pages");
+        let charged = crate::pages::charged();
+        let a = p.lend_page().unwrap();
+        let b = p.lend_page().unwrap();
+        assert!(p.lend_page().is_none(), "pas au-delà de la réserve");
+        assert_eq!(a.as_ptr() as usize % PAGE, 0, "alignée sur la page");
+        assert_ne!(a, b);
+        // les pages, plus les tables par bloc des pages neuves
+        let added = crate::pages::charged() - charged;
+        assert!((2 * PAGE as u64..2 * PAGE as u64 + BLOCK as u64).contains(&added), "au registre : {added}");
+        assert_eq!(p.reusable_bytes(), 0, "pas servies par l'allocation");
+        assert_eq!(p.gc_budget(), 0);
+        assert!(p.gc_want(true, Instant::now()).is_none(), "pas de passe sans réserve");
+        // écrites entières, l'allocation passe à côté
+        unsafe { core::ptr::write_bytes(a.as_ptr(), 0xAB, PAGE) };
+        let x = p.alloc(100);
+        assert!((x as usize) < a.as_ptr() as usize || x as usize >= a.as_ptr() as usize + PAGE);
+        assert!((x as usize) < b.as_ptr() as usize || x as usize >= b.as_ptr() as usize + PAGE);
+        unsafe { p.free(x, 100) };
+        unsafe {
+            p.take_back(a);
+            p.take_back(b);
+        }
+        assert_eq!(p.stats().pages_empty, 2, "reprises comme pages vides");
+        assert_eq!(p.gc_budget(), p.reserve());
+        // une page reprise se prête de nouveau, sans nouvelle charge
+        let charged = crate::pages::charged();
+        let c = p.lend_page().unwrap();
+        assert_eq!(crate::pages::charged(), charged);
+        unsafe { p.take_back(c) };
     }
 
     #[test]

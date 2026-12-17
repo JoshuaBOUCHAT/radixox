@@ -701,6 +701,45 @@ fn eviction_during_save_keeps_t0_and_spares_held_values() {
     art.check();
 }
 
+/// Sortie bornée par tranche (`save_step_limited`) : une tranche ne dépasse jamais la
+/// limite de plus d'un morceau ou d'un enregistrement, une grande chaîne part par morceaux
+/// (écrasée pendant sa copie : la copie garde la vue T0), le dump relu est la vue T0.
+#[test]
+fn limited_slices_split_big_strings() {
+    const LIMIT: usize = 4096;
+    let mut art = OxidArt::new();
+    for i in 0..500 {
+        art.set(sb(&format!("k:{i:03}")), Value::from_str("petite"));
+    }
+    let big: String = (0..(1 << 20)).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    art.set(sb("k:big"), Value::String(sb(&big)));
+    art.set(sb("k:bif"), Value::String(sb(&big[..200_000])));
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    let mut slices = 0;
+    loop {
+        let mut piece = Vec::new();
+        let done = art.save_step_limited(&mut cur, &mut piece, 512, LIMIT);
+        // au plus la limite, plus un morceau de grande chaîne ou un enregistrement
+        assert!(piece.len() <= LIMIT + 64 * 1024 + 256, "tranche de {} octets", piece.len());
+        out.extend_from_slice(&piece);
+        slices += 1;
+        if slices == 3 {
+            art.set(sb("k:big"), Value::from_str("écrasée pendant la copie"));
+        }
+        if done {
+            break;
+        }
+    }
+    drop(cur);
+    art.finish_save();
+    assert!(slices > (1 << 20) / (64 * 1024), "copie par morceaux : {slices} tranches");
+    assert_eq!(decoded(&out), expect, "vue T0");
+    let (back, _) = reload(&out, 1);
+    assert_eq!(expected(&back), expect);
+}
+
 // ─── Condensé du contenu (DURABILITY_DESIGN.md §6.4, test 3) ─────────────────
 
 /// Le condensé calculé par le DFS de la save (tranches minimales, mutations
