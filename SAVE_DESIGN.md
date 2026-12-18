@@ -919,14 +919,15 @@ BGSAVE).
   index au-delà est créé après T0, donc déjà sauvé ; la mémoire de la save est bornée par
   là (1 bit par emplacement, ~600 Kio pour 5 M de nœuds), à prendre dans la réserve prête
   et à compter.
-- **Éviction dans un nœud non sauvé pendant une save : permise** (lève la règle de
-  3bc9aa8). La règle venait des trous non rendus ; avec l'éviction par blocs, le bloc est
-  rendu entier, et le vidage ne coûte que le tampon des correctifs (borné, part sur disque).
-  À vérifier par la mesure à 64 Mio pleins.
-- **Compactage des nœuds pendant une save** (à confirmer) : le parcours ne garde plus d'idx
-  (seulement `pos`), le gel n'a plus de raison d'être ; le bit `already_saved` suit le nœud
-  déplacé. Nécessaire pour que le GC évinceur rende des blocs de pages de nœuds pendant une
-  save.
+- **Éviction pendant une save : seulement dans les nœuds déjà sauvés** (règle de 3bc9aa8
+  maintenue). Évincer dans un nœud non sauvé est refusé : ça brise le contrat d'une save
+  exacte à T0. Conséquence pour le GC évinceur (MEMORY_ARCH §10.7) : au début d'une save,
+  presque rien n'est évinçable ; dans un bloc désigné, les valeurs de nœuds non sauvés sont
+  déplacées, jamais évincées, et le rendement des passes baisse d'autant.
+- **Compactage des nœuds pendant une save : permis** (décidé). Le parcours ne garde plus
+  d'idx (seulement `pos`), le gel n'a plus de raison d'être ; le bit `already_saved` suit
+  le nœud déplacé. Nécessaire pour que le GC évinceur rende des blocs de pages de nœuds
+  pendant une save.
 
 ### Questions ouvertes
 
