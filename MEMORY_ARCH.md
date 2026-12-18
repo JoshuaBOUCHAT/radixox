@@ -1175,6 +1175,20 @@ GC ordinaire (trous de DEL, d'expirations, d'écrasements) reste tel quel.
 3. le coût du parcours entier à grande échelle : une passe qui rend beaucoup de blocs d'un
    coup l'amortit, au prix d'une réserve prête plus grande.
 
+**Décisions de l'utilisateur (2026-12-18)** :
+- **Réserve prête : ~256 Kio** (4 blocs de 64 Kio) au départ, à ajuster par la mesure. Son
+  rôle : laisser les écritures attendre (et la save prendre ses tampons, SAVE_DESIGN
+  « Décisions 2026-12-18 ») pendant qu'une passe tourne.
+- **Désigner plus de blocs que nécessaire** : un bloc désigné n'est pas un bloc rendu net.
+  Les objets jamais évincés (pages de nœuds, chemins, conteneurs, valeurs tenues par la
+  save) et les valeurs chaudes gardées sont déplacés et consomment la réserve de
+  déplacement : sur 10 blocs désignés en LRU/LFU, peut-être 3 rendus nets. Proposition :
+  la passe mesure son **rendement** (blocs rendus nets / blocs désignés, moyenne glissante
+  des passes précédentes) et désigne `cible / rendement` blocs ; un bloc chargé surtout
+  d'objets non évinçables (compté à la passe précédente) passe en dernier.
+- La réserve de déplacement n'est plus prêtée à la save : le GC peut toujours faire sa
+  passe.
+
 **Mesure d'abord** : avant le code, une chronologie sur le scénario à 64 Mio (registre,
 limite, trous, réserves, évictions, passes, toutes les 50 ms) pour comparer `main` et le
 GC évinceur sur les mêmes courbes.

@@ -902,6 +902,32 @@ préchargements PF1/PF2 et pipeline du vidage ; séries triées fusionnées au c
 insertion clé par clé) ; réécriture de l'AOF par le même mécanisme (elle passe déjà par le
 BGSAVE).
 
+### Décisions de l'utilisateur (2026-12-18)
+
+- **Tampons de save hors de la réserve du GC** : le prêt de e1095c8 est retiré
+  (`pool::lend_page`, « GC sans passe pendant le prêt »). Avec le GC évinceur
+  (MEMORY_ARCH §10.7), le GC est l'éviction : le priver de passe pendant une save ramènerait
+  les `-OOM` de save. La save prend ses tampons comme n'importe quelle allocation, dans la
+  réserve prête (§10.7) ; ils ne coûtent de la mémoire que pendant la save.
+- **`SAVE_BUFS` = 4 × 256 Kio** par défaut (au lieu d'une page ou 1 Mio chacun), réglable
+  plus tard selon le disque et la limite.
+- **Une seule bitmap : `already_saved`**, un bit par index dans chaque slab logique
+  (nœuds oxidart, puis valart, ZSet, List). Elle ne dit que « déjà sauvé » : le parcours
+  ne sait pas et n'a pas à savoir si c'est lui ou un vidage dans les correctifs qui l'a
+  fait. C'est le sens actuel de `intact` inversé (renommage) ; à étendre aux autres slabs,
+  ce qui retire leurs images (`SaveBarrier`). Taille fixée à T0 (longueur du slab) : un
+  index au-delà est créé après T0, donc déjà sauvé ; la mémoire de la save est bornée par
+  là (1 bit par emplacement, ~600 Kio pour 5 M de nœuds), à prendre dans la réserve prête
+  et à compter.
+- **Éviction dans un nœud non sauvé pendant une save : permise** (lève la règle de
+  3bc9aa8). La règle venait des trous non rendus ; avec l'éviction par blocs, le bloc est
+  rendu entier, et le vidage ne coûte que le tampon des correctifs (borné, part sur disque).
+  À vérifier par la mesure à 64 Mio pleins.
+- **Compactage des nœuds pendant une save** (à confirmer) : le parcours ne garde plus d'idx
+  (seulement `pos`), le gel n'a plus de raison d'être ; le bit `already_saved` suit le nœud
+  déplacé. Nécessaire pour que le GC évinceur rende des blocs de pages de nœuds pendant une
+  save.
+
 ### Questions ouvertes
 
 - `COW_SERIALIZE_MAX` (16 Kio = `POOL_MAX_LEN` ?), `COW_FLUSH_MAX_BYTES`, plafond de la liste
