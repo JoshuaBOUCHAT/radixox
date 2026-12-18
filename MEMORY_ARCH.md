@@ -1189,6 +1189,89 @@ GC ordinaire (trous de DEL, d'expirations, d'écrasements) reste tel quel.
 - La réserve de déplacement n'est plus prêtée à la save : le GC peut toujours faire sa
   passe.
 
+**Suite des discussions (2026-12-18, en attente : l'utilisateur y reviendra)** :
+
+*Désignation et arbitrage (décidé)* : on désigne d'abord les blocs **avec le moins de
+résidents** ; dans un bloc désigné, chaque valeur est **déplacée ou évincée selon son score**
+LRU/LFU ; en `allkeys-random`, toutes les clés du bloc sont évincées. Rendement de départ
+proposé 0,3 (exemple de l'utilisateur : 10 blocs désignés → ~3 rendus), puis moyenne
+glissante.
+
+*Unité d'éviction* : la **clé** (un `DEL` propagé à l'AOF et aux réplicas), jamais une
+`SharedByte` seule (un membre de ZSet ou un champ de Hash retiré seul corromprait les
+données). Le bloc est l'unité de mémoire rendue, la clé l'unité de suppression.
+
+*Contrat v1 proposé par l'utilisateur (à confirmer)* : **seules les clés chaîne sont
+évincées.**
+- Petites chaînes (≤ 16 Kio, pool) : par blocs, curseur `VALUE`, et **`VALUE_TTL`** pour les
+  clés à TTL (idée de l'utilisateur : les valeurs à TTL dans leurs propres blocs, par
+  construction). Sous `volatile-*`, seuls les blocs `VALUE_TTL` sont désignés ; l'expiration
+  ordinaire troue `VALUE_TTL` et plus `VALUE` (répond en partie à la question 2 ci-dessus).
+- Grandes chaînes (> 16 Kio, `large.rs`, hors pool) : jamais dans un bloc ; échantillonnage
+  par clés (l'évicteur actuel restreint à elles, filtré sur le TTL sous `volatile-*`). Sans
+  ça, une base de valeurs de 100 Kio n'est pas évinçable. Les évincer rend tout de suite.
+- Conteneurs et entiers : **jamais évincés**. Plus de chaîne à évincer → `-OOM` (écart avec
+  Redis, à documenter : README, `INFO`). Une écriture sur un conteneur prend sa place en
+  évinçant des chaînes.
+- Les structures suivent **par ruissellement** : une clé évincée libère nœud et chemin
+  (trous des blocs de structures), réutilisés par les nouvelles clés, compactés par le GC
+  ordinaire. À mesurer : les nouvelles clés ne tombent pas toujours dans les mêmes classes
+  de pages. L'admission distingue les trous de structures (pour les nœuds) de ceux des
+  valeurs.
+- Un TTL changé après coup (`EXPIRE`, `PERSIST`, `KEEPTTL`) n'entraîne pas de recopie : le
+  GC reclasse la valeur dans le bon curseur quand il la déplace, d'après le TTL du nœud.
+- Le TTL doit être connu avant d'allouer la valeur : `SET k v EX 10` donne l'option après
+  la valeur ; le parseur lit les options avant d'allouer (commande entière dans le tampon).
+- v2 : **tranches d'échéance** (Segcache), un curseur par tranche (ex. < 1 min, < 10 min,
+  < 1 h, au-delà) : un bloc dont la dernière échéance est passée est mort entier, sans
+  recopie (les clés restent à retirer de l'arbre). 4 tranches × 2 curseurs × 64 Kio =
+  512 Kio fixes : pour plus tard.
+
+*Variante écartée si le contrat v1 tient* : arbitrer entre types par une **température de
+coupure commune** `h` sortie par la passe (chaînes par blocs, conteneurs et entiers par
+échantillonnage sous `h`, `random` au prorata des octets). Trouvé en passant : seules les
+chaînes ont un compteur de chaleur (`value::heat_raw`) ; `Heat::cold` tient conteneurs et
+entiers pour toujours froids (un ZSet très lu est évincé avant une chaîne jamais lue). À
+corriger si on évince un jour autre chose que des chaînes (1 octet dans l'en-tête des
+conteneurs).
+
+*État du code sur la séparation des blocs* (`radixox-lib/src/pool.rs`) : un bloc n'appartient
+qu'à un curseur. Déjà à part : `STRUCT` (+ survivants : pages de nœuds `packed`/`small`/
+`space`, débordements valart, petits ZSet), nurseries 16–128 o (`class_alloc`, pages de
+nœuds), `HANDLED` (+ survivants : objets à poignée des ZSet), grands objets hors pool.
+**`MAIN` mélange** valeurs chaîne, chemins (`CompactPath` passe par `short_alloc`), membres
+de conteneurs valart, temporaires (arguments parsés, réponses) ; `SURVIVOR` remélange tout.
+À faire : curseur choisi **au parsing** selon la commande (la valeur de SET est allouée à
+`cmd.rs:601`, avant l'exécution) : `VALUE` / `VALUE_TTL` pour les valeurs, `PATH` pour les
+chemins, `MEMBER` pour les membres, pool court pour les temporaires (« pool court des
+temporaires », §5, jamais fait). Zéro copie de plus ; coût : un bloc ouvert de 64 Kio par
+curseur et par curseur de survivants. Écartée : recopie dans `VALUE` à l'insertion
+(`donors-wip`, une copie par SET).
+
+*Ordre proposé* (sur main, un commit par étape verte) :
+1. chronologie de référence (ci-dessous) à 64 Mio pleins, `main` ;
+2. curseurs `VALUE` / `VALUE_TTL` au parsing, rien d'autre ; mesurer que ça ne coûte ni débit
+   ni RAM ;
+3. GC évinceur sur ces blocs seulement ; grandes chaînes par clés ;
+4. admission : attente de la passe, retrait de l'éviction par clés des petites chaînes ;
+5. cas de la save (nœuds non sauvés déplacés, compactage des nœuds permis, SAVE_DESIGN
+   « Décisions 2026-12-18 ») ;
+6. ensuite : `PATH`, `MEMBER`, temporaires, tranches d'échéance, thread de fusion de la save.
+Critère des étapes 1–4 : 0 `-OOM` et 0 infraction à 64 Mio pleins avec des chaînes.
+
+*Propositions sans réponse* : alterner une tranche de GC et une tranche de commandes pendant
+qu'une écriture attend (les lectures continuent) au lieu d'enchaîner les tranches jusqu'à
+`MEM_WAIT_MAX` ; plafond de désignation par passe (éviter la sur-éviction de `donors-wip`) ;
+coût du parcours entier (~0,25 s à 15 M de clés) accepté et amorti en désignant plus de
+blocs par passe sur les grandes bases, à mesurer à 1 M de clés.
+
+*Positionnement* (de mémoire, non vérifié) : Redis/Valkey ne bornent pas le processus
+(compteur de l'allocateur, fork et tampons hors compte) ; memcached a des classes de slabs
+et un rééquilibrage, sans persistance ni structures riches ; Segcache fait l'éviction par
+segments et par TTL, cache pur ; Dragonfly a une save sans fork, `maxmemory` approximatif ;
+Garnet déborde sur disque au lieu d'évincer. Aucun ne réunit borne stricte au cgroup,
+éviction par blocs, save exacte à T0 sans fork ni COW et conteneurs Redis.
+
 **Mesure d'abord** : avant le code, une chronologie sur le scénario à 64 Mio (registre,
 limite, trous, réserves, évictions, passes, toutes les 50 ms) pour comparer `main` et le
 GC évinceur sur les mêmes courbes.
