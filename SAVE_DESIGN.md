@@ -929,6 +929,54 @@ BGSAVE).
   le nœud déplacé. Nécessaire pour que le GC évinceur rende des blocs de pages de nœuds
   pendant une save.
 
+### Save brute + thread de fusion (décision de l'utilisateur, 2026-12-18)
+
+Remplace les « séries triées fusionnées par le chargeur » et le passage par `<tmp>.cow`
+relu en fin de dump.
+
+- **La save écrit deux fichiers bruts, sans zstd** : flux principal (trié) et flux des
+  correctifs (séries triées, une par tampon de 256 Kio). Plus de contexte zstd dans le
+  thread métier (aujourd'hui niveau 3 en flux, fenêtre 1 Mio : ~2,5 Mio non comptés). La
+  save T0 est valide dès que la paire est écrite et `fsync` : `LASTSAVE` à ce moment.
+- **Les 4 tampons de la save (4 × 256 Kio = 1 Mio) sont prêtés au thread de fusion** :
+  aucune allocation de plus, une nouvelle save ne démarre pas avant leur retour (« une save
+  à la fois »). Le thread lit la paire, fusionne en un seul flux trié, compresse, écrit,
+  `fsync`, prévient la boucle (`eventfd`) ; le thread métier fait le `rename` et reprend les
+  tampons. Plantage pendant la fusion : au démarrage, la paire est fusionnée puis chargée
+  (même code). Le chargeur ne lit plus qu'un flux trié (construction en masse).
+- **Le thread ne touche à rien du métier** : ni l'allocateur global (mono-thread, sans
+  atomiques), ni les slabs, ni les statiques. E/S bloquantes (`pread` / `pwrite`, `O_DIRECT`).
+- **zstd sans allocation** : `ZSTD_initStaticCCtx` dans un tampon fourni (feature
+  `experimental` de `zstd-safe`, déjà active). Compression par morceaux (`ZSTD_compressCCtx`,
+  une trame par morceau de 64 Kio) : la fenêtre est le morceau lui-même, pas de tampon de
+  fenêtre en plus. Mesuré (`ZSTD_estimateCCtxSize_usingCParams`, libzstd 1.6.0) :
+
+  | niveau | fenêtre | contexte |
+  |---|---|---|
+  | 3 | 8 / 16 / 32 / 64 Kio | 71 / 117 / 209 / 393 Kio |
+  | 19 | 8 / 32 / 128 / 256 Kio | 256 / 512 / 2 304 / 3 328 Kio |
+
+  v1 retenue : **niveau 3, fenêtre 64 Kio (`windowLog` 16, `hashLog`/`chainLog` 14)**. Plus
+  fort plus tard (budget plus grand, à mesurer sur un vrai dump). Chargeur : `DCtx` ~93 Kio,
+  chaque trame décompressée d'un coup dans 64 Kio.
+- **Budget v1 du thread (1 Mio = les 4 tampons)** :
+
+  | usage | taille |
+  |---|---|
+  | pile (page de garde `mprotect` comprise) | 240 Kio |
+  | contexte zstd (niveau 3, fenêtre 64 Kio) | 393 Kio |
+  | morceau fusionné brut (= fenêtre, entrée de zstd) | 64 Kio |
+  | sortie compressée (`ZSTD_compressBound(64 Kio)`, alignée `O_DIRECT`) | 68 Kio |
+  | lecture du flux principal | 128 Kio |
+  | lecture des correctifs | 128 Kio |
+  | marge | 3 Kio |
+
+  Pile à 240 Kio et non 256 pour tenir dans 1 Mio ; à réduire après mesure de la pile
+  réelle (zstd en un coup en demande peu).
+- **Correctifs à plusieurs séries** : la lecture des correctifs est découpée en fenêtres de
+  4 Kio par série, 32 séries par passe. Au-delà (correctifs > 8 Mio), passes
+  intermédiaires sur le fichier des correctifs. Cas courant : correctifs ~1 % du dump.
+
 ### Questions ouvertes
 
 - `COW_SERIALIZE_MAX` (16 Kio = `POOL_MAX_LEN` ?), `COW_FLUSH_MAX_BYTES`, plafond de la liste
