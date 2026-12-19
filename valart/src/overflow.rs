@@ -488,31 +488,6 @@ pub(crate) fn swar_find(word: u64, byte: u8) -> Option<usize> {
     }
 }
 
-impl SetOverflow {
-    /// Copie bit à bit du bloc pour une image de save : les entrées ne sont
-    /// pas clonées (pas de refcount). Libérer avec [`Self::free_shallow`],
-    /// jamais dropper.
-    pub(crate) fn shallow_copy(&self) -> core::mem::ManuallyDrop<Self> {
-        let layout = self.block_layout();
-        unsafe {
-            let raw = block_zalloc(layout);
-            if raw.is_null() {
-                handle_alloc_error(layout);
-            }
-            core::ptr::copy_nonoverlapping(self.base_ptr(), raw, layout.size());
-            let tagged = (raw as usize | self.class() as usize) as *mut u8;
-            core::mem::ManuallyDrop::new(Self {
-                ptr: NonNull::new_unchecked(tagged),
-            })
-        }
-    }
-
-    /// Libère le bloc d'une copie superficielle sans dropper ses entrées.
-    pub(crate) fn free_shallow(copy: core::mem::ManuallyDrop<Self>) {
-        unsafe { block_free(copy.base_ptr(), copy.block_layout()) };
-    }
-}
-
 impl Default for SetOverflow {
     fn default() -> Self {
         Self::new()
@@ -970,31 +945,6 @@ impl HashOverflow {
     pub fn pop(&mut self) -> Option<(u8, u8, SharedByte, SharedByte, u32)> {
         let last = self.len().checked_sub(1)?;
         Some(self.swap_remove(last))
-    }
-}
-
-impl HashOverflow {
-    /// Copie bit à bit du bloc pour une image de save : les entrées ne sont
-    /// pas clonées (pas de refcount). Libérer avec [`Self::free_shallow`],
-    /// jamais dropper.
-    pub(crate) fn shallow_copy(&self) -> core::mem::ManuallyDrop<Self> {
-        let layout = self.block_layout();
-        unsafe {
-            let raw = block_zalloc(layout);
-            if raw.is_null() {
-                handle_alloc_error(layout);
-            }
-            core::ptr::copy_nonoverlapping(self.base_ptr(), raw, layout.size());
-            let tagged = (raw as usize | self.class() as usize) as *mut u8;
-            core::mem::ManuallyDrop::new(Self {
-                ptr: NonNull::new_unchecked(tagged),
-            })
-        }
-    }
-
-    /// Libère le bloc d'une copie superficielle sans dropper ses entrées.
-    pub(crate) fn free_shallow(copy: core::mem::ManuallyDrop<Self>) {
-        unsafe { block_free(copy.base_ptr(), copy.block_layout()) };
     }
 }
 

@@ -1638,3 +1638,61 @@ fn containers_written_during_save_are_t0() {
         assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
     }
 }
+
+/// ZSet grands et petits écrits pendant la save : ZADD sur un ZSet existant (nœud oxidart
+/// intouché, liaison par la commande), ZREM, ZINCRBY, ZPOP, ZREMRANGEBYRANK (plages coupées
+/// au-delà de `CUT_MIN`), passage petit ↔ grand, RENAME, DEL, EXPIRE. Dump = T0, rechargé
+/// (morceaux fusionnés, condensé vérifié).
+#[test]
+fn zsets_written_during_save_are_t0() {
+    use radixox_lib::cmd::ZRangeBy;
+    for seed in 0..16u64 {
+        let mut rng = Rng(0x25E7_0B1C ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut art = OxidArt::new();
+        art.set_now(1_000);
+        let names = ["za", "zb", "zc", "zs", "zt", "x"];
+        for (z, n) in [("za", 3000), ("zb", 2000), ("zc", 600), ("zs", 100), ("zt", 20)] {
+            let pairs: Vec<_> = (0..n).map(|i| ((i % 97) as f64, format!("m{i}"))).collect();
+            art.cmd_zadd(sb(z), &pairs, None).unwrap();
+        }
+        for i in 0..100 {
+            art.set(sb(&format!("k{i:03}")), Value::String(sb("v")));
+        }
+        let expect = expected(&art);
+        let mut out = Vec::new();
+        let mut cur = art.save_start(&mut out);
+        while !art.save_step(&mut cur, &mut out, 1 + rng.below(60) as u32) {
+            for _ in 0..rng.below(6) {
+                let k = names[rng.below(names.len() as u64) as usize];
+                let m = format!("m{}", rng.below(3500));
+                match rng.below(14) {
+                    0..=3 => drop(art.cmd_zadd(sb(k), &[(rng.below(200) as f64, m)], None)),
+                    4..=5 => drop(art.cmd_zrem(k.as_bytes(), &[m])),
+                    6 => drop(art.cmd_zincrby(sb(k), 1.5, m)),
+                    7 => drop(art.cmd_zpop(k.as_bytes(), rng.below(2) == 0, 1 + rng.below(40))),
+                    8 => {
+                        let lo = rng.below(400) as i64;
+                        drop(art.cmd_zremrange(k.as_bytes(), ZRangeBy::Rank(lo, lo + rng.below(700) as i64)));
+                    }
+                    9 => {
+                        let d = names[rng.below(names.len() as u64) as usize];
+                        art.rename(k.as_bytes(), d.as_bytes(), false);
+                    }
+                    10 if rng.below(4) == 0 => {
+                        art.del(k.as_bytes());
+                    }
+                    11 => {
+                        art.expire(sb(k), Duration::from_secs(100));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(cur);
+        assert!(art.save.binds.is_empty(), "racines encore liées en fin de save");
+        art.finish_save();
+        assert_eq!(decoded(&out), expect, "graine {seed}");
+        let (back, _) = reload(&out, art.now);
+        assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
+    }
+}

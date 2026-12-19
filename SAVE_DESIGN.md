@@ -1124,5 +1124,42 @@ liste d'octets différés ni de copie T0 des seaux de collision (`valart/src/sav
   during_save_are_t0` (gros Hash/Set, HSET/HDEL/SADD/SREM/SPOP/RENAME/DEL/EXPIRE pendant le
   parcours, rechargé avec condensé) ; contrôle négatif : sans vidage, les deux échouent.
 
-Reste (conteneurs) : ZSet, List, bitset gardent encore leurs images (`SaveBarrier`) ;
-GC du pool sur valart pendant la save (plus d'images : à rouvrir).
+#### ZSet (format v7, 2026-12-19)
+
+`oxidart/src/zset/save.rs`, même règle :
+
+- **Bits intacts** : en-têtes (slab des ZSet) et feuilles du B+tree. Les nœuds internes
+  et l'index ne sont jamais lus (le rechargement les reconstruit).
+- **Vidage** :
+  - `zset_mut` (seul point de passage des écritures) pose le ZSet en cours ;
+  - `leaf_mut` / `free_leaf` vident une feuille intacte, étiquetée par ce ZSet ;
+  - l'en-tête intact d'une petite forme vide ses entrées à la première écriture ;
+  - celui d'une grande forme n'a rien à vider.
+- **Parcours** (`ZSer`) : feuilles dans l'ordre, morceau par feuille intacte.
+  - Entre deux tranches il ne garde que la dernière clé `(score, poignée)` vue et
+    redescend (`lower_bound`) jusqu'à l'entrée strictement suivante.
+  - Les poignées libérées pendant la save sont différées : la clé reste comparable.
+  - Un ZSet redevenu petit a vidé ses feuilles en les libérant.
+- **Plages coupées** (`cut_middle`) : feuilles décrochées sans écriture et gardées
+  (`lazy`, gelé pendant la save). Elles sont notées (`note_cut`) et leurs feuilles
+  intactes sont vidées à la fin du parcours de leur ZSet. Il faut les reprendre avant
+  de délier (`absorb_zset_parts`).
+- **Liaison par la commande** : ZADD sur un ZSet existant ne touche pas le nœud oxidart
+  de la clé (`ensure_container`). Tant que son parcours n'a pas commencé
+  (`zset::save::unvisited`, bitmap `pending`), la commande lie donc elle-même le ZSet à
+  sa clé (`OxidArt::zset_w` → `OxidSave::bind_live`). Cette clé et son échéance sont
+  encore T0 : un nœud ni parcouru ni vidé n'a pas changé.
+- **Liaisons** : `binds` est indexé par espace (`NS_VAL`, `NS_ZSET`) et racine ;
+  correctifs `T_ZSET_PART` (10).
+- **Condensé v7 des ZSet** : un terme par entrée (préfixe, membre, score), plus un terme
+  de présence. Le cardinal T0 d'un grand ZSet n'est pas connu de la save. Un dump v ≤ 6
+  se vérifie avec l'ancienne formule (`content_digest_v`, `value_terms(…, version)`).
+- **Chargeur** : en v7, les premières entrées vont en tampon tant que la petite forme
+  suffit ; ensuite la grande se construit au fil des morceaux (`zset_large` avec tête).
+  Les parts sont ajoutées par `zset.add` (un doublon = dump invalide).
+- **Tests** : `zsets_written_during_save_are_t0` (16 graines). Il échoue si l'on retire
+  le vidage des feuilles, la liaison par la commande ou les plages coupées.
+
+Reste (conteneurs) : List et bitset gardent encore leurs images (`SaveBarrier`). Il faut
+aussi rouvrir le GC du pool sur valart pendant la save, maintenant qu'il n'y a plus
+d'images.

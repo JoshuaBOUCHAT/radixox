@@ -266,6 +266,7 @@ impl ZLarge {
         {
             cut = n;
             self.stale += n;
+            super::save::note_cut(zset, &stack);
             super::lazy::bury(zset, stack);
         }
         for _ in 0..(hi - lo) - cut {

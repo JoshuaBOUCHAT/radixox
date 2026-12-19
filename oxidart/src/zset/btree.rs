@@ -145,7 +145,7 @@ fn leaf(i: u32) -> &'static Leaf {
 /// sont ce que la save lit, en suivant leur chaînage T0 ; SAVE_DESIGN.md §2.A).
 #[inline]
 fn leaf_mut(i: u32) -> &'static mut Leaf {
-    super::save::before_leaf_write(i, || *leaf(i));
+    super::save::before_leaf_write(i);
     let n = unsafe { slab().get_unchecked_mut(i) };
     debug_assert_eq!(n.kind, LEAF, "feuille attendue");
     unsafe { &mut n.body.leaf }
@@ -153,13 +153,28 @@ fn leaf_mut(i: u32) -> &'static mut Leaf {
 
 /// Libère une feuille (point de passage, comme [`leaf_mut`]).
 fn free_leaf(i: u32) {
-    super::save::before_leaf_write(i, || *leaf(i));
+    super::save::before_leaf_write(i);
     slab().remove(i);
 }
 
-/// Feuille T0 `i` pour la save : celle du slab si intacte, sinon son image.
-pub(crate) fn leaf_t0<R>(i: u32, f: impl FnOnce(&Leaf) -> R) -> R {
-    super::save::take_leaf(i, |img| f(img.unwrap_or_else(|| leaf(i))))
+/// Feuille `i` (save : vidage et parcours).
+#[inline]
+pub(crate) fn leaf_ref(i: u32) -> &'static Leaf {
+    leaf(i)
+}
+
+/// Feuilles des sous-arbres `stack` (`(nœud, hauteur)`, comme [`BTree::free_step`]), sans
+/// rien modifier (save : plages coupées).
+pub(crate) fn subtree_leaves(stack: &[(u32, u8)], mut f: impl FnMut(u32)) {
+    let mut todo = stack.to_vec();
+    while let Some((i, h)) = todo.pop() {
+        if h == 0 {
+            f(i);
+        } else {
+            let node = internal(i);
+            todo.extend(node.child[..node.n as usize].iter().map(|&c| (c, h - 1)));
+        }
+    }
 }
 
 impl Leaf {

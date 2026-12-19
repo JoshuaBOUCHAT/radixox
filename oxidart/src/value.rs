@@ -270,10 +270,10 @@ pub(crate) fn free_zset(idx: u32) {
 pub(crate) fn zset_ref(idx: u32) -> &'static ZSet {
     zset_slab().get(idx).unwrap()
 }
-/// Point de passage de toute modification d'un ZSet (en-tête ou petite forme) : barrière
-/// de save.
+/// Point de passage de toute modification d'un ZSet (en-tête, petite forme, feuilles) :
+/// vidage de save (`zset::save`).
 pub(crate) fn zset_mut(idx: u32) -> &'static mut ZSet {
-    crate::zset::save::before_header_write(idx, || crate::zset::save::ZImage::of(zset_ref(idx)));
+    crate::zset::save::before_zset_write(idx);
     zset_slab().get_mut(idx).unwrap()
 }
 

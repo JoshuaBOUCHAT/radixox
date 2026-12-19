@@ -220,7 +220,24 @@ impl OxidArt {
         let idx = self
             .ensure_container(&key, ttl, Tag::ZSet, || alloc_zset(ZSet::new()))
             .map_err(|_| TypeError::ValueNotSet)?;
-        Ok(zset_mut(idx))
+        Ok(self.zset_w(&key, idx))
+    }
+
+    /// Point de passage des commandes qui écrivent le ZSet `idx` de `key` : pendant une
+    /// save, lié à sa clé (les feuilles vidées porteront la clé T0, `OxidSave::bind_live`).
+    #[inline]
+    pub(crate) fn zset_w(&mut self, key: &[u8], idx: u32) -> &'static mut ZSet {
+        if crate::zset::save::unvisited(idx) {
+            let exp = self.find_value(key).and_then(|(_, _, _, exp)| exp);
+            self.save.bind_live(Tag::ZSet, idx, key, exp);
+        }
+        zset_mut(idx)
+    }
+
+    /// ZSet existant de `key`, pour écriture ([`zset_w`](Self::zset_w)).
+    pub(crate) fn zset_for_write(&mut self, key: &[u8]) -> Option<&'static mut ZSet> {
+        let idx = self.get_ref(key)?.zset_idx().ok()?;
+        Some(self.zset_w(key, idx))
     }
 
     /// ZADD : nombre de membres ajoutés (les mises à jour ne comptent pas).
@@ -260,7 +277,8 @@ impl OxidArt {
             let Some(val) = self.get_ref(&key) else {
                 return Ok(if flags.incr { ZAddReply::Score(None) } else { ZAddReply::Count(0) });
             };
-            zset_mut(val.zset_idx().map_err(|_| TypeError::ValueNotSet)?)
+            let idx = val.zset_idx().map_err(|_| TypeError::ValueNotSet)?;
+            self.zset_w(&key, idx)
         } else {
             self.get_zset_mut(ttl, key)?
         };
@@ -428,7 +446,8 @@ impl OxidArt {
             let Some(val) = self.get_ref(key) else {
                 return Ok(Vec::new());
             };
-            let zset = zset_mut(val.zset_idx()?);
+            let idx = val.zset_idx()?;
+            let zset = self.zset_w(key, idx);
             let n = (count as usize).min(zset.len());
             let picked: Vec<(SharedByte, f64)> = if max {
                 zset.iter_back_from_n(zset.len().wrapping_sub(1), n).take(n).map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect()
@@ -457,7 +476,7 @@ impl OxidArt {
             if lo >= hi {
                 return Ok(0);
             }
-            let zset = zset_mut(idx);
+            let zset = self.zset_w(key, idx);
             let removed = match zset {
                 // grande plage : feuilles du milieu décrochées d'un coup, rendues par tranches
                 ZSet::Large(z) => z.remove_range(idx, lo as u32, hi as u32) as u64,
@@ -571,7 +590,8 @@ impl OxidArt {
             let Some(val) = self.get_ref(key) else {
                 return Ok(0);
             };
-            let zset = zset_mut(val.zset_idx()?);
+            let idx = val.zset_idx()?;
+            let zset = self.zset_w(key, idx);
             let removed = members.iter().filter(|m| zset.remove(m.as_ref()).is_some()).count() as u32;
             (removed, zset.is_empty())
         };

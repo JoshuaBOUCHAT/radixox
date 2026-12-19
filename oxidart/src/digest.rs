@@ -128,10 +128,41 @@ pub(crate) fn seq_term(key: &[u8], ty: u8, exp: Option<u64>, (sum, card): (u64, 
     h
 }
 
-/// Termes des entrées d'un Hash/Set décodé, sans le terme de tête (morceau v6 d'une clé
+/// Terme de présence d'un conteneur dont les entrées ont chacune leur terme (ZSet depuis
+/// la v7) : le cardinal T0 n'est pas connu de la save, les entrées le donnent.
+#[inline]
+pub(crate) fn presence_term(key: &[u8], ty: u8, exp: Option<u64>) -> Hasher {
+    prefix(key, ty | HEAD, exp)
+}
+
+/// Terme d'une entrée de ZSet (v7) : préfixe, membre, score.
+#[inline]
+fn zset_entry(p: &Hasher, m: &[u8], score: f64) -> Hasher {
+    let mut h = p.clone();
+    part(&mut h, m);
+    part(&mut h, &score.to_le_bytes());
+    h
+}
+
+/// Termes des entrées d'un ZSet (v7) et sa présence.
+fn zset_terms<'a>(d: &mut Digest, key: &[u8], exp: Option<u64>, items: impl Iterator<Item = (u64, &'a [u8])>) {
+    let p = prefix(key, format::T_ZSET, exp);
+    for (s, m) in items {
+        d.add(zset_entry(&p, m, crate::zset::decode_score(s)));
+    }
+    d.add(presence_term(key, format::T_ZSET, exp));
+}
+
+/// Termes des entrées d'un conteneur décodé, sans le terme de tête (morceau d'une clé
 /// sautée au reload).
 pub(crate) fn entry_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value) {
     match v {
+        Value::ZSet(z) => {
+            let p = prefix(key, format::T_ZSET, exp);
+            for (s, m) in z.iter() {
+                d.add(zset_entry(&p, m, crate::zset::decode_score(s)));
+            }
+        }
         Value::Hash(fields) => {
             let p = prefix(key, format::T_HASH, exp);
             for (f, v) in fields {
@@ -153,8 +184,9 @@ pub(crate) fn entry_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
     }
 }
 
-/// Termes d'une valeur décodée (parcours de l'arbre, clés sautées au reload).
-pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value) {
+/// Termes d'une valeur décodée (parcours de l'arbre, clés sautées au reload), selon la
+/// `version` du dump.
+pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value, version: u8) {
     match v {
         Value::String(b) => {
             let mut h = prefix(key, format::T_STRING, exp);
@@ -185,6 +217,7 @@ pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
             }
             d.add(head_term(key, format::T_SET, exp, members.len() as u64));
         }
+        Value::ZSet(z) if version >= format::VERSION_7 => zset_terms(d, key, exp, z.iter()),
         Value::ZSet(z) => {
             let inner = zset_inner(z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)));
             d.add(seq_term(key, format::T_ZSET, exp, inner));
@@ -202,7 +235,7 @@ pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
 ///
 /// # Safety
 /// `tag` / `val` : valeur réelle de l'arbre.
-unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val: &ValUnion) {
+unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val: &ValUnion, version: u8) {
     unsafe {
         match tag {
             Tag::Bytes => {
@@ -254,6 +287,7 @@ unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val:
             }
             // en place : matérialiser recopiait tout le conteneur (5 M poignées, arbre et
             // index neufs pour l'index YCSB) le temps d'une somme
+            Tag::ZSet if version >= format::VERSION_7 => zset_terms(d, key, exp, crate::value::zset_ref(val.idx).iter()),
             Tag::ZSet => {
                 let z = crate::value::zset_ref(val.idx);
                 let inner = zset_inner(z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)));
@@ -283,12 +317,18 @@ impl OxidArt {
     /// expirées à `at` (`0` : toutes les clés présentes). Parcours complet,
     /// O(n) : reload et tests seulement.
     pub fn content_digest(&self, at: u64) -> Digest {
+        self.content_digest_v(at, format::VERSION)
+    }
+
+    /// [`content_digest`](Self::content_digest) comme l'écrit un dump de version `version`
+    /// (rechargement d'un ancien dump).
+    pub(crate) fn content_digest_v(&self, at: u64, version: u8) -> Digest {
         let mut d = Digest::default();
         let mut path = Vec::new();
         self.walk(crate::KEYS, &mut path, |k: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>| {
             if !expired(exp, at) {
                 // SAFETY: valeur réelle, tag cohérent (parcours de l'arbre).
-                unsafe { raw_terms(&mut d, k, exp, tag, val) };
+                unsafe { raw_terms(&mut d, k, exp, tag, val, version) };
             }
         });
         d

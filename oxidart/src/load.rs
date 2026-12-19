@@ -232,7 +232,7 @@ impl<R: Source> DumpReader<R> {
             return Err(DumpError("magic invalide").into());
         }
         rd.version = rd.byte()?;
-        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION) {
+        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION_6 | format::VERSION) {
             return Err(DumpError("version inconnue").into());
         }
         if rd.byte()? != format::TTL_UNIT_SECONDS {
@@ -438,11 +438,14 @@ impl<R: Source> DumpReader<R> {
     }
 
     fn zset(&mut self) -> Result<ZSet, LoadError> {
+        if self.version >= format::VERSION_7 {
+            return self.zset_chunks();
+        }
         if self.version >= format::VERSION_3 {
             // v3 : en ligne, dans l'ordre (score, membre) strictement croissant
             let n = self.varint()?;
             if n > crate::zset::small::MAX_MEMBERS as u64 {
-                return self.zset_large(n);
+                return self.zset_large(n, false, Vec::new());
             }
             let mut entries: Vec<(u64, SharedByte)> = Vec::new();
             for _ in 0..n {
@@ -463,39 +466,96 @@ impl<R: Source> DumpReader<R> {
         let idx = self.varint()? as u32;
         Ok(self.zsets.remove(&idx).ok_or(DumpError("ZSet absent de la section"))?)
     }
+    /// Entrée suivante d'un ZSet en morceaux (v7) : `left` entrées restent dans le morceau
+    /// en cours ; `None` à la fin (`varint 0`).
+    fn zset_next(&mut self, left: &mut u64) -> Result<Option<(u64, SharedByte)>, LoadError> {
+        if *left == 0 {
+            *left = self.varint()?;
+            if *left == 0 {
+                return Ok(None);
+            }
+        }
+        *left -= 1;
+        let score = f64::from_bits(self.u64_le()?);
+        if score.is_nan() {
+            return Err(DumpError("score NaN").into());
+        }
+        Ok(Some((encode_score(score), self.bytes()?)))
+    }
+
+    /// ZSet en morceaux (v7) : les premières entrées en tampon tant qu'elles tiennent dans
+    /// la petite forme ; au-delà, la grande forme au fil de la lecture (`zset_large`).
+    fn zset_chunks(&mut self) -> Result<ZSet, LoadError> {
+        let mut left = 0;
+        let mut entries: Vec<(u64, SharedByte)> = Vec::new();
+        while entries.len() <= crate::zset::small::MAX_MEMBERS {
+            let Some((s, m)) = self.zset_next(&mut left)? else {
+                return ZSet::from_sorted(entries.iter().map(|(s, m)| (*s, m.as_slice())))
+                    .ok_or(DumpError("ZSet : membre en double ou hors d'ordre, ou table des poignées pleine").into());
+            };
+            if entries.last().is_some_and(|(ps, pm)| (*ps, pm.as_slice()) >= (s, m.as_slice())) {
+                return Err(DumpError("ZSet hors d'ordre").into());
+            }
+            entries.push((s, m));
+        }
+        self.zset_large(left, true, entries)
+    }
+
     /// Grande forme (v3, `n` > [`MAX_MEMBERS`](crate::zset::small::MAX_MEMBERS)) : chaque
     /// membre devient sa poignée dès sa lecture, emprunté à la fenêtre, et va droit dans
     /// le B+tree construit au fil de la lecture ; l'index suit, sur les feuilles. Aucune
     /// copie intermédiaire : le pic du rechargement est la taille finale. L'ordre est
     /// vérifié contre le membre précédent, déjà en poignée ; en cas d'erreur, l'arbre
     /// partiel et ses poignées sont rendus.
-    fn zset_large(&mut self, n: u64) -> Result<ZSet, LoadError> {
+    ///
+    /// v7 (`chunked`) : `head` (entrées déjà lues, dans l'ordre) d'abord, puis `left`
+    /// entrées du morceau en cours et les morceaux suivants jusqu'à `varint 0`.
+    fn zset_large(&mut self, mut left: u64, chunked: bool, head: Vec<(u64, SharedByte)>) -> Result<ZSet, LoadError> {
         use crate::zset::btree::BTree;
         let mut err: Option<LoadError> = None;
         let mut prev: Option<(u64, u32)> = None;
-        let mut left = n;
+        let mut head = head.into_iter();
+        let mut end = false;
         let entries = core::iter::from_fn(|| {
-            if left == 0 || err.is_some() {
+            if err.is_some() || end {
                 return None;
             }
-            left -= 1;
             let r = (|| {
+                if let Some((s, m)) = head.next() {
+                    let h = crate::zset::large::new_member(s, &m).ok_or(DumpError("table des poignées pleine"))?;
+                    return Ok(Some((s, h)));
+                }
+                if left == 0 {
+                    if chunked {
+                        left = self.varint()?;
+                    }
+                    if left == 0 {
+                        return Ok(None);
+                    }
+                }
+                left -= 1;
                 let score = f64::from_bits(self.u64_le()?);
                 if score.is_nan() {
                     return Err(DumpError("score NaN").into());
                 }
                 let s = encode_score(score);
                 let m = self.bytes_ref()?;
-                if prev.is_some_and(|(ps, ph)| (ps, crate::zset::large::member(ph)) >= (s, m)) {
-                    return Err(DumpError("ZSet hors d'ordre").into());
-                }
                 let h = crate::zset::large::new_member(s, m).ok_or(DumpError("table des poignées pleine"))?;
-                Ok((s, h))
+                Ok(Some((s, h)))
             })();
             match r {
-                Ok(e) => {
+                Ok(Some(e)) => {
+                    if prev.is_some_and(|(ps, ph)| (ps, crate::zset::large::member(ph)) >= (e.0, crate::zset::large::member(e.1))) {
+                        crate::zset::save::free_handle(e.1);
+                        err = Some(DumpError("ZSet hors d'ordre").into());
+                        return None;
+                    }
                     prev = Some(e);
                     Some(e)
+                }
+                Ok(None) => {
+                    end = true;
+                    None
                 }
                 Err(e) => {
                     err = Some(e);
@@ -553,7 +613,7 @@ impl<R: Source> DumpReader<R> {
     /// Entrées d'un Hash/Set : `varint n | n entrées` jusqu'à la v5, morceaux
     /// `varint k | k entrées` jusqu'à `varint 0` depuis la v6. `f` lit une entrée.
     fn entries(&mut self, mut f: impl FnMut(&mut Self) -> Result<(), LoadError>) -> Result<(), LoadError> {
-        if self.version < format::VERSION {
+        if self.version < format::VERSION_6 {
             for _ in 0..self.varint()? {
                 f(self)?;
             }
@@ -586,6 +646,7 @@ impl<R: Source> DumpReader<R> {
                 Value::Set(members)
             }
             format::T_ZSET => Value::ZSet(self.zset()?),
+            format::T_ZSET_PART => Value::ZSet(self.zset_chunks()?),
             format::T_LIST => Value::List(self.list()?),
             format::T_BITSET => Value::Bitset(self.bitset()?),
             _ => return Err(DumpError("type inconnu").into()),
@@ -767,7 +828,7 @@ impl OxidArt {
                     let exp = rd.t0.saturating_add(ttl);
                     if exp < now {
                         let v = rd.value(head.ty)?;
-                        value_terms(&mut skipped, rd.key(), Some(exp), &v);
+                        value_terms(&mut skipped, rd.key(), Some(exp), &v, rd.version);
                         stats.expired += 1;
                         continue;
                     }
@@ -838,11 +899,11 @@ impl OxidArt {
                     let exp = rd.t0.saturating_add(ttl);
                     if exp < now {
                         let v = rd.value(head.ty)?;
-                        if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART) {
+                        if is_part(head.ty) {
                             // les entrées seules : la tête est comptée avec son enregistrement
                             crate::digest::entry_terms(&mut skipped, rd.key(), Some(exp), &v);
                         } else {
-                            value_terms(&mut skipped, rd.key(), Some(exp), &v);
+                            value_terms(&mut skipped, rd.key(), Some(exp), &v, rd.version);
                             stats.expired += 1;
                         }
                         continue;
@@ -851,7 +912,7 @@ impl OxidArt {
                 }
                 None => None,
             };
-            if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART) {
+            if is_part(head.ty) {
                 // v6 : entrées T0 d'un Hash/Set dont la clé est déjà chargée
                 self.load_part(&mut rd, head.ty)?;
                 continue;
@@ -867,7 +928,7 @@ impl OxidArt {
         // Condensé (DURABILITY_DESIGN.md §6.4) : parcours de l'arbre construit,
         // un autre code que le DFS de la save qui l'a calculé.
         if let Some(want) = rd.footer_digest {
-            let mut got = self.content_digest(0);
+            let mut got = self.content_digest_v(0, rd.version);
             got.merge(skipped);
             if got.value() != want {
                 return Err(DumpError("condensé du contenu invalide : l'arbre rechargé diffère de l'arbre sauvé").into());
@@ -882,7 +943,11 @@ impl OxidArt {
     /// dans les correctifs).
     fn load_part<R: Source>(&mut self, rd: &mut DumpReader<R>, ty: u8) -> Result<(), LoadError> {
         let key = rd.key().to_vec();
-        let want = if ty == format::T_HASH_PART { [Tag::Hash, Tag::HashSmall] } else { [Tag::Set, Tag::SetSmall] };
+        let want = match ty {
+            format::T_HASH_PART => [Tag::Hash, Tag::HashSmall],
+            format::T_SET_PART => [Tag::Set, Tag::SetSmall],
+            _ => [Tag::ZSet, Tag::ZSet],
+        };
         if !self.get_ref(&key).is_some_and(|v| want.contains(&v.tag)) {
             return Err(DumpError("morceau de conteneur sans sa clé").into());
         }
@@ -897,7 +962,21 @@ impl OxidArt {
                     self.cmd_sadd(&key, &members, None).map_err(|_| DumpError("morceau de Set : type"))?;
                 }
             }
-            _ => unreachable!("morceau Hash/Set"),
+            Value::ZSet(z) => {
+                let items: Vec<(f64, &[u8])> = z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)).collect();
+                if !items.is_empty() {
+                    let zset = self.zset_for_write(&key).ok_or(DumpError("morceau de ZSet : type"))?;
+                    for (s, m) in items {
+                        // une entrée T0 n'est écrite qu'une fois : jamais déjà présente
+                        match zset.add(crate::zset::encode_score(s), m) {
+                            Some(crate::zset::Added::New) => {}
+                            Some(_) => return Err(DumpError("morceau de ZSet : membre en double").into()),
+                            None => return Err(DumpError("table des poignées pleine").into()),
+                        }
+                    }
+                }
+            }
+            _ => unreachable!("morceau de conteneur"),
         }
         Ok(())
     }
@@ -961,4 +1040,9 @@ impl OxidArt {
         self.hint_containers(idx);
         idx
     }
+}
+
+/// Morceau de conteneur (correctifs, v6+) : ajouté au conteneur de sa clé.
+fn is_part(ty: u8) -> bool {
+    matches!(ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART)
 }

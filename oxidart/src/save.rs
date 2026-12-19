@@ -150,7 +150,10 @@ pub(crate) struct OxidSave {
     pub(crate) walking: Vec<Vec<u8>>,
     /// Racines valart des Hash/Set T0 pas encore finis (visités par le parcours ou gardés
     /// pour la fin) → clé et échéance T0 : étiquette des morceaux vidés par valart.
-    pub(crate) binds: alloc::collections::BTreeMap<u32, (Vec<u8>, Option<u64>)>,
+    /// Racines (`bind_key`) des conteneurs T0 pas encore finis (visités par le parcours,
+    /// gardés pour la fin, ou écrits avant d'être visités) → clé et échéance T0 : étiquette
+    /// des morceaux vidés.
+    pub(crate) binds: alloc::collections::BTreeMap<u64, (Vec<u8>, Option<u64>)>,
     /// Sous-arbres supprimés par `deln` pendant la save : libérés après.
     pub(crate) free_after: Vec<u32>,
     /// `now` au begin : une clé expirée à T0 n'est pas écrite.
@@ -199,12 +202,52 @@ impl OxidSave {
         self.binds = Default::default();
     }
 
-    /// Le Hash/Set de racine `root` est T0 sous `key` : ses morceaux vidés porteront
-    /// cette clé.
+    /// Le conteneur de `tag`/`val` est T0 sous `key` : ses morceaux vidés porteront cette
+    /// clé.
     fn bind(&mut self, tag: Tag, val: &ValUnion, key: &[u8], exp: Option<u64>) {
-        if matches!(tag, Tag::Hash | Tag::Set) {
-            // SAFETY: tag Hash/Set : `idx` est la racine valart.
-            self.binds.insert(unsafe { val.idx }, (key.to_vec(), exp));
+        if let Some(ns) = bind_ns(tag) {
+            // SAFETY: conteneur : `idx` est sa racine.
+            self.binds.insert(bind_key(ns, unsafe { val.idx }), (key.to_vec(), exp));
+        }
+    }
+
+    /// Une commande va écrire le conteneur `idx` de `key` : s'il n'est pas lié, son nœud
+    /// oxidart n'a été ni parcouru ni vidé, donc `key` et `exp` sont encore T0 (un
+    /// conteneur créé depuis T0 n'a rien d'intact : le lier ne coûte rien).
+    pub(crate) fn bind_live(&mut self, tag: Tag, idx: u32, key: &[u8], exp: Option<u64>) {
+        if self.active
+            && let Some(ns) = bind_ns(tag)
+        {
+            self.binds.entry(bind_key(ns, idx)).or_insert_with(|| (key.to_vec(), exp));
+        }
+    }
+
+    /// Morceaux vidés depuis la dernière reprise (valart, ZSet) → correctifs.
+    fn absorb_parts(&mut self) {
+        self.absorb_val_parts();
+        self.absorb_zset_parts();
+    }
+
+    /// Morceaux vidés par les ZSet → correctifs `T_ZSET_PART`, avec la clé T0.
+    fn absorb_zset_parts(&mut self) {
+        if crate::zset::save::parts_len() == 0 {
+            return;
+        }
+        let parts = crate::zset::save::take_parts();
+        let mut pos = 0;
+        while pos < parts.len() {
+            let idx = u32::from_le_bytes(parts[pos..pos + 4].try_into().expect("ZSet"));
+            let len = u32::from_le_bytes(parts[pos + 4..pos + 8].try_into().expect("longueur")) as usize;
+            let chunk = &parts[pos + 8..pos + 8 + len];
+            pos += 8 + len;
+            let Some((key, exp)) = self.binds.get(&bind_key(NS_ZSET, idx)) else { continue };
+            let before = self.cow.len();
+            put_head(&mut self.cow, format::T_ZSET_PART, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
+            self.cow.extend_from_slice(chunk);
+            self.cow.push(0);
+            let p = digest::prefix(key, format::T_ZSET, *exp);
+            self.stats.leaves += digest_entries(&mut self.cow_digest, &p, chunk, Ent::ZSet);
+            self.stats.cow_bytes += (self.cow.len() - before) as u64;
         }
     }
 
@@ -229,18 +272,34 @@ impl OxidSave {
                     get_bytes(&parts, &mut pos).expect("entrée valart");
                 }
             }
-            let Some((key, exp)) = self.binds.get(&root) else { continue };
+            let Some((key, exp)) = self.binds.get(&bind_key(NS_VAL, root)) else { continue };
             let (ty, part) = if set { (format::T_SET, format::T_SET_PART) } else { (format::T_HASH, format::T_HASH_PART) };
             let before = self.cow.len();
             // échéance T0 : le chargeur saute (et compte) les morceaux d'une clé expirée
             put_head(&mut self.cow, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
             self.cow.extend_from_slice(&parts[start..pos]);
             self.cow.push(0);
-            digest_entries(&mut self.cow_digest, &digest::prefix(key, ty, *exp), &parts[start..pos], !set);
+            digest_entries(&mut self.cow_digest, &digest::prefix(key, ty, *exp), &parts[start..pos], if set { Ent::Set } else { Ent::Hash });
             self.stats.leaves += k;
             self.stats.cow_bytes += (self.cow.len() - before) as u64;
         }
     }
+}
+
+/// Espaces des racines liées (`OxidSave::binds`).
+const NS_VAL: u64 = 0;
+const NS_ZSET: u64 = 1;
+
+fn bind_ns(tag: Tag) -> Option<u64> {
+    match tag {
+        Tag::Hash | Tag::Set => Some(NS_VAL),
+        Tag::ZSet => Some(NS_ZSET),
+        _ => None,
+    }
+}
+
+fn bind_key(ns: u64, idx: u32) -> u64 {
+    ns << 32 | idx as u64
 }
 
 /// Type d'enregistrement d'une valeur.
@@ -709,7 +768,11 @@ pub mod format {
     /// 6 : Hash/Set en morceaux (`varint k | k entrées`, fin `varint 0`), morceaux vidés
     /// pendant la save dans les correctifs (`T_HASH_PART`, `T_SET_PART`, fusionnés au
     /// chargement dans le conteneur de la clé).
-    pub const VERSION: u8 = 6;
+    /// 7 : ZSet en morceaux (`varint k | k × (f64 LE | bytes)`, fin `varint 0`), morceaux
+    /// vidés dans les correctifs (`T_ZSET_PART`) ; condensé des ZSet entrée par entrée.
+    pub const VERSION: u8 = 7;
+    pub const VERSION_7: u8 = 7;
+    pub const VERSION_6: u8 = 6;
     pub const VERSION_5: u8 = 5;
     pub const VERSION_4: u8 = 4;
     pub const VERSION_3: u8 = 3;
@@ -728,6 +791,8 @@ pub mod format {
     /// modifiés pendant la save, à ajouter au conteneur de la clé.
     pub const T_HASH_PART: u8 = 8;
     pub const T_SET_PART: u8 = 9;
+    /// Morceaux d'un ZSet (v7, correctifs seulement) : entrées T0 de feuilles modifiées.
+    pub const T_ZSET_PART: u8 = 10;
     pub const T_END: u8 = 0x0F;
     pub const TYPE_MASK: u8 = 0x0F;
     pub const TTL_BIT: u8 = 0x80;
@@ -1075,7 +1140,7 @@ impl OxidArt {
         }
         cur.moved = false;
         cur.limit = limit;
-        self.save.absorb_val_parts();
+        self.save.absorb_parts();
         loop {
             if let Some((sb, off)) = &mut cur.copying {
                 // au moins un morceau par appel : la copie avance toujours
@@ -1095,22 +1160,37 @@ impl OxidArt {
             let finished = match cur.container {
                 Container::None => true,
                 Container::Hash | Container::Set => valart().ser_step(&mut cur.ser, out, &mut budget),
-                Container::ZSet => cur.zser.as_mut().expect("ZSet en cours").step(out, &mut budget, &mut cur.digest),
+                Container::ZSet => cur.zser.as_mut().expect("ZSet en cours").step(out, &mut budget),
                 Container::List => cur.lser.as_mut().expect("List en cours").step(out, &mut budget, &mut cur.digest),
                 Container::Bitset => cur.bser.as_mut().expect("bitset en cours").step(out, &mut budget, &mut cur.digest),
             };
-            if matches!(cur.container, Container::Hash | Container::Set)
-                && let Some(p) = &cur.ctr_prefix
-            {
-                digest_entries(&mut cur.digest, p, &out[mark..], cur.container == Container::Hash);
+            if let Some(p) = &cur.ctr_prefix {
+                let ent = match cur.container {
+                    Container::Hash => Some(Ent::Hash),
+                    Container::Set => Some(Ent::Set),
+                    Container::ZSet => Some(Ent::ZSet),
+                    _ => None,
+                };
+                if let Some(ent) = ent {
+                    digest_entries(&mut cur.digest, p, &out[mark..], ent);
+                }
             }
             if !finished {
                 cur.pause();
                 return false;
             }
-            if matches!(cur.container, Container::Hash | Container::Set) {
-                // fini : plus aucun nœud intact, plus de morceau pour cette racine
-                self.save.binds.remove(&cur.ser.root());
+            // fini : plus aucun nœud intact, plus de morceau pour cette racine (ceux du
+            // parcours, plages coupées des ZSet, repris d'abord)
+            match cur.container {
+                Container::Hash | Container::Set => {
+                    self.save.binds.remove(&bind_key(NS_VAL, cur.ser.root()));
+                }
+                Container::ZSet => {
+                    self.save.absorb_zset_parts();
+                    let idx = cur.zser.as_ref().expect("ZSet en cours").idx();
+                    self.save.binds.remove(&bind_key(NS_ZSET, idx));
+                }
+                _ => {}
             }
             cur.container = Container::None;
             cur.zser = None;
@@ -1188,12 +1268,12 @@ impl OxidArt {
                     None => cur.phase = Phase::Tail,
                 },
                 Phase::Tail if cur.hold => {
-                    self.save.absorb_val_parts();
+                    self.save.absorb_parts();
                     cur.pause();
                     return false;
                 }
                 Phase::Tail => {
-                    self.save.absorb_val_parts();
+                    self.save.absorb_parts();
                     out.extend_from_slice(&self.save.cow);
                     self.save.cow = Vec::new();
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
@@ -1472,20 +1552,38 @@ impl SaveCursor {
 
 /// Termes des entrées de morceaux `varint k | k entrées` (jusqu'à `varint 0` ou la fin
 /// de `b`), de préfixe `p`.
-fn digest_entries(d: &mut Digest, p: &crc32fast::Hasher, b: &[u8], hash: bool) {
+fn digest_entries(d: &mut Digest, p: &crc32fast::Hasher, b: &[u8], ent: Ent) -> u64 {
     use radixox_lib::varint::{get_bytes, get_varint};
     let mut pos = 0;
+    let mut n = 0;
     while pos < b.len() {
         let k = get_varint(b, &mut pos).expect("morceau écrit");
         for _ in 0..k {
             let mut h = p.clone();
+            let score = (ent == Ent::ZSet).then(|| {
+                pos += 8;
+                &b[pos - 8..pos]
+            });
             digest::part(&mut h, get_bytes(b, &mut pos).expect("entrée écrite"));
-            if hash {
+            if ent == Ent::Hash {
                 digest::part(&mut h, get_bytes(b, &mut pos).expect("entrée écrite"));
+            }
+            if let Some(score) = score {
+                digest::part(&mut h, score);
             }
             d.add(h);
         }
+        n += k;
     }
+    n
+}
+
+/// Forme d'une entrée de morceau (`digest_entries`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ent {
+    Hash,
+    Set,
+    ZSet,
 }
 
 /// Écrit l'enregistrement en attente le plus ancien. Un conteneur démarre son
@@ -1529,11 +1627,11 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
             sub(budget, 1);
         }
         PVal::ZSet(idx) => {
-            let (_, key, exp) = p.key.take().expect("clé d'un ZSet");
-            cur.zser = crate::zset::save::ser_begin(*idx, &key, exp, out, &mut cur.digest);
-            if cur.zser.is_some() {
-                cur.container = Container::ZSet;
-            }
+            let (pre, key, exp) = p.key.take().expect("clé d'un ZSet");
+            cur.digest.add(digest::presence_term(&key, format::T_ZSET, exp));
+            cur.ctr_prefix = Some(pre);
+            cur.zser = Some(crate::zset::save::ser_begin(*idx));
+            cur.container = Container::ZSet;
             sub(budget, 1);
         }
         PVal::Encoded(buf) => {
@@ -1602,7 +1700,7 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
         while !rd.done {
             while let Some(head) = rd.next_head()? {
                 let value = rd.value(head.ty)?;
-                if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART) {
+                if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART) {
                     let index = index.get_or_insert_with(|| {
                         entries.iter().enumerate().map(|(i, e)| (e.key.clone(), i)).collect()
                     });
@@ -1610,6 +1708,13 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
                     match (&mut entries[at].value, value) {
                         (crate::value::Value::Hash(a), crate::value::Value::Hash(b)) => a.extend(b),
                         (crate::value::Value::Set(a), crate::value::Value::Set(b)) => a.extend(b),
+                        (crate::value::Value::ZSet(a), crate::value::Value::ZSet(b)) => {
+                            for (s, m) in b.iter() {
+                                if !matches!(a.add(s, m), Some(crate::zset::Added::New)) {
+                                    return Err(DumpError("morceau de ZSet : membre en double").into());
+                                }
+                            }
+                        }
                         _ => return Err(DumpError("morceau d'un autre type").into()),
                     }
                     continue;

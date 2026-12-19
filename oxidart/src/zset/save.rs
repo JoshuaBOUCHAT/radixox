@@ -1,61 +1,52 @@
-//! Save progressive des ZSet (ANALYSE_ART_UNIFIE.md §13.7, SAVE_DESIGN.md) : le ZSet est
-//! écrit dans l'enregistrement de sa clé, en flux, sur sa vue T0 ; rien n'est bloquant au
-//! `begin`.
+//! Save des ZSet sans copie (SAVE_DESIGN.md « Conteneurs nœud par nœud ») : la règle des
+//! nœuds d'oxidart et de valart.
 //!
-//! - **En-têtes** (slab des ZSet) derrière une barrière : point de passage `zset_mut`.
-//!   Image : copie profonde du bloc (petite forme), ou l'en-tête du B+tree (grande).
-//! - **Feuilles du B+tree** derrière une barrière : points de passage `leaf_mut`,
-//!   `free_leaf`. La save suit le chaînage T0 des feuilles (`next` de l'image si la
-//!   feuille a changé) : les nœuds internes et l'index ne sont jamais lus (le rechargement
-//!   les reconstruit), donc pas de barrière sur eux.
-//! - **Listes différées** : une poignée libérée pendant la save (ZREM) reste valide pour
-//!   les images ; un ZSet supprimé pendant la save garde son en-tête (et tout le reste)
-//!   jusqu'à la fin. Vidées par [`drain_step`] après la save.
+//! - **bits intacts** : par en-tête (slab des ZSet) et par feuille du B+tree, présents à T0,
+//!   ni vidés ni parcourus. Les nœuds internes et l'index ne sont jamais lus (le
+//!   rechargement les reconstruit) : pas de bit pour eux.
+//! - **vidage** : avant la première écriture (ou libération) d'une feuille intacte, ses
+//!   entrées T0 partent dans `parts`, étiquetées par le ZSet en cours d'écriture (posé par
+//!   `zset_mut`, seul point de passage des écritures) ; le bit tombe. L'en-tête intact
+//!   d'une petite forme vide ses entrées à sa première écriture ; celui d'une grande forme
+//!   n'a rien à vider (le contenu est dans les feuilles).
+//! - **parcours** ([`ZSer`]) : feuilles dans l'ordre ; une feuille intacte écrit ses entrées
+//!   (un morceau) et son bit tombe. Entre deux tranches il ne garde que la dernière clé
+//!   `(score, poignée)` vue et redescend jusqu'à la suivante : une feuille libérée
+//!   entre-temps n'est jamais relue. Une entrée ne change de feuille qu'après le vidage des
+//!   deux, une feuille neuve n'est jamais intacte : chaque entrée T0 est écrite une fois.
+//! - **plages coupées** (`cut_middle`, ZREMRANGE*) : feuilles décrochées sans écriture,
+//!   gardées jusqu'après la save ; notées ici, vidées à la fin du parcours de leur ZSet.
+//! - **différés** : poignées libérées et ZSet supprimés pendant la save restent jusqu'à la
+//!   fin (les clés `(score, poignée)` du parcours restent comparables, les feuilles T0
+//!   d'un ZSet supprimé restent lisibles), rendus ensuite par [`drain_step`].
 //!
-//! Le GC peut déplacer membres et blocs pendant une save : les images gardent des poignées,
-//! et la save lit l'en-tête vivant d'un ZSet intact.
+//! Format (v7) : morceaux `varint k | k × (f64 LE score | bytes membre)`, fin `varint 0`.
+//! `parts` : `u32 LE ZSet | u32 LE longueur | morceau`.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::cmp::Ordering;
+
 use radixox_lib::handle;
-use radixox_lib::save_barrier::{SaveBarrier, T0};
+use radixox_lib::save_barrier::BitSet;
 use radixox_lib::varint::{put_bytes, put_varint};
 
-use super::btree::{self, BTree, Leaf};
+use super::btree::{self, BTree};
 use super::large::member;
-use super::small::ZSmall;
 use super::{ZSet, decode_score};
-use crate::digest;
-
-/// Image T0 d'un en-tête de ZSet.
-pub(crate) enum ZImage {
-    /// Copie profonde du bloc (rendue avec l'image).
-    Small(ZSmall),
-    /// En-tête du B+tree : première feuille et cardinal T0.
-    Large(BTree),
-}
-
-impl ZImage {
-    pub(crate) fn of(z: &ZSet) -> Self {
-        match z {
-            ZSet::Small(s) => Self::Small(s.deep_clone()),
-            ZSet::Large(l) => Self::Large(l.tree),
-        }
-    }
-}
-
-impl Drop for ZImage {
-    fn drop(&mut self) {
-        if let Self::Small(s) = self {
-            s.release();
-        }
-    }
-}
 
 #[derive(Default)]
 struct ZSave {
-    headers: SaveBarrier<ZImage>,
-    leaves: SaveBarrier<Leaf>,
+    active: bool,
+    headers: BitSet,
+    /// ZSet présents à T0 dont le parcours n'a pas commencé (liaison par les commandes).
+    pending: BitSet,
+    leaves: BitSet,
+    /// ZSet en cours d'écriture (`zset_mut`) : étiquette des feuilles vidées.
+    cur: u32,
+    parts: Vec<u8>,
+    /// Plages coupées pendant la save : ZSet, sous-arbres décrochés.
+    cuts: Vec<(u32, Vec<(u32, u8)>)>,
     /// Poignées libérées pendant la save.
     handles: Vec<u32>,
     /// En-têtes des ZSet supprimés pendant la save (idx de la slab des ZSet).
@@ -88,26 +79,29 @@ fn init_zsave() -> &'static mut ZSave {
 /// Une save est en cours (côté ZSet).
 #[inline]
 pub(crate) fn is_saving() -> bool {
-    zsave().headers.is_active()
+    zsave().active
 }
 
-/// Début de save : vue T0 des en-têtes et des feuilles (deux copies de bitmap).
+/// Début de save : bits intacts des en-têtes et des feuilles (deux copies de bitmap).
 pub(crate) fn begin() {
     let z = zsave();
-    z.headers.begin_with(|buf| {
-        crate::value::zset_slab_occupancy(buf);
-    });
-    z.leaves.begin_with(|buf| {
-        btree::slab_occupancy(buf);
-    });
+    assert!(!z.active, "save des ZSet déjà en cours");
+    crate::value::zset_slab_occupancy(z.headers.words_mut());
+    crate::value::zset_slab_occupancy(z.pending.words_mut());
+    btree::slab_occupancy(z.leaves.words_mut());
+    z.parts.clear();
+    z.active = true;
 }
 
-/// Fin de save (normale ou abandon) : images rendues ; les listes différées restent, pour
-/// [`drain_step`].
+/// Fin de save (normale ou abandon) : les listes différées restent, pour [`drain_step`].
 pub(crate) fn end() {
     let z = zsave();
-    z.headers.finish();
-    z.leaves.finish();
+    z.active = false;
+    z.headers = BitSet::default();
+    z.pending = BitSet::default();
+    z.leaves = BitSet::default();
+    z.parts = Vec::new();
+    z.cuts = Vec::new();
 }
 
 /// Une tranche de ce que la save a différé : poignées, puis ZSet supprimés (rendus à la
@@ -140,21 +134,92 @@ pub(crate) fn deferred_empty() -> bool {
     z.handles.is_empty() && z.zsets.is_empty()
 }
 
-/// Avant d'écrire ou de libérer la feuille `i` : capture T0.
-#[inline]
-pub(crate) fn before_leaf_write(i: u32, capture: impl FnOnce() -> Leaf) {
-    let z = zsave();
-    if z.leaves.is_active() {
-        z.leaves.before_write(i, capture);
+/// Octets de morceaux vidés pas encore repris.
+pub(crate) fn parts_len() -> usize {
+    zsave().parts.len()
+}
+
+/// Morceaux vidés depuis la dernière reprise (voir le module pour le format).
+pub(crate) fn take_parts() -> Vec<u8> {
+    core::mem::take(&mut zsave().parts)
+}
+
+/// Écrit un morceau de `n` entrées dans `out`.
+fn put_chunk(out: &mut Vec<u8>, n: usize, entries: impl Iterator<Item = (u64, u32)>) {
+    put_varint(out, n as u64);
+    for (s, h) in entries {
+        out.extend_from_slice(&decode_score(s).to_le_bytes());
+        put_bytes(out, member(h));
     }
 }
 
-/// Avant de modifier l'en-tête `idx` (ou son bloc) : capture T0.
+/// Morceau étiqueté par `zset` dans `parts`.
+fn push_part(parts: &mut Vec<u8>, zset: u32, f: impl FnOnce(&mut Vec<u8>)) {
+    parts.extend_from_slice(&zset.to_le_bytes());
+    let at = parts.len();
+    parts.extend_from_slice(&[0; 4]);
+    f(parts);
+    let len = (parts.len() - at - 4) as u32;
+    parts[at..at + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Le ZSet `idx` était là à T0 et son parcours n'a pas commencé : une écriture doit le lier
+/// à sa clé (encore T0, son nœud oxidart n'ayant été ni parcouru ni vidé).
 #[inline]
-pub(crate) fn before_header_write(idx: u32, capture: impl FnOnce() -> ZImage) {
+pub(crate) fn unvisited(idx: u32) -> bool {
     let z = zsave();
-    if z.headers.is_active() {
-        z.headers.before_write(idx, capture);
+    z.active && z.pending.get(idx as usize)
+}
+
+/// Avant d'écrire le ZSet `idx` (point de passage `zset_mut`) : il devient l'étiquette des
+/// feuilles vidées ; l'en-tête intact d'une petite forme vide ses entrées.
+#[inline(always)]
+pub(crate) fn before_zset_write(idx: u32) {
+    let z = zsave();
+    if z.active {
+        z.cur = idx;
+        if z.headers.get(idx as usize) {
+            flush_header(z, idx);
+        }
+    }
+}
+
+#[cold]
+fn flush_header(z: &mut ZSave, idx: u32) {
+    z.headers.clear(idx as usize);
+    if let ZSet::Small(s) = crate::value::zset_ref(idx) {
+        push_part(&mut z.parts, idx, |out| {
+            put_varint(out, s.len() as u64);
+            for (s, m) in s.iter() {
+                out.extend_from_slice(&decode_score(s).to_le_bytes());
+                put_bytes(out, m);
+            }
+        });
+    }
+}
+
+/// Avant d'écrire ou de libérer la feuille `i` : vidée si intacte.
+#[inline(always)]
+pub(crate) fn before_leaf_write(i: u32) {
+    let z = zsave();
+    if z.active && z.leaves.get(i as usize) {
+        flush_leaf(z, i);
+    }
+}
+
+#[cold]
+fn flush_leaf(z: &mut ZSave, i: u32) {
+    z.leaves.clear(i as usize);
+    let lf = btree::leaf_ref(i);
+    push_part(&mut z.parts, z.cur, |out| put_chunk(out, lf.len(), lf.entries()));
+}
+
+/// Plage coupée du ZSet `zset` (sous-arbres décrochés, gardés jusqu'après la save) : ses
+/// feuilles intactes seront vidées à la fin du parcours du ZSet.
+pub(crate) fn note_cut(zset: u32, stack: &[(u32, u8)]) {
+    let z = zsave();
+    if z.active {
+        z.cuts.push((zset, stack.to_vec()));
     }
 }
 
@@ -178,105 +243,118 @@ pub(crate) fn defer_zset(idx: u32) -> bool {
     true
 }
 
-/// La feuille T0 `i` passée à `f` (l'image si elle a changé), puis considérée comme
-/// sérialisée.
-pub(crate) fn take_leaf<R>(i: u32, f: impl FnOnce(Option<&Leaf>) -> R) -> R {
-    match zsave().leaves.take(i) {
-        Some(T0::Slab) => f(None),
-        Some(T0::Image(img)) => f(Some(img)),
-        None => panic!("feuille {i} de ZSet absente de la vue T0"),
-    }
-}
-
-/// Sérialiseur en cours d'un grand ZSet : feuille T0 suivante, entrées restant à écrire,
-/// condensé (somme des éléments, comme `digest::zset_inner`).
+/// Sérialiseur en cours d'un ZSet : la dernière clé vue dans l'ordre, rien d'autre.
 pub(crate) struct ZSer {
-    next: u32,
-    left: u32,
-    card: u32,
-    sum: u64,
-    /// Clé et échéance du terme du condensé.
-    key: Vec<u8>,
-    exp: Option<u64>,
+    idx: u32,
+    started: bool,
+    last: Option<(u64, u32)>,
 }
 
-/// Terme d'un élément (`digest::zset_inner`).
-#[inline]
-fn item_term(score: f64, m: &[u8]) -> u64 {
-    let mut h = crc32fast::Hasher::new();
-    digest::part(&mut h, m);
-    digest::part(&mut h, &score.to_le_bytes());
-    h.finalize() as u64
+/// Clé `a` comparée à l'entrée `b` dans l'ordre du ZSet (poignées lisibles : différées).
+fn cmp_key(a: (u64, u32), b: (u64, u32)) -> Ordering {
+    a.0.cmp(&b.0).then_with(|| if a.1 == b.1 { Ordering::Equal } else { member(a.1).cmp(member(b.1)) })
 }
 
-/// Écrit l'en-tête de valeur du ZSet `idx` (vue T0) : cardinal, puis toutes les entrées
-/// d'une petite forme. Grande forme : rend le sérialiseur qui écrira les feuilles. Sans
-/// sérialiseur, le terme du condensé est ajouté à `d`.
-pub(crate) fn ser_begin(idx: u32, key: &[u8], exp: Option<u64>, out: &mut Vec<u8>, d: &mut digest::Digest) -> Option<ZSer> {
-    let small = |z: &ZSmall, out: &mut Vec<u8>, d: &mut digest::Digest| {
-        put_varint(out, z.len() as u64);
-        let mut sum = 0u64;
-        for (s, m) in z.iter() {
-            let f = decode_score(s);
-            out.extend_from_slice(&f.to_le_bytes());
-            put_bytes(out, m);
-            sum = sum.wrapping_add(item_term(f, m));
-        }
-        d.add(digest::seq_term(key, crate::save::format::T_ZSET, exp, (sum, z.len() as u64)));
-    };
-    let tree = match zsave().headers.take(idx) {
-        Some(T0::Slab) => match crate::value::zset_ref(idx) {
-            ZSet::Small(z) => {
-                small(z, out, d);
-                return None;
-            }
-            ZSet::Large(l) => l.tree,
-        },
-        Some(T0::Image(ZImage::Small(z))) => {
-            small(z, out, d);
-            return None;
-        }
-        Some(T0::Image(ZImage::Large(t))) => *t,
-        None => panic!("ZSet {idx} absent de la vue T0"),
-    };
-    put_varint(out, tree.len() as u64);
-    Some(ZSer {
-        next: tree.first().map_or(u32::MAX, |c| c.leaf),
-        left: tree.len(),
-        card: tree.len(),
-        sum: 0,
-        key: key.to_vec(),
-        exp,
-    })
+/// Sérialiseur du ZSet `idx` (rien d'écrit : tout se fait par [`ZSer::step`]).
+pub(crate) fn ser_begin(idx: u32) -> ZSer {
+    ZSer { idx, started: false, last: None }
 }
 
 impl ZSer {
-    /// Des feuilles entières jusqu'à épuiser `budget` (1 par feuille + 1 par entrée).
-    /// Vrai à la fin (terme du condensé ajouté à `d`).
-    pub(crate) fn step(&mut self, out: &mut Vec<u8>, budget: &mut u32, d: &mut digest::Digest) -> bool {
-        while *budget > 0 && self.next != u32::MAX {
-            let l = self.next;
-            let (n, next) = btree::leaf_t0(l, |lf| {
-                for (s, h) in lf.entries() {
-                    let (f, m) = (decode_score(s), member(h));
-                    out.extend_from_slice(&f.to_le_bytes());
-                    put_bytes(out, m);
-                    self.sum = self.sum.wrapping_add(item_term(f, m));
+    pub(crate) fn idx(&self) -> u32 {
+        self.idx
+    }
+
+    /// Des feuilles entières jusqu'à épuiser `budget` (1 par feuille + 1 par entrée
+    /// écrite) ; vrai à la fin (`varint 0` écrit, feuilles des plages coupées vidées dans
+    /// `parts`).
+    pub(crate) fn step(&mut self, out: &mut Vec<u8>, budget: &mut u32) -> bool {
+        if !self.started {
+            self.started = true;
+            // en-tête : seule une petite forme y a ses entrées
+            let z = zsave();
+            z.pending.clear(self.idx as usize);
+            let intact = z.headers.get(self.idx as usize);
+            z.headers.clear(self.idx as usize);
+            if let ZSet::Small(s) = crate::value::zset_ref(self.idx) {
+                if intact && s.len() > 0 {
+                    put_varint(out, s.len() as u64);
+                    for (s, m) in s.iter() {
+                        out.extend_from_slice(&decode_score(s).to_le_bytes());
+                        put_bytes(out, m);
+                    }
+                    *budget = budget.saturating_sub(s.len() as u32);
                 }
-                (lf.len() as u32, lf.next_leaf())
-            });
-            self.left = self.left.checked_sub(n).expect("plus d'entrées T0 que le cardinal");
-            self.next = next;
-            if next != u32::MAX {
+                out.push(0);
+                // T0 grand, devenu petit : ses feuilles ont été vidées en partant
+                flush_cuts(self.idx);
+                return true;
+            }
+        }
+        let tree: BTree = match crate::value::zset_ref(self.idx) {
+            ZSet::Large(l) => l.tree,
+            // redevenu petit entre deux tranches : ses feuilles T0 ont été vidées en partant
+            ZSet::Small(_) => BTree::new(),
+        };
+        let mut at = match self.last {
+            None => tree.first(),
+            // première entrée strictement après la dernière vue
+            Some(k) => {
+                tree.lower_bound(|s, h| match cmp_key(k, (s, h)) {
+                    Ordering::Equal => Ordering::Greater,
+                    o => o,
+                })
+                .1
+            }
+        }
+        .map(|c| c.leaf);
+        let z = zsave();
+        while *budget > 0
+            && let Some(l) = at
+        {
+            let lf = btree::leaf_ref(l);
+            let n = lf.len();
+            if z.leaves.get(l as usize) {
+                z.leaves.clear(l as usize);
+                put_chunk(out, n, lf.entries());
+                *budget = budget.saturating_sub(1 + n as u32);
+            } else {
+                *budget -= 1;
+            }
+            self.last = lf.entries().last().or(self.last);
+            let next = lf.next_leaf();
+            at = (next != u32::MAX).then_some(next);
+            if let Some(next) = at {
                 btree::prefetch(next);
             }
-            *budget = budget.saturating_sub(1 + n);
         }
-        if self.next != u32::MAX {
+        if at.is_some() {
             return false;
         }
-        assert_eq!(self.left, 0, "chaînage T0 incomplet");
-        d.add(digest::seq_term(&self.key, crate::save::format::T_ZSET, self.exp, (self.sum, self.card as u64)));
+        out.push(0);
+        flush_cuts(self.idx);
         true
+    }
+}
+
+/// Fin du parcours du ZSet `idx` : les feuilles intactes de ses plages coupées (décrochées
+/// avant d'être parcourues) sont vidées dans `parts`.
+fn flush_cuts(idx: u32) {
+    let z = zsave();
+    let mut i = 0;
+    while i < z.cuts.len() {
+        if z.cuts[i].0 != idx {
+            i += 1;
+            continue;
+        }
+        let (_, stack) = z.cuts.swap_remove(i);
+        let (leaves, parts) = (&mut z.leaves, &mut z.parts);
+        btree::subtree_leaves(&stack, |l| {
+            if leaves.get(l as usize) {
+                leaves.clear(l as usize);
+                let lf = btree::leaf_ref(l);
+                push_part(parts, idx, |out| put_chunk(out, lf.len(), lf.entries()));
+            }
+        });
     }
 }
