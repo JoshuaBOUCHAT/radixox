@@ -51,6 +51,16 @@ impl OxidArt {
         }
     }
 
+    /// Point de passage des commandes qui écrivent l'offset `off` du bitset `idx` de `key` :
+    /// pendant une save, lié à sa clé s'il n'est pas encore parcouru (`OxidSave::bind_live`).
+    fn bitset_w(&mut self, key: &[u8], idx: u32, off: u32) -> &'static mut Bitset {
+        if bitset::save::unvisited(idx) {
+            let exp = self.find_value(key).and_then(|(_, _, _, exp)| exp);
+            self.save.bind_live(Tag::Bitset, idx, key, exp);
+        }
+        bitset::get_mut(idx, off)
+    }
+
     /// SETBIT : rend l'ancien bit. Mettre à 0 le dernier bit à 1 supprime la clé ; mettre
     /// à 0 sur une clé absente ne la crée pas.
     pub fn cmd_setbit(&mut self, key: &[u8], off: u32, on: bool) -> Result<bool, RedisType> {
@@ -61,12 +71,12 @@ impl OxidArt {
                     .ensure_container(key, None, Tag::Bitset, || bitset::alloc(Bitset::from_sorted(&[])))
                     .map_err(Tag::redis_type)?,
             };
-            let old = bitset::get_mut(idx).set(off, true);
+            let old = self.bitset_w(key, idx, off).set(off, true);
             bitset::note_migration(idx);
             return Ok(old);
         }
         let Some(idx) = self.bitset_idx(key)? else { return Ok(false) };
-        let b = bitset::get_mut(idx);
+        let b = self.bitset_w(key, idx, off);
         let old = b.clear(off, true);
         if b.count() == 0 {
             self.del(key);

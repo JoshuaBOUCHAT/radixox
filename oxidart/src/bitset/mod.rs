@@ -8,14 +8,14 @@
 //! enchaîne trois segments. Rien n'est effacé dans l'ancienne forme : ce qui est sous `c`
 //! y est périmé, jamais lu, et part avec elle à la fin.
 //!
-//! En-têtes dans un HiSlab (la valeur oxidart porte l'idx), barrière de save par bitset
-//! entier (`save.rs`).
+//! En-têtes dans un HiSlab (la valeur oxidart porte l'idx) ; save par tranches logiques
+//! (`save.rs`).
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 use core::mem::MaybeUninit;
 
-use radixox_lib::bitset::{self as tree, BitsetId, WordBits};
+use radixox_lib::bitset::{self as tree, BitsetId};
 use radixox_lib::hislab::HiSlab;
 
 pub(crate) mod op;
@@ -311,12 +311,6 @@ pub(crate) struct Bitset {
     queued: bool,
 }
 
-/// Image T0 d'un bitset pour la save : offsets ou mots, la plus petite.
-pub(crate) enum Image {
-    Offsets(Vec<u32>),
-    Words(Vec<u64>),
-}
-
 impl Bitset {
     fn with(cur: Form, count: u64, hi: u64) -> Self {
         Self { cur, old: None, c: 0, ext: 0, count, hi, queued: false }
@@ -582,20 +576,6 @@ impl Bitset {
         v
     }
 
-    /// Image T0 (save) : la plus petite des deux représentations.
-    pub(crate) fn image(&self) -> Image {
-        if classic_cost(self.hi) <= 4 * self.count {
-            let mut w = vec![0u64; self.hi.div_ceil(64) as usize];
-            self.scan(0, END, |k| {
-                w[(k >> 6) as usize] |= 1 << (k & 63);
-                true
-            });
-            Image::Words(w)
-        } else {
-            Image::Offsets(self.to_vec())
-        }
-    }
-
     /// Libère les formes.
     pub(crate) fn release(self) {
         self.cur.release();
@@ -620,49 +600,6 @@ impl Bitset {
             });
             assert_eq!(n, 0, "nouvelle forme dans le territoire de l'ancienne");
             assert!(self.c <= self.ext && old.ext() >= self.ext.min(old.ext()));
-        }
-    }
-}
-
-impl Image {
-    pub(crate) fn count(&self) -> u64 {
-        match self {
-            Image::Offsets(v) => v.len() as u64,
-            Image::Words(w) => tree::popcount_words(w),
-        }
-    }
-
-    /// Offsets `>= from` dans l'ordre, jusqu'à ce que `f` rende `false`.
-    pub(crate) fn scan(&self, from: u64, mut f: impl FnMut(u32) -> bool) {
-        match self {
-            Image::Offsets(v) => {
-                let i = v.partition_point(|&k| (k as u64) < from);
-                for &k in &v[i..] {
-                    if !f(k) {
-                        return;
-                    }
-                }
-            }
-            Image::Words(w) => {
-                let wi = (from >> 6) as usize;
-                if wi >= w.len() {
-                    return;
-                }
-                // premier mot masqué, puis les suivants par `WordBits`
-                let mut y = w[wi] & (u64::MAX << (from & 63));
-                while y != 0 {
-                    if !f(((wi << 6) as u64 | y.trailing_zeros() as u64) as u32) {
-                        return;
-                    }
-                    y &= y - 1;
-                }
-                let base = ((wi + 1) << 6) as u64;
-                for k in WordBits::new(&w[wi + 1..]) {
-                    if !f((base + k as u64) as u32) {
-                        return;
-                    }
-                }
-            }
         }
     }
 }
@@ -704,10 +641,11 @@ pub(crate) fn get(idx: u32) -> &'static Bitset {
     slab().get(idx).expect("en-tête de bitset")
 }
 
-/// Point de passage de toute modification d'un bitset : barrière de save.
+/// Point de passage de toute modification d'un bitset (l'offset `off`) : vidage de save
+/// de sa tranche.
 #[inline]
-pub(crate) fn get_mut(idx: u32) -> &'static mut Bitset {
-    save::before_write(idx);
+pub(crate) fn get_mut(idx: u32, off: u32) -> &'static mut Bitset {
+    save::before_write(idx, off);
     slab().get_mut(idx).expect("en-tête de bitset")
 }
 
@@ -732,11 +670,10 @@ pub(crate) fn free(idx: u32) {
 }
 
 /// Une tranche des bascules en cours et de la libération des arbres, au plus `budget`.
-/// Rien pendant une save (une tranche capturerait l'image du bitset). Vrai s'il en reste.
+/// Vrai s'il en reste.
 pub(crate) fn background_step(mut budget: u32) -> bool {
-    if save::is_saving() {
-        return pending();
-    }
+    // permis pendant une save : une bascule ne change aucun bit (la save lit le contenu
+    // logique, `save.rs`)
     let m = migrating();
     while budget > 0
         && let Some(&idx) = m.last()

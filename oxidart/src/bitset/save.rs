@@ -1,21 +1,45 @@
-//! Save des bitsets (BITSET_DESIGN.md §10.3) : barrière par bitset entier sur le slab des
-//! en-têtes ; l'image T0 est une copie (offsets ou mots) prise à la première écriture
-//! pendant la save. La sérialisation avance par tranches avec `peek` (lit l'image si elle
-//! est apparue entre deux tranches) et consomme la version T0 à la fin.
+//! Save des bitsets sans copie (SAVE_DESIGN.md « Conteneurs nœud par nœud ») : la règle
+//! des nœuds d'oxidart, sur des **tranches logiques** de [`UNIT`] offsets.
 //!
-//! Un bitset supprimé pendant la save garde sa case jusqu'à la fin (liste différée).
+//! Une seule écriture change le contenu d'un bitset : SETBIT, un bit. Les bascules entre
+//! forme classique et compacte (et la libération des formes) ne changent aucun bit : la
+//! save lit le contenu logique (`Bitset::scan`), pas les nœuds d'une forme.
+//!
+//! - **vidage** : avant d'écrire l'offset `k` d'un bitset présent à T0 dont la tranche
+//!   `k / UNIT` n'est ni parcourue ni vidée, ses offsets (encore ceux de T0) partent dans
+//!   `parts` ; la tranche entre dans `flushed`.
+//! - **parcours** ([`BSer`]) : tranche par tranche dans l'ordre, en sautant les vides et
+//!   les vidées ; une tranche est écrite entière (un morceau). Position = numéro de
+//!   tranche, rien d'autre.
+//! - **différés** : un bitset supprimé pendant la save garde sa case jusqu'à la fin.
+//!
+//! Format (v8) : morceaux `varint k | k offsets` (le premier tel quel, puis les écarts),
+//! fin `varint 0`. `parts` : `u32 LE bitset | u32 LE longueur | morceau`.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use radixox_lib::save_barrier::{SaveBarrier, T0};
+use alloc::collections::BTreeSet;
+
+use radixox_lib::save_barrier::BitSet;
 use radixox_lib::varint::put_varint;
 
-use super::{END, Image};
-use crate::digest;
+use super::END;
+
+/// Offsets par tranche (512 o en forme classique).
+pub(crate) const UNIT: u64 = 4096;
 
 #[derive(Default)]
 struct BSave {
-    barrier: SaveBarrier<Image>,
+    active: bool,
+    /// Bitsets présents à T0.
+    t0: BitSet,
+    /// Bitsets présents à T0 dont le parcours n'a pas commencé.
+    pending: BitSet,
+    /// Bitset en cours de parcours, et sa première tranche pas encore écrite.
+    walking: Option<(u32, u64)>,
+    /// Tranches vidées `(bitset, tranche)`.
+    flushed: BTreeSet<(u32, u64)>,
+    parts: Vec<u8>,
     deferred: Vec<u32>,
 }
 
@@ -32,24 +56,90 @@ fn bsave() -> &'static mut BSave {
 /// Une save est en cours (côté bitsets).
 #[inline]
 pub(crate) fn is_saving() -> bool {
-    bsave().barrier.is_active()
+    bsave().active
 }
 
 pub(crate) fn begin() {
-    bsave().barrier.begin_with(super::slab_occupancy);
+    let s = bsave();
+    assert!(!s.active, "save des bitsets déjà en cours");
+    super::slab_occupancy(s.t0.words_mut());
+    super::slab_occupancy(s.pending.words_mut());
+    s.walking = None;
+    s.parts.clear();
+    s.active = true;
 }
 
 pub(crate) fn end() {
-    bsave().barrier.finish();
+    let s = bsave();
+    s.active = false;
+    s.t0 = BitSet::default();
+    s.pending = BitSet::default();
+    s.walking = None;
+    s.flushed = BTreeSet::new();
+    s.parts = Vec::new();
 }
 
-/// Avant de modifier ou de libérer le bitset `idx` : capture T0.
+/// Le bitset `idx` était là à T0 et son parcours n'a pas commencé : une écriture doit le
+/// lier à sa clé (encore T0).
 #[inline]
-pub(crate) fn before_write(idx: u32) {
+pub(crate) fn unvisited(idx: u32) -> bool {
     let s = bsave();
-    if s.barrier.is_active() {
-        s.barrier.before_write(idx, || super::get(idx).image());
+    s.active && s.pending.get(idx as usize)
+}
+
+/// Écrit dans `out` le morceau des offsets de `[from, to)` du bitset `idx` ; rend leur
+/// nombre (rien d'écrit si 0).
+fn put_unit(out: &mut Vec<u8>, idx: u32, from: u64, to: u64) -> u64 {
+    let b = super::get(idx);
+    let k = b.count_in(from, to);
+    if k > 0 {
+        put_varint(out, k);
+        let mut prev: Option<u32> = None;
+        b.scan(from, to, |o| {
+            put_varint(out, prev.map_or(o, |p| o - p) as u64);
+            prev = Some(o);
+            true
+        });
     }
+    k
+}
+
+/// Avant d'écrire l'offset `off` du bitset `idx` : sa tranche, si T0 et ni parcourue ni
+/// vidée, est vidée.
+#[inline]
+pub(crate) fn before_write(idx: u32, off: u32) {
+    let s = bsave();
+    if s.active && s.t0.get(idx as usize) {
+        flush_unit(s, idx, off as u64 / UNIT);
+    }
+}
+
+#[cold]
+fn flush_unit(s: &mut BSave, idx: u32, u: u64) {
+    let unwalked = s.pending.get(idx as usize) || s.walking.is_some_and(|(w, next)| w == idx && u >= next);
+    if !unwalked || !s.flushed.insert((idx, u)) {
+        return;
+    }
+    s.parts.extend_from_slice(&idx.to_le_bytes());
+    let at = s.parts.len();
+    s.parts.extend_from_slice(&[0; 4]);
+    if put_unit(&mut s.parts, idx, u * UNIT, (u + 1) * UNIT) == 0 {
+        // tranche vide à T0 : rien à écrire
+        s.parts.truncate(at - 4);
+        return;
+    }
+    let len = (s.parts.len() - at - 4) as u32;
+    s.parts[at..at + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Octets de morceaux vidés pas encore repris.
+pub(crate) fn parts_len() -> usize {
+    bsave().parts.len()
+}
+
+/// Morceaux vidés depuis la dernière reprise (voir le module pour le format).
+pub(crate) fn take_parts() -> Vec<u8> {
+    core::mem::take(&mut bsave().parts)
 }
 
 /// Pendant une save, un bitset supprimé garde sa case : vrai si différé.
@@ -81,74 +171,53 @@ pub(crate) fn deferred_empty() -> bool {
     bsave().deferred.is_empty()
 }
 
-/// Terme d'un offset dans le condensé.
-#[inline]
-pub(crate) fn digest_item(off: u32) -> u64 {
-    let mut h = crc32fast::Hasher::new();
-    digest::part(&mut h, &off.to_le_bytes());
-    h.finalize() as u64
-}
-
-/// Sérialiseur en cours d'un bitset : prochain offset à écrire, offset précédent (deltas).
+/// Sérialiseur en cours d'un bitset : prochaine tranche à écrire.
 pub(crate) struct BSer {
     idx: u32,
     next: u64,
-    prev: Option<u32>,
-    left: u64,
-    card: u64,
-    sum: u64,
-    key: Vec<u8>,
-    exp: Option<u64>,
+    started: bool,
 }
 
-/// Écrit le nombre de bits à 1 T0 du bitset `idx`, rend son sérialiseur.
-pub(crate) fn ser_begin(idx: u32, key: &[u8], exp: Option<u64>, out: &mut Vec<u8>) -> BSer {
-    let card = match bsave().barrier.peek(idx) {
-        Some(T0::Slab) => super::get(idx).count(),
-        Some(T0::Image(img)) => img.count(),
-        None => panic!("bitset {idx} absent de la vue T0"),
-    };
-    put_varint(out, card);
-    BSer { idx, next: 0, prev: None, left: card, card, sum: 0, key: key.to_vec(), exp }
+pub(crate) fn ser_begin(idx: u32) -> BSer {
+    BSer { idx, next: 0, started: false }
 }
 
 impl BSer {
-    /// Des offsets jusqu'à épuiser `budget` (1 par offset). Vrai à la fin (version T0
-    /// consommée, terme du condensé ajouté à `d`).
-    pub(crate) fn step(&mut self, out: &mut Vec<u8>, budget: &mut u32, d: &mut digest::Digest) -> bool {
-        if self.left > 0 && *budget > 0 {
-            let before = self.left;
-            let from = self.next;
-            let mut n = (*budget as u64).min(self.left);
-            let mut write = |k: u32| {
-                if n == 0 {
-                    return false;
-                }
-                put_varint(out, match self.prev {
-                    None => k as u64,
-                    Some(p) => (k - p) as u64,
-                });
-                self.prev = Some(k);
-                self.sum = self.sum.wrapping_add(digest_item(k));
-                self.next = k as u64 + 1;
-                self.left -= 1;
-                n -= 1;
-                true
-            };
-            match bsave().barrier.peek(self.idx) {
-                Some(T0::Slab) => {
-                    super::get(self.idx).scan(from, END, &mut write);
-                }
-                Some(T0::Image(img)) => img.scan(from, &mut write),
-                None => panic!("bitset {} absent de la vue T0", self.idx),
-            }
-            *budget = budget.saturating_sub((before - self.left) as u32 + 1);
+    pub(crate) fn idx(&self) -> u32 {
+        self.idx
+    }
+
+    /// Des tranches entières jusqu'à épuiser `budget` (1 par tranche + 1 par offset
+    /// écrit). Vrai à la fin (`varint 0` écrit).
+    pub(crate) fn step(&mut self, out: &mut Vec<u8>, budget: &mut u32) -> bool {
+        let s = bsave();
+        if !self.started {
+            self.started = true;
+            s.pending.clear(self.idx as usize);
         }
-        if self.left > 0 {
+        let b = super::get(self.idx);
+        while *budget > 0 {
+            // première tranche non vide à partir de `next`
+            let mut first = None;
+            b.scan(self.next * UNIT, END, |o| {
+                first = Some(o as u64 / UNIT);
+                false
+            });
+            let Some(u) = first else {
+                self.next = END / UNIT;
+                break;
+            };
+            let k = if s.flushed.contains(&(self.idx, u)) { 0 } else { put_unit(out, self.idx, u * UNIT, (u + 1) * UNIT) };
+            *budget = budget.saturating_sub(1 + k as u32);
+            self.next = u + 1;
+            s.walking = Some((self.idx, self.next));
+        }
+        s.walking = Some((self.idx, self.next));
+        if self.next < END / UNIT {
             return false;
         }
-        bsave().barrier.take(self.idx);
-        d.add(digest::seq_term(&self.key, crate::save::format::T_BITSET, self.exp, (self.sum, self.card)));
+        s.walking = None;
+        out.push(0);
         true
     }
 }

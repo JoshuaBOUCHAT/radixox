@@ -117,30 +117,6 @@ fn form_choice() {
     while radixox_lib::bitset::free_step(64) {}
 }
 
-#[test]
-fn image_scans() {
-    let mut rng = Rng(42);
-    for &(n, span) in &[(10u64, 100u64), (2000, 3000), (500, 1 << 32)] {
-        let o: BTreeSet<u32> = (0..n).map(|_| rng.below(span) as u32).collect();
-        let v: Vec<u32> = o.iter().copied().collect();
-        let b = Bitset::from_sorted(&v);
-        let img = b.image();
-        assert_eq!(img.count(), v.len() as u64);
-        for _ in 0..50 {
-            let from = rng.below(span);
-            let mut got = Vec::new();
-            img.scan(from, |k| {
-                got.push(k);
-                got.len() < 20
-            });
-            let want: Vec<u32> = o.range(from.min(u32::MAX as u64) as u32..).copied().take(20).collect();
-            assert_eq!(got, want);
-        }
-        b.release();
-    }
-    while radixox_lib::bitset::free_step(64) {}
-}
-
 // ─── Commandes contre un modèle de Redis ─────────────────────────────────────
 
 /// BITCOUNT / BITPOS de Redis sur la string dont les bits à 1 sont `o` (longueur : dernier

@@ -1160,6 +1160,35 @@ liste d'octets différés ni de copie T0 des seaux de collision (`valart/src/sav
 - **Tests** : `zsets_written_during_save_are_t0` (16 graines). Il échoue si l'on retire
   le vidage des feuilles, la liaison par la commande ou les plages coupées.
 
-Reste (conteneurs) : List et bitset gardent encore leurs images (`SaveBarrier`). Il faut
-aussi rouvrir le GC du pool sur valart pendant la save, maintenant qu'il n'y a plus
+#### Bitsets (format v8, 2026-12-19)
+
+`oxidart/src/bitset/save.rs`.
+
+- **Unité de vidage** : une seule écriture change un bitset, SETBIT (un bit). Les
+  bascules classique ↔ compacte et la libération des formes ne changent aucun bit. Le
+  « nœud » de la save est donc une **tranche logique** de 4096 offsets, quelle que soit la
+  forme (classique, compacte, en bascule). La save lit le contenu logique
+  (`Bitset::scan`) et non les nœuds d'une forme.
+- **Bascules** : elles avancent maintenant pendant la save (`background_step` n'est plus
+  gelé).
+- **Vidage** (`get_mut(idx, off)`) : bitset présent à T0, et tranche de `off` ni
+  parcourue ni vidée (bitset pas commencé, ou tranche ≥ la position du parcours en
+  cours). Ses offsets T0 partent dans `parts` et `(bitset, tranche)` entre dans
+  `flushed`. Coût : une entrée par tranche vidée, rien par bitset.
+- **Parcours** (`BSer`) : tranche par tranche, en sautant les vides (premier offset
+  ≥ position) et les vidées. Une tranche est écrite entière. Position = numéro de
+  tranche (`walking`).
+- **Liaison par la commande** (`bitset_w`), comme les ZSet. Correctifs
+  `T_BITSET_PART` (11), espace `NS_BITSET`.
+- **Condensé v8** : un terme par offset plus un terme de présence ; v ≤ 7 vérifié à
+  l'ancienne formule.
+- **Format v8** : morceaux `varint k | k offsets` (premier tel quel, puis écarts), fin
+  `varint 0`. Un bitset vide est permis dans la section principale : ses morceaux sont
+  dans les correctifs.
+- **Tests** : `bitsets_written_during_save_are_t0` (formes classique et compacte,
+  bascules avancées entre les tranches, bit effacé jusqu'à la suppression). Il échoue
+  sans vidage, sans liaison, ou si la tranche en cours n'est pas vidée.
+
+Reste (conteneurs) : List garde encore ses images (`SaveBarrier`). Il faut aussi
+rouvrir le GC du pool sur valart pendant la save, maintenant qu'il n'y a plus
 d'images.

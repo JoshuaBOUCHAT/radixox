@@ -838,11 +838,12 @@ fn reload_reads_version_1() {
     for i in 0..3 {
         art.del(format!("bigz{i}").as_bytes());
     }
-    // Hash et Set en morceaux depuis la v6 (avant : cardinal puis entrées)
+    // Hash et Set en morceaux depuis la v6, bitsets depuis la v8 (avant : nombre puis
+    // entrées)
     let containers: Vec<_> = art
         .getn(SharedByte::from_str(""))
         .into_iter()
-        .filter(|(_, v)| matches!(v, Value::Hash(_) | Value::Set(_)))
+        .filter(|(_, v)| matches!(v, Value::Hash(_) | Value::Set(_) | Value::Bitset(_)))
         .map(|(k, _)| k)
         .collect();
     assert!(!containers.is_empty());
@@ -1685,6 +1686,70 @@ fn zsets_written_during_save_are_t0() {
                         art.expire(sb(k), Duration::from_secs(100));
                     }
                     _ => {}
+                }
+            }
+        }
+        drop(cur);
+        assert!(art.save.binds.is_empty(), "racines encore liées en fin de save");
+        art.finish_save();
+        assert_eq!(decoded(&out), expect, "graine {seed}");
+        let (back, _) = reload(&out, art.now);
+        assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
+    }
+}
+
+/// Bitsets écrits pendant la save (SETBIT 1 et 0, dernier bit effacé = clé supprimée,
+/// RENAME, DEL, EXPIRE), formes classique et compacte, bascules en cours (avancées entre
+/// les tranches). Dump = T0, rechargé (morceaux fusionnés, condensé vérifié).
+#[test]
+fn bitsets_written_during_save_are_t0() {
+    for seed in 0..16u64 {
+        let mut rng = Rng(0xB175_E7 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut art = OxidArt::new();
+        art.set_now(1_000);
+        let names = ["ba", "bb", "bc", "bd", "x"];
+        // dense (classique), épars sur 2³² (compact), moyen, petit
+        for (k, n, span) in [("ba", 20_000u64, 40_000u64), ("bb", 3_000, 1 << 32), ("bc", 5_000, 200_000), ("bd", 5, 100)] {
+            for _ in 0..n {
+                art.cmd_setbit(k.as_bytes(), rng.below(span) as u32, true).unwrap();
+            }
+        }
+        while crate::bitset::background_step(1 << 20) {}
+        for i in 0..100 {
+            art.set(sb(&format!("k{i:03}")), Value::String(sb("v")));
+        }
+        let expect = expected(&art);
+        let mut out = Vec::new();
+        let mut cur = art.save_start(&mut out);
+        while !art.save_step(&mut cur, &mut out, 1 + rng.below(80) as u32) {
+            for _ in 0..rng.below(8) {
+                let k = names[rng.below(names.len() as u64) as usize];
+                let span = [40_000u64, 1 << 32, 200_000, 100][rng.below(4) as usize];
+                match rng.below(12) {
+                    0..=5 => drop(art.cmd_setbit(k.as_bytes(), rng.below(span) as u32, true)),
+                    6..=7 => {
+                        // un bit à 1 existant, pour vraiment écrire
+                        let off = art.get(k.as_bytes()).and_then(|v| match v {
+                            Value::Bitset(o) if !o.is_empty() => Some(o[rng.below(o.len() as u64) as usize]),
+                            _ => None,
+                        });
+                        if let Some(off) = off {
+                            drop(art.cmd_setbit(k.as_bytes(), off, false));
+                        }
+                    }
+                    8 => {
+                        let d = names[rng.below(names.len() as u64) as usize];
+                        art.rename(k.as_bytes(), d.as_bytes(), false);
+                    }
+                    9 if rng.below(4) == 0 => {
+                        art.del(k.as_bytes());
+                    }
+                    10 => {
+                        art.expire(sb(k), Duration::from_secs(100));
+                    }
+                    _ => {
+                        crate::bitset::background_step(64);
+                    }
                 }
             }
         }

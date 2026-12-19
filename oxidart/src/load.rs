@@ -232,7 +232,7 @@ impl<R: Source> DumpReader<R> {
             return Err(DumpError("magic invalide").into());
         }
         rd.version = rd.byte()?;
-        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION_6 | format::VERSION) {
+        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION_6 | format::VERSION_7 | format::VERSION) {
             return Err(DumpError("version inconnue").into());
         }
         if rd.byte()? != format::TTL_UNIT_SECONDS {
@@ -588,6 +588,9 @@ impl<R: Source> DumpReader<R> {
     /// Offsets d'un bitset : nombre, puis deltas (le premier tel quel), strictement
     /// croissants et < 2³².
     fn bitset(&mut self) -> Result<Vec<u32>, LoadError> {
+        if self.version >= format::VERSION_8 {
+            return self.bitset_chunks();
+        }
         let n = self.varint()?;
         if n == 0 || n > crate::bitset::END {
             return Err(DumpError("bitset : nombre de bits invalide").into());
@@ -608,6 +611,37 @@ impl<R: Source> DumpReader<R> {
             prev = Some(k);
         }
         Ok(v)
+    }
+
+    /// Offsets d'un bitset en morceaux (v8) : `varint k | k offsets` (le premier tel quel,
+    /// puis les écarts) jusqu'à `varint 0`, strictement croissants d'un morceau à l'autre
+    /// (vide permis : ses morceaux sont dans les correctifs).
+    fn bitset_chunks(&mut self) -> Result<Vec<u32>, LoadError> {
+        let mut v: Vec<u32> = Vec::new();
+        loop {
+            let n = self.varint()?;
+            if n == 0 {
+                return Ok(v);
+            }
+            if n > crate::bitset::END {
+                return Err(DumpError("bitset : nombre de bits invalide").into());
+            }
+            v.reserve(n.min(1 << 20) as usize);
+            let mut prev: Option<u64> = None;
+            for _ in 0..n {
+                let d = self.varint()?;
+                let k = match prev {
+                    None => d,
+                    Some(_) if d == 0 => return Err(DumpError("bitset hors d'ordre").into()),
+                    Some(p) => p.checked_add(d).ok_or(DumpError("bitset : offset invalide"))?,
+                };
+                if k >= crate::bitset::END || v.last().is_some_and(|&l| l as u64 >= k) {
+                    return Err(DumpError("bitset : offset invalide ou hors d'ordre").into());
+                }
+                v.push(k as u32);
+                prev = Some(k);
+            }
+        }
     }
 
     /// Entrées d'un Hash/Set : `varint n | n entrées` jusqu'à la v5, morceaux
@@ -647,6 +681,7 @@ impl<R: Source> DumpReader<R> {
             }
             format::T_ZSET => Value::ZSet(self.zset()?),
             format::T_ZSET_PART => Value::ZSet(self.zset_chunks()?),
+            format::T_BITSET_PART => Value::Bitset(self.bitset_chunks()?),
             format::T_LIST => Value::List(self.list()?),
             format::T_BITSET => Value::Bitset(self.bitset()?),
             _ => return Err(DumpError("type inconnu").into()),
@@ -946,6 +981,7 @@ impl OxidArt {
         let want = match ty {
             format::T_HASH_PART => [Tag::Hash, Tag::HashSmall],
             format::T_SET_PART => [Tag::Set, Tag::SetSmall],
+            format::T_BITSET_PART => [Tag::Bitset, Tag::Bitset],
             _ => [Tag::ZSet, Tag::ZSet],
         };
         if !self.get_ref(&key).is_some_and(|v| want.contains(&v.tag)) {
@@ -975,6 +1011,16 @@ impl OxidArt {
                         }
                     }
                 }
+            }
+            Value::Bitset(offs) => {
+                let idx = self.get_ref(&key).and_then(|v| v.bitset_idx().ok()).ok_or(DumpError("morceau de bitset : type"))?;
+                for o in offs {
+                    // un offset T0 n'est écrit qu'une fois : jamais déjà à 1
+                    if crate::bitset::get_mut(idx, o).set(o, true) {
+                        return Err(DumpError("morceau de bitset : offset en double").into());
+                    }
+                }
+                crate::bitset::note_migration(idx);
             }
             _ => unreachable!("morceau de conteneur"),
         }
@@ -1044,5 +1090,5 @@ impl OxidArt {
 
 /// Morceau de conteneur (correctifs, v6+) : ajouté au conteneur de sa clé.
 fn is_part(ty: u8) -> bool {
-    matches!(ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART)
+    matches!(ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART | format::T_BITSET_PART)
 }

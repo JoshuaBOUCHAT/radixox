@@ -226,27 +226,38 @@ impl OxidSave {
     fn absorb_parts(&mut self) {
         self.absorb_val_parts();
         self.absorb_zset_parts();
+        self.absorb_bitset_parts();
     }
 
     /// Morceaux vidés par les ZSet → correctifs `T_ZSET_PART`, avec la clé T0.
     fn absorb_zset_parts(&mut self) {
-        if crate::zset::save::parts_len() == 0 {
-            return;
+        if crate::zset::save::parts_len() > 0 {
+            self.absorb_idx_parts(crate::zset::save::take_parts(), NS_ZSET, format::T_ZSET, format::T_ZSET_PART, Ent::ZSet);
         }
-        let parts = crate::zset::save::take_parts();
+    }
+
+    /// Morceaux vidés par les bitsets → correctifs `T_BITSET_PART`, avec la clé T0.
+    fn absorb_bitset_parts(&mut self) {
+        if crate::bitset::save::parts_len() > 0 {
+            self.absorb_idx_parts(crate::bitset::save::take_parts(), NS_BITSET, format::T_BITSET, format::T_BITSET_PART, Ent::Bitset);
+        }
+    }
+
+    /// `parts` : `u32 LE idx | u32 LE longueur | morceau`, répétés.
+    fn absorb_idx_parts(&mut self, parts: Vec<u8>, ns: u64, ty: u8, part: u8, ent: Ent) {
         let mut pos = 0;
         while pos < parts.len() {
-            let idx = u32::from_le_bytes(parts[pos..pos + 4].try_into().expect("ZSet"));
+            let idx = u32::from_le_bytes(parts[pos..pos + 4].try_into().expect("idx"));
             let len = u32::from_le_bytes(parts[pos + 4..pos + 8].try_into().expect("longueur")) as usize;
             let chunk = &parts[pos + 8..pos + 8 + len];
             pos += 8 + len;
-            let Some((key, exp)) = self.binds.get(&bind_key(NS_ZSET, idx)) else { continue };
+            let Some((key, exp)) = self.binds.get(&bind_key(ns, idx)) else { continue };
             let before = self.cow.len();
-            put_head(&mut self.cow, format::T_ZSET_PART, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
+            put_head(&mut self.cow, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
             self.cow.extend_from_slice(chunk);
             self.cow.push(0);
-            let p = digest::prefix(key, format::T_ZSET, *exp);
-            self.stats.leaves += digest_entries(&mut self.cow_digest, &p, chunk, Ent::ZSet);
+            let p = digest::prefix(key, ty, *exp);
+            self.stats.leaves += digest_entries(&mut self.cow_digest, &p, chunk, ent);
             self.stats.cow_bytes += (self.cow.len() - before) as u64;
         }
     }
@@ -289,11 +300,13 @@ impl OxidSave {
 /// Espaces des racines liées (`OxidSave::binds`).
 const NS_VAL: u64 = 0;
 const NS_ZSET: u64 = 1;
+const NS_BITSET: u64 = 2;
 
 fn bind_ns(tag: Tag) -> Option<u64> {
     match tag {
         Tag::Hash | Tag::Set => Some(NS_VAL),
         Tag::ZSet => Some(NS_ZSET),
+        Tag::Bitset => Some(NS_BITSET),
         _ => None,
     }
 }
@@ -770,7 +783,11 @@ pub mod format {
     /// chargement dans le conteneur de la clé).
     /// 7 : ZSet en morceaux (`varint k | k × (f64 LE | bytes)`, fin `varint 0`), morceaux
     /// vidés dans les correctifs (`T_ZSET_PART`) ; condensé des ZSet entrée par entrée.
-    pub const VERSION: u8 = 7;
+    /// 8 : bitsets en morceaux (`varint k | k offsets`, le premier tel quel puis les
+    /// écarts ; fin `varint 0`), morceaux vidés dans les correctifs (`T_BITSET_PART`) ;
+    /// condensé des bitsets offset par offset.
+    pub const VERSION: u8 = 8;
+    pub const VERSION_8: u8 = 8;
     pub const VERSION_7: u8 = 7;
     pub const VERSION_6: u8 = 6;
     pub const VERSION_5: u8 = 5;
@@ -785,7 +802,7 @@ pub mod format {
     pub const T_SET: u8 = 4;
     pub const T_ZSET: u8 = 5;
     pub const T_LIST: u8 = 6;
-    /// Bitset : nombre de bits à 1, puis les offsets en deltas varint (le premier tel quel).
+    /// Bitset : offsets en deltas varint (le premier tel quel), en morceaux depuis la v8.
     pub const T_BITSET: u8 = 7;
     /// Morceaux d'un Hash / Set (v6, correctifs seulement) : entrées T0 de nœuds valart
     /// modifiés pendant la save, à ajouter au conteneur de la clé.
@@ -793,6 +810,8 @@ pub mod format {
     pub const T_SET_PART: u8 = 9;
     /// Morceaux d'un ZSet (v7, correctifs seulement) : entrées T0 de feuilles modifiées.
     pub const T_ZSET_PART: u8 = 10;
+    /// Morceaux d'un bitset (v8, correctifs seulement) : offsets T0 de tranches écrites.
+    pub const T_BITSET_PART: u8 = 11;
     pub const T_END: u8 = 0x0F;
     pub const TYPE_MASK: u8 = 0x0F;
     pub const TTL_BIT: u8 = 0x80;
@@ -1162,13 +1181,14 @@ impl OxidArt {
                 Container::Hash | Container::Set => valart().ser_step(&mut cur.ser, out, &mut budget),
                 Container::ZSet => cur.zser.as_mut().expect("ZSet en cours").step(out, &mut budget),
                 Container::List => cur.lser.as_mut().expect("List en cours").step(out, &mut budget, &mut cur.digest),
-                Container::Bitset => cur.bser.as_mut().expect("bitset en cours").step(out, &mut budget, &mut cur.digest),
+                Container::Bitset => cur.bser.as_mut().expect("bitset en cours").step(out, &mut budget),
             };
             if let Some(p) = &cur.ctr_prefix {
                 let ent = match cur.container {
                     Container::Hash => Some(Ent::Hash),
                     Container::Set => Some(Ent::Set),
                     Container::ZSet => Some(Ent::ZSet),
+                    Container::Bitset => Some(Ent::Bitset),
                     _ => None,
                 };
                 if let Some(ent) = ent {
@@ -1189,6 +1209,10 @@ impl OxidArt {
                     self.save.absorb_zset_parts();
                     let idx = cur.zser.as_ref().expect("ZSet en cours").idx();
                     self.save.binds.remove(&bind_key(NS_ZSET, idx));
+                }
+                Container::Bitset => {
+                    let idx = cur.bser.as_ref().expect("bitset en cours").idx();
+                    self.save.binds.remove(&bind_key(NS_BITSET, idx));
                 }
                 _ => {}
             }
@@ -1558,8 +1582,18 @@ fn digest_entries(d: &mut Digest, p: &crc32fast::Hasher, b: &[u8], ent: Ent) -> 
     let mut n = 0;
     while pos < b.len() {
         let k = get_varint(b, &mut pos).expect("morceau écrit");
+        // bitset : offsets en écarts, le premier de chaque morceau tel quel
+        let mut prev: Option<u64> = None;
         for _ in 0..k {
             let mut h = p.clone();
+            if ent == Ent::Bitset {
+                let delta = get_varint(b, &mut pos).expect("offset écrit");
+                let o = prev.map_or(delta, |p| p + delta);
+                prev = Some(o);
+                digest::part(&mut h, &(o as u32).to_le_bytes());
+                d.add(h);
+                continue;
+            }
             let score = (ent == Ent::ZSet).then(|| {
                 pos += 8;
                 &b[pos - 8..pos]
@@ -1584,6 +1618,7 @@ enum Ent {
     Hash,
     Set,
     ZSet,
+    Bitset,
 }
 
 /// Écrit l'enregistrement en attente le plus ancien. Un conteneur démarre son
@@ -1621,8 +1656,10 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
             sub(budget, 1);
         }
         PVal::Bitset(idx) => {
-            let (_, key, exp) = p.key.take().expect("clé d'un bitset");
-            cur.bser = Some(crate::bitset::save::ser_begin(*idx, &key, exp, out));
+            let (pre, key, exp) = p.key.take().expect("clé d'un bitset");
+            cur.digest.add(digest::presence_term(&key, format::T_BITSET, exp));
+            cur.ctr_prefix = Some(pre);
+            cur.bser = Some(crate::bitset::save::ser_begin(*idx));
             cur.container = Container::Bitset;
             sub(budget, 1);
         }
@@ -1700,7 +1737,7 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
         while !rd.done {
             while let Some(head) = rd.next_head()? {
                 let value = rd.value(head.ty)?;
-                if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART) {
+                if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART | format::T_BITSET_PART) {
                     let index = index.get_or_insert_with(|| {
                         entries.iter().enumerate().map(|(i, e)| (e.key.clone(), i)).collect()
                     });
@@ -1708,6 +1745,13 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
                     match (&mut entries[at].value, value) {
                         (crate::value::Value::Hash(a), crate::value::Value::Hash(b)) => a.extend(b),
                         (crate::value::Value::Set(a), crate::value::Value::Set(b)) => a.extend(b),
+                        (crate::value::Value::Bitset(a), crate::value::Value::Bitset(b)) => {
+                            a.extend(b);
+                            a.sort_unstable();
+                            if a.windows(2).any(|w| w[0] == w[1]) {
+                                return Err(DumpError("morceau de bitset : offset en double").into());
+                            }
+                        }
                         (crate::value::Value::ZSet(a), crate::value::Value::ZSet(b)) => {
                             for (s, m) in b.iter() {
                                 if !matches!(a.add(s, m), Some(crate::zset::Added::New)) {
