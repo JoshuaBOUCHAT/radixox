@@ -47,9 +47,9 @@ pub const SAVE_MEM_MAX: usize = 32 << 20;
 /// Un tampon d'E/S = budget / `IO_DIV`, en puissance de deux, borné.
 pub const IO_DIV: usize = 4 * SAVE_BUFS;
 pub const IO_MIN: usize = 128 << 10;
-/// Au-delà, un disque ne va pas plus vite (écritures séquentielles de 1 Mio, plusieurs en
+/// Au-delà, un disque ne va pas plus vite (écritures séquentielles de 512 Kio, plusieurs en
 /// vol).
-pub const IO_MAX: usize = 1 << 20;
+pub const IO_MAX: usize = 512 << 10;
 /// Pile du thread de fusion (zstd en flux en demande peu ; à réduire après mesure).
 pub const STACK: usize = 256 << 10;
 /// Fenêtre zstd : 64 Kio au moins, 16 Mio au plus.
