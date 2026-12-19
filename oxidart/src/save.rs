@@ -127,6 +127,65 @@ fn det_due_at(list: &[DetachedRoot], q: &[u8], child: bool, walking: u64) -> Opt
         .map(|(i, _)| i)
 }
 
+/// Correctifs en mémoire : morceaux de [`CowBuf::CHUNK`] octets (un enregistrement ne
+/// change pas de morceau, un gros peut en dépasser la taille). Un morceau vidé est
+/// rendu : ni doublement d'un seul tampon (recopie, ancien et nouveau ensemble), ni gros
+/// blocs libres restés résidents après la save ; la mémoire suit ce qui attend le disque.
+#[derive(Default)]
+pub(crate) struct CowBuf {
+    chunks: VecDeque<Vec<u8>>,
+    /// Octets déjà partis du premier morceau.
+    head: usize,
+    len: usize,
+}
+
+impl CowBuf {
+    const CHUNK: usize = 64 << 10;
+
+    /// Morceau où écrire le prochain enregistrement ; [`grew`](Self::grew) ensuite.
+    pub(crate) fn tail(&mut self) -> &mut Vec<u8> {
+        if self.chunks.back().is_none_or(|c| c.len() >= Self::CHUNK) {
+            self.chunks.push_back(Vec::with_capacity(Self::CHUNK));
+        }
+        self.chunks.back_mut().unwrap()
+    }
+
+    /// `n` octets ajoutés par l'appelant au morceau rendu par [`tail`](Self::tail).
+    pub(crate) fn grew(&mut self, n: usize) {
+        self.len += n;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Déplace le début dans `dst` : octets déplacés. Les morceaux vidés sont rendus.
+    pub(crate) fn move_to(&mut self, dst: &mut [u8]) -> usize {
+        let mut done = 0;
+        while done < dst.len() {
+            let Some(c) = self.chunks.front() else { break };
+            let n = (c.len() - self.head).min(dst.len() - done);
+            dst[done..done + n].copy_from_slice(&c[self.head..self.head + n]);
+            done += n;
+            self.head += n;
+            if self.head == c.len() {
+                self.chunks.pop_front();
+                self.head = 0;
+            }
+        }
+        self.len -= done;
+        done
+    }
+
+    /// Tout le reste ajouté à `out`, puis vidé.
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<u8>) {
+        for (i, c) in self.chunks.iter().enumerate() {
+            out.extend_from_slice(&c[if i == 0 { self.head } else { 0 }..]);
+        }
+        *self = Self::default();
+    }
+}
+
 /// État de save d'un `OxidArt`.
 #[derive(Default)]
 pub(crate) struct OxidSave {
@@ -138,10 +197,8 @@ pub(crate) struct OxidSave {
     pub(crate) started: bool,
     /// Parcours principal fini : plus aucun nœud intact sous la racine des clés.
     pub(crate) walk_done: bool,
-    /// Correctifs encodés (clé complète, lcp 0), recopiés à la fin du dump. Ceux de
-    /// `cow[..cow_head]` sont déjà partis (`save_cow_move`).
-    pub(crate) cow: Vec<u8>,
-    pub(crate) cow_head: usize,
+    /// Correctifs encodés (clé complète, lcp 0), recopiés à la fin du dump.
+    pub(crate) cow: CowBuf,
     /// Condensé des correctifs de `cow`.
     pub(crate) cow_digest: Digest,
     pub(crate) heavy: Vec<Heavy>,
@@ -196,8 +253,7 @@ impl OxidSave {
         self.started = false;
         self.walk_done = false;
         self.pos = Vec::new();
-        self.cow = Vec::new();
-        self.cow_head = 0;
+        self.cow = CowBuf::default();
         self.cow_digest = Digest::default();
         self.heavy = Vec::new();
         self.detached = Vec::new();
@@ -246,12 +302,15 @@ impl OxidSave {
             let len = u32::from_le_bytes(parts[pos + 4..pos + 8].try_into().expect("longueur")) as usize;
             let chunk = &parts[pos + 8..pos + 8 + len];
             pos += 8 + len;
-            let before = self.cow.len();
-            put_head(&mut self.cow, format::T_LIST_PART, 0, b"", None);
-            put_varint(&mut self.cow, b as u64);
-            self.cow.extend_from_slice(chunk);
-            self.cow.push(0);
-            self.stats.cow_bytes += (self.cow.len() - before) as u64;
+            let t = self.cow.tail();
+            let before = t.len();
+            put_head(t, format::T_LIST_PART, 0, b"", None);
+            put_varint(t, b as u64);
+            t.extend_from_slice(chunk);
+            t.push(0);
+            let n = t.len() - before;
+            self.cow.grew(n);
+            self.stats.cow_bytes += n as u64;
         }
     }
 
@@ -278,13 +337,16 @@ impl OxidSave {
             let chunk = &parts[pos + 8..pos + 8 + len];
             pos += 8 + len;
             let Some((key, exp)) = self.binds.get(&bind_key(ns, idx)) else { continue };
-            let before = self.cow.len();
-            put_head(&mut self.cow, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
-            self.cow.extend_from_slice(chunk);
-            self.cow.push(0);
+            let t = self.cow.tail();
+            let before = t.len();
+            put_head(t, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
+            t.extend_from_slice(chunk);
+            t.push(0);
+            let n = t.len() - before;
+            self.cow.grew(n);
             let p = digest::prefix(key, ty, *exp);
             self.stats.leaves += digest_entries(&mut self.cow_digest, &p, chunk, ent);
-            self.stats.cow_bytes += (self.cow.len() - before) as u64;
+            self.stats.cow_bytes += n as u64;
         }
     }
 
@@ -311,14 +373,17 @@ impl OxidSave {
             }
             let Some((key, exp)) = self.binds.get(&bind_key(NS_VAL, root)) else { continue };
             let (ty, part) = if set { (format::T_SET, format::T_SET_PART) } else { (format::T_HASH, format::T_HASH_PART) };
-            let before = self.cow.len();
+            let t = self.cow.tail();
+            let before = t.len();
             // échéance T0 : le chargeur saute (et compte) les morceaux d'une clé expirée
-            put_head(&mut self.cow, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
-            self.cow.extend_from_slice(&parts[start..pos]);
-            self.cow.push(0);
+            put_head(t, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
+            t.extend_from_slice(&parts[start..pos]);
+            t.push(0);
+            let n = t.len() - before;
+            self.cow.grew(n);
             digest_entries(&mut self.cow_digest, &digest::prefix(key, ty, *exp), &parts[start..pos], if set { Ent::Set } else { Ent::Hash });
             self.stats.leaves += k;
-            self.stats.cow_bytes += (self.cow.len() - before) as u64;
+            self.stats.cow_bytes += n as u64;
         }
     }
 }
@@ -507,22 +572,26 @@ impl OxidSave {
             self.heavy.push(Heavy { key: key.to_vec(), tag, val, exp });
             return;
         }
-        let before = self.cow.len();
-        put_head(&mut self.cow, ty_of(tag), 0, key, exp.map(|e| e - self.t0));
+        let t = self.cow.tail();
+        let before = t.len();
+        put_head(t, ty_of(tag), 0, key, exp.map(|e| e - self.t0));
         // SAFETY: comme plus haut.
         unsafe {
-            encode_inline(&mut self.cow, tag, val);
-            inline_terms(&mut self.cow_digest, key, tag, val, exp);
+            encode_inline(t, tag, val);
         }
+        let n = t.len() - before;
+        self.cow.grew(n);
+        // SAFETY: comme plus haut.
+        unsafe { inline_terms(&mut self.cow_digest, key, tag, val, exp) };
         self.stats.leaves += 1;
-        self.stats.cow_bytes += (self.cow.len() - before) as u64;
+        self.stats.cow_bytes += n as u64;
     }
 }
 
 impl OxidArt {
     /// Octets de correctifs en mémoire (save en cours).
     pub fn save_cow_len(&self) -> usize {
-        self.save.cow.len() - self.save.cow_head
+        self.save.cow.len()
     }
 
     /// Déplace le début des correctifs en mémoire dans `dst` (tampon d'écriture du flux
@@ -530,19 +599,7 @@ impl OxidArt {
     /// avant ceux restés en mémoire. Leur condensé reste compté. Rend les octets déplacés ;
     /// vidé, le tampon des correctifs est rendu.
     pub fn save_cow_move(&mut self, dst: &mut [u8]) -> usize {
-        let (cow, head) = (&mut self.save.cow, &mut self.save.cow_head);
-        let n = (cow.len() - *head).min(dst.len());
-        dst[..n].copy_from_slice(&cow[*head..*head + n]);
-        *head += n;
-        if *head == cow.len() {
-            *cow = Vec::new();
-            *head = 0;
-        } else if *head >= cow.len() / 2 {
-            // tassé quand la moitié est partie : recopie amortie, pas à chaque tampon
-            cow.drain(..*head);
-            *head = 0;
-        }
-        n
+        self.save.cow.move_to(dst)
     }
 
     /// Chemin complet (clé) du nœud `idx` par ses `parent_idx`. `false` s'il n'est pas
@@ -1335,9 +1392,7 @@ impl OxidArt {
                 }
                 Phase::Tail => {
                     self.save.absorb_parts();
-                    out.extend_from_slice(&self.save.cow[self.save.cow_head..]);
-                    self.save.cow = Vec::new();
-                    self.save.cow_head = 0;
+                    self.save.cow.drain_into(out);
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
                     out.push(format::T_END);
                     cur.done = true;
