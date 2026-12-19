@@ -227,6 +227,29 @@ impl OxidSave {
         self.absorb_val_parts();
         self.absorb_zset_parts();
         self.absorb_bitset_parts();
+        self.absorb_list_parts();
+    }
+
+    /// Blocs de List vidés → correctifs `T_LIST_PART` (clé vide : le bloc désigne son trou ;
+    /// condensé compté par le parcours, au trou).
+    fn absorb_list_parts(&mut self) {
+        if crate::list::save::parts_len() == 0 {
+            return;
+        }
+        let parts = crate::list::save::take_parts();
+        let mut pos = 0;
+        while pos < parts.len() {
+            let b = u32::from_le_bytes(parts[pos..pos + 4].try_into().expect("bloc"));
+            let len = u32::from_le_bytes(parts[pos + 4..pos + 8].try_into().expect("longueur")) as usize;
+            let chunk = &parts[pos + 8..pos + 8 + len];
+            pos += 8 + len;
+            let before = self.cow.len();
+            put_head(&mut self.cow, format::T_LIST_PART, 0, b"", None);
+            put_varint(&mut self.cow, b as u64);
+            self.cow.extend_from_slice(chunk);
+            self.cow.push(0);
+            self.stats.cow_bytes += (self.cow.len() - before) as u64;
+        }
     }
 
     /// Morceaux vidés par les ZSet → correctifs `T_ZSET_PART`, avec la clé T0.
@@ -786,7 +809,11 @@ pub mod format {
     /// 8 : bitsets en morceaux (`varint k | k offsets`, le premier tel quel puis les
     /// écarts ; fin `varint 0`), morceaux vidés dans les correctifs (`T_BITSET_PART`) ;
     /// condensé des bitsets offset par offset.
-    pub const VERSION: u8 = 8;
+    /// 9 : List dans l'ordre de leur chaîne T0, blocs vidés en trous (`varint 1 | bloc |
+    /// nombre | A | S`) remplis par les correctifs `T_LIST_PART` ; condensé des List
+    /// linéaire dans le rang (`list::save`).
+    pub const VERSION: u8 = 9;
+    pub const VERSION_9: u8 = 9;
     pub const VERSION_8: u8 = 8;
     pub const VERSION_7: u8 = 7;
     pub const VERSION_6: u8 = 6;
@@ -812,6 +839,9 @@ pub mod format {
     pub const T_ZSET_PART: u8 = 10;
     /// Morceaux d'un bitset (v8, correctifs seulement) : offsets T0 de tranches écrites.
     pub const T_BITSET_PART: u8 = 11;
+    /// Morceau d'un bloc de List vidé (v9, correctifs seulement, clé vide) : `varint bloc |
+    /// varint k | k valeurs | 0`, pour le trou de ce bloc.
+    pub const T_LIST_PART: u8 = 12;
     pub const T_END: u8 = 0x0F;
     pub const TYPE_MASK: u8 = 0x0F;
     pub const TTL_BIT: u8 = 0x80;
@@ -1651,7 +1681,7 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
         }
         PVal::List(idx) => {
             let (_, key, exp) = p.key.take().expect("clé d'une List");
-            cur.lser = Some(crate::list::save::ser_begin(*idx, &key, exp, out));
+            cur.lser = Some(crate::list::save::ser_begin(*idx, &key, exp));
             cur.container = Container::List;
             sub(budget, 1);
         }
@@ -1734,9 +1764,22 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
         let mut main = None;
         // v6 : les morceaux de Hash/Set rejoignent l'entrée de leur clé
         let mut index: Option<alloc::collections::BTreeMap<Vec<u8>, usize>> = None;
+        // v9 : List à trous et morceaux des blocs vidés
+        let mut holed: Vec<(usize, Vec<crate::load::ListHole>)> = Vec::new();
+        let mut list_parts = alloc::collections::BTreeMap::new();
         while !rd.done {
             while let Some(head) = rd.next_head()? {
                 let value = rd.value(head.ty)?;
+                if head.ty == format::T_LIST_PART {
+                    let crate::value::Value::List(vals) = value else { unreachable!("morceau de List") };
+                    if list_parts.insert(rd.part_block, vals).is_some() {
+                        return Err(DumpError("morceau de List en double").into());
+                    }
+                    continue;
+                }
+                if !rd.holes.is_empty() {
+                    holed.push((entries.len(), core::mem::take(&mut rd.holes)));
+                }
                 if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART | format::T_BITSET_PART) {
                     let index = index.get_or_insert_with(|| {
                         entries.iter().enumerate().map(|(i, e)| (e.key.clone(), i)).collect()
@@ -1769,6 +1812,10 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
                 entries.push(DumpEntry { key: rd.key().to_vec(), ttl: head.ttl, value });
             }
             main.get_or_insert(entries.len());
+        }
+        for (at, holes) in holed {
+            let crate::value::Value::List(vals) = &mut entries[at].value else { unreachable!("trous d'une List") };
+            *vals = crate::load::fill_holes(core::mem::take(vals), &holes, &mut list_parts)?;
         }
         Ok(Dump {
             t0: rd.t0,

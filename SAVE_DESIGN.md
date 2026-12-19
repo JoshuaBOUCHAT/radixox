@@ -1189,6 +1189,45 @@ liste d'octets différés ni de copie T0 des seaux de collision (`valart/src/sav
   bascules avancées entre les tranches, bit effacé jusqu'à la suppression). Il échoue
   sans vidage, sans liaison, ou si la tranche en cours n'est pas vidée.
 
-Reste (conteneurs) : List garde encore ses images (`SaveBarrier`). Il faut aussi
-rouvrir le GC du pool sur valart pendant la save, maintenant qu'il n'y a plus
-d'images.
+#### List (format v9, 2026-12-19)
+
+`oxidart/src/list/save.rs`. L'ordre compte.
+
+- **Bits intacts** par bloc et par en-tête.
+- **Vidage d'un bloc** (`block_mut`, `free_block`) :
+  - ses valeurs partent dans `parts`, étiquetées par le **numéro du bloc** ;
+  - `flushed` garde son successeur T0 (le `next` d'un bloc intact est encore T0), son
+    nombre de valeurs et deux sommes de condensé.
+- **Vidage d'un en-tête** : seul le premier bloc T0 compte (`heads`).
+- **Parcours** : il suit la **chaîne T0**, quoi que la List soit devenue (découpes,
+  fusions, LTRIM détaché, blocs libérés et cases réutilisées).
+  - Un bloc intact écrit ses valeurs.
+  - Un bloc vidé écrit un **trou** `(bloc, nombre, A, S)`.
+  - Position = prochain bloc T0.
+- **Chargement** :
+  - les trous sont remplis par les morceaux `T_LIST_PART` de leur bloc (clé vide :
+    un numéro de bloc est unique dans une save), à la fin, en place, dans l'ordre T0 ;
+  - un morceau sans trou (List expirée à T0 ou depuis) est ignoré ;
+  - un trou sans morceau rend le dump invalide.
+- **Pas de liaison** à une clé, contrairement aux ZSet et aux bitsets.
+- **Condensé v9 des List** : `K × Σ h(valeur)·(2·rang + 1)` (mod 2⁶⁴, `K` impair tiré
+  de la clé), plus un terme de présence.
+  - Il est linéaire dans le rang : un bloc vidé de rang de départ `r` compte
+    `A + 2·r·S`, avec `A = Σ h_j·(2j + 1)` et `S = Σ h_j` calculés au vidage.
+  - Le parcours l'ajoute au trou, et une clé sautée au reload le compte par ses trous.
+  - L'ordre reste vérifié.
+- **Tests** : `lists_written_during_save_keep_t0_order` (16 graines : LPUSH, LPOP,
+  LSET, LINSERT, LREM, LTRIM, LMOVE, RENAME, DEL, EXPIRE). Il échoue si l'on décale
+  les trous d'une position, et il atteint l'invariant si l'on retire le vidage.
+
+**Bilan (2026-12-19)** : plus aucune image en production. `SaveBarrier` ne sert plus
+qu'à l'oracle `oxidart-legacy`. Les nœuds d'oxidart, les nœuds et seaux de valart, les
+en-têtes et feuilles de ZSet, les tranches de bitset et les blocs de List sont tous
+vidés avant leur première écriture, puis parcourus à leur place.
+
+Reste :
+- rouvrir le GC du pool sur valart pendant la save, maintenant qu'il n'y a plus
+  d'images ;
+- les libérations par tranches (`zset::lazy`, `list::lazy`) restent gelées pendant
+  la save : elles gardent les plages coupées et les List supprimées lisibles ;
+- les bascules de bitset avancent désormais pendant la save.

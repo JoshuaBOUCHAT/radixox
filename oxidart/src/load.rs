@@ -43,7 +43,7 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use hashbrown::HashMap;
 use core::mem::ManuallyDrop;
 
@@ -199,6 +199,10 @@ pub(crate) struct DumpReader<R> {
     pub(crate) footer_digest: Option<u32>,
     zsets: HashMap<u32, ZSet>,
     lists: HashMap<u32, VecDeque<SharedByte>>,
+    /// v9 : trous de la dernière List lue (blocs vidés pendant la save).
+    pub(crate) holes: Vec<ListHole>,
+    /// v9 : bloc du dernier `T_LIST_PART` lu.
+    pub(crate) part_block: u32,
     key: Vec<u8>,
     /// v5 : section principale lue, la suite est la section de correctifs.
     pub(crate) main_done: bool,
@@ -224,6 +228,8 @@ impl<R: Source> DumpReader<R> {
             footer_digest: None,
             zsets: HashMap::new(),
             lists: HashMap::new(),
+            holes: Vec::new(),
+            part_block: 0,
             key: Vec::new(),
             main_done: false,
             done: false,
@@ -232,7 +238,7 @@ impl<R: Source> DumpReader<R> {
             return Err(DumpError("magic invalide").into());
         }
         rd.version = rd.byte()?;
-        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION_6 | format::VERSION_7 | format::VERSION) {
+        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION_6 | format::VERSION_7 | format::VERSION_8 | format::VERSION) {
             return Err(DumpError("version inconnue").into());
         }
         if rd.byte()? != format::TTL_UNIT_SECONDS {
@@ -576,6 +582,27 @@ impl<R: Source> DumpReader<R> {
     }
 
     fn list(&mut self) -> Result<VecDeque<SharedByte>, LoadError> {
+        self.holes.clear();
+        if self.version >= format::VERSION_9 {
+            // v9 : morceaux et trous dans l'ordre T0, jusqu'à `varint 0`
+            let mut out = VecDeque::new();
+            loop {
+                match self.varint()? {
+                    0 => return Ok(out),
+                    1 => {
+                        let b = u32::try_from(self.varint()?).map_err(|_| DumpError("List : bloc invalide"))?;
+                        let count = u32::try_from(self.varint()?).map_err(|_| DumpError("List : trou invalide"))?;
+                        let (a, s) = (self.u64_le()?, self.u64_le()?);
+                        self.holes.push(ListHole { pos: out.len(), b, count, a, s });
+                    }
+                    t => {
+                        for _ in 1..t {
+                            out.push_back(self.bytes()?);
+                        }
+                    }
+                }
+            }
+        }
         if self.version >= format::VERSION_4 {
             // v4 : en ligne, dans l'ordre
             let n = self.varint()?;
@@ -682,6 +709,12 @@ impl<R: Source> DumpReader<R> {
             format::T_ZSET => Value::ZSet(self.zset()?),
             format::T_ZSET_PART => Value::ZSet(self.zset_chunks()?),
             format::T_BITSET_PART => Value::Bitset(self.bitset_chunks()?),
+            format::T_LIST_PART => {
+                self.part_block = u32::try_from(self.varint()?).map_err(|_| DumpError("morceau de List : bloc invalide"))?;
+                let mut vals = VecDeque::new();
+                self.entries(|r| Ok(vals.push_back(r.bytes()?)))?;
+                Value::List(vals)
+            }
             format::T_LIST => Value::List(self.list()?),
             format::T_BITSET => Value::Bitset(self.bitset()?),
             _ => return Err(DumpError("type inconnu").into()),
@@ -849,6 +882,9 @@ impl OxidArt {
         let mut stats = LoadStats::default();
         // Termes des clés sautées (expirées depuis la save), pour le condensé.
         let mut skipped = Digest::default();
+        // v9 : List à trous (clé, trous) et morceaux des blocs vidés, assemblés à la fin
+        let mut holed: Vec<(Vec<u8>, Vec<ListHole>)> = Vec::new();
+        let mut list_parts: BTreeMap<u32, VecDeque<SharedByte>> = BTreeMap::new();
 
         let mut kept: Vec<u8> = Vec::new();
         let mut stack = vec![Open { end: 0, val: None, childs_start: 0 }];
@@ -863,7 +899,7 @@ impl OxidArt {
                     let exp = rd.t0.saturating_add(ttl);
                     if exp < now {
                         let v = rd.value(head.ty)?;
-                        value_terms(&mut skipped, rd.key(), Some(exp), &v, rd.version);
+                        skip_terms(&mut skipped, rd.key(), exp, &v, rd.version, &rd.holes);
                         stats.expired += 1;
                         continue;
                     }
@@ -872,6 +908,9 @@ impl OxidArt {
                 None => None,
             };
             let val = rd.raw_value(head.ty)?;
+            if !rd.holes.is_empty() {
+                holed.push((rd.key().to_vec(), core::mem::take(&mut rd.holes)));
+            }
             let l = lcp.min(kept.len());
             lcp = usize::MAX;
 
@@ -938,7 +977,7 @@ impl OxidArt {
                             // les entrées seules : la tête est comptée avec son enregistrement
                             crate::digest::entry_terms(&mut skipped, rd.key(), Some(exp), &v);
                         } else {
-                            value_terms(&mut skipped, rd.key(), Some(exp), &v, rd.version);
+                            skip_terms(&mut skipped, rd.key(), exp, &v, rd.version, &rd.holes);
                             stats.expired += 1;
                         }
                         continue;
@@ -947,16 +986,40 @@ impl OxidArt {
                 }
                 None => None,
             };
+            if head.ty == format::T_LIST_PART {
+                // v9 : valeurs d'un bloc de List vidé, pour son trou
+                let Value::List(vals) = rd.value(head.ty)? else { unreachable!("morceau de List") };
+                if list_parts.insert(rd.part_block, vals).is_some() {
+                    return Err(DumpError("morceau de List en double").into());
+                }
+                continue;
+            }
             if is_part(head.ty) {
                 // v6 : entrées T0 d'un Hash/Set dont la clé est déjà chargée
                 self.load_part(&mut rd, head.ty)?;
                 continue;
             }
             let val = rd.raw_value(head.ty)?;
+            if !rd.holes.is_empty() {
+                holed.push((rd.key().to_vec(), core::mem::take(&mut rd.holes)));
+            }
             if !self.set_raw(rd.key(), val, exp, Some(false)) {
                 return Err(DumpError("clé en double").into());
             }
             stats.keys += 1;
+        }
+        // v9 : trous remplis dans l'ordre T0 (les morceaux restants sont ceux de List
+        // expirées, à T0 ou depuis)
+        for (key, holes) in holed {
+            let idx = self.get_ref(&key).and_then(|v| v.list_idx().ok()).expect("List à trous chargée");
+            let l = crate::value::list_mut(idx);
+            let mut vals = VecDeque::with_capacity(l.len() as usize);
+            while let Some(v) = l.pop_front() {
+                vals.push_back(v);
+            }
+            for v in fill_holes(vals, &holes, &mut list_parts)? {
+                l.push_back(v);
+            }
         }
         stats.t0 = rd.t0;
         stats.pos = rd.jpos;
@@ -1091,4 +1154,51 @@ impl OxidArt {
 /// Morceau de conteneur (correctifs, v6+) : ajouté au conteneur de sa clé.
 fn is_part(ty: u8) -> bool {
     matches!(ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART | format::T_BITSET_PART)
+}
+
+/// Termes d'une clé sautée au reload (expirée depuis la save) ; une List v9 compte ses
+/// trous par leurs sommes.
+fn skip_terms(d: &mut Digest, key: &[u8], exp: u64, v: &Value, version: u8, holes: &[ListHole]) {
+    match v {
+        Value::List(vals) if version >= format::VERSION_9 => {
+            crate::digest::list_terms(d, key, Some(exp), vals.iter().map(|b| b.as_slice()), holes)
+        }
+        _ => value_terms(d, key, Some(exp), v, version),
+    }
+}
+
+/// Trou d'une List (v9) : bloc vidé pendant la save, à remplir par son `T_LIST_PART`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListHole {
+    /// Position dans les valeurs lues (avant la valeur de cet indice).
+    pub(crate) pos: usize,
+    pub(crate) b: u32,
+    pub(crate) count: u32,
+    /// Sommes du condensé du bloc (`list::save`).
+    pub(crate) a: u64,
+    pub(crate) s: u64,
+}
+
+/// Valeurs d'une List avec ses trous remplis par les morceaux `parts` (bloc → valeurs).
+pub(crate) fn fill_holes(
+    vals: impl IntoIterator<Item = SharedByte>,
+    holes: &[ListHole],
+    parts: &mut BTreeMap<u32, VecDeque<SharedByte>>,
+) -> Result<VecDeque<SharedByte>, DumpError> {
+    let mut out = VecDeque::new();
+    let mut vals = vals.into_iter();
+    let mut at = 0;
+    for h in holes {
+        while at < h.pos {
+            out.push_back(vals.next().ok_or(DumpError("List : trou hors des valeurs"))?);
+            at += 1;
+        }
+        let part = parts.remove(&h.b).ok_or(DumpError("List : morceau d'un bloc vidé manquant"))?;
+        if part.len() != h.count as usize {
+            return Err(DumpError("List : morceau de taille inattendue"));
+        }
+        out.extend(part);
+    }
+    out.extend(vals);
+    Ok(out)
 }

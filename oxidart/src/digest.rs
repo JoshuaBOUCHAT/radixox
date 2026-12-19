@@ -42,6 +42,12 @@ impl Digest {
         self.0 = self.0.wrapping_add(term.finalize() as u64);
     }
 
+    /// Terme déjà calculé (List : somme pondérée par les rangs).
+    #[inline]
+    pub(crate) fn add_raw(&mut self, term: u64) {
+        self.0 = self.0.wrapping_add(term);
+    }
+
     #[inline]
     pub fn merge(&mut self, other: Digest) {
         self.0 = self.0.wrapping_add(other.0);
@@ -161,6 +167,33 @@ fn bitset_item(off: u32) -> u64 {
     h.finalize() as u64
 }
 
+/// Termes d'une List (v9) : `K × Σ h(valeur) · (2·rang + 1)` et sa présence ; un trou
+/// (bloc vidé pendant la save) compte par ses sommes (`list::save`).
+pub(crate) fn list_terms<'a>(
+    d: &mut Digest,
+    key: &[u8],
+    exp: Option<u64>,
+    items: impl Iterator<Item = &'a [u8]>,
+    holes: &[crate::load::ListHole],
+) {
+    let (mut sum, mut rank) = (0u64, 0u64);
+    let mut holes = holes.iter().peekable();
+    for (i, item) in items.enumerate() {
+        while let Some(h) = holes.next_if(|h| h.pos == i) {
+            sum = sum.wrapping_add(h.a).wrapping_add((2 * rank).wrapping_mul(h.s));
+            rank += h.count as u64;
+        }
+        sum = sum.wrapping_add(crate::list::save::item_hash(item).wrapping_mul(2 * rank + 1));
+        rank += 1;
+    }
+    for h in holes {
+        sum = sum.wrapping_add(h.a).wrapping_add((2 * rank).wrapping_mul(h.s));
+        rank += h.count as u64;
+    }
+    d.add_raw(sum.wrapping_mul(crate::list::save::key_factor(key, exp)));
+    d.add(presence_term(key, format::T_LIST, exp));
+}
+
 /// Termes des offsets d'un bitset (v8) et sa présence.
 fn bitset_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, offs: impl Iterator<Item = u32>) {
     let p = prefix(key, format::T_BITSET, exp);
@@ -252,6 +285,7 @@ pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
             let inner = zset_inner(z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)));
             d.add(seq_term(key, format::T_ZSET, exp, inner));
         }
+        Value::List(l) if version >= format::VERSION_9 => list_terms(d, key, exp, l.iter().map(|b| b.as_slice()), &[]),
         Value::List(l) => {
             let inner = list_inner(l.iter().map(|b| b.as_slice()));
             d.add(seq_term(key, format::T_LIST, exp, inner));
@@ -323,6 +357,9 @@ unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val:
                 let z = crate::value::zset_ref(val.idx);
                 let inner = zset_inner(z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)));
                 d.add(seq_term(key, format::T_ZSET, exp, inner));
+            }
+            Tag::List if version >= format::VERSION_9 => {
+                list_terms(d, key, exp, crate::value::list_ref(val.idx).iter().map(|b| b.as_slice()), &[])
             }
             Tag::List => {
                 let inner = list_inner(crate::value::list_ref(val.idx).iter().map(|b| b.as_slice()));

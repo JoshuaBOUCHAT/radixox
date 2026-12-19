@@ -312,7 +312,7 @@ pub(crate) fn alloc_list_raw(l: List) -> u32 {
 /// Libère la List `idx` : tout de suite si elle est petite, sinon par tranches
 /// (`list::lazy`) ; pendant une save, après (la vue T0 peut encore la lire).
 pub(crate) fn free_list(idx: u32) {
-    crate::list::save::before_header_write(idx, || *list_ref(idx));
+    crate::list::save::before_header_write(idx);
     if let Some(mut l) = list_slab().remove(idx)
         && let Some(l) = crate::list::save::defer_list({
             l.set_id(u32::MAX);
@@ -336,7 +336,7 @@ pub(crate) fn list_ref(idx: u32) -> &'static List {
 }
 /// Point de passage de toute modification d'un en-tête de List.
 pub(crate) fn list_mut(idx: u32) -> &'static mut List {
-    crate::list::save::before_header_write(idx, || *list_ref(idx));
+    crate::list::save::before_header_write(idx);
     list_slab().get_mut(idx).unwrap()
 }
 
@@ -438,7 +438,7 @@ pub(crate) unsafe fn value_take_raw(tag: Tag, val: ValUnion) -> Value {
                 Value::ZSet(z)
             }
             Tag::List => {
-                crate::list::save::before_header_write(val.idx, || *list_ref(val.idx));
+                crate::list::save::before_header_write(val.idx);
                 let mut l = list_slab().remove(val.idx).expect("list slot");
                 l.set_id(u32::MAX);
                 let mut out = VecDeque::with_capacity(l.len() as usize);

@@ -1761,3 +1761,72 @@ fn bitsets_written_during_save_are_t0() {
         assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
     }
 }
+
+/// List écrites pendant la save : LPUSH/RPUSH, LPOP/RPOP, LSET, LINSERT (découpe de
+/// bloc), LREM (pierres tombales, fusions), LTRIM (plages détachées, au-delà de
+/// `LAZY_MIN` gardées), LMOVE, RENAME, DEL, EXPIRE. L'ordre T0 doit être exact : dump =
+/// T0, rechargé (trous remplis, condensé vérifié — il compte le rang).
+#[test]
+fn lists_written_during_save_keep_t0_order() {
+    use crate::lcommand::End;
+    for seed in 0..16u64 {
+        let mut rng = Rng(0x1157 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut art = OxidArt::new();
+        art.set_now(1_000);
+        let names = ["la", "lb", "lc", "ld", "x"];
+        for (k, n) in [("la", 3000), ("lb", 1200), ("lc", 300), ("ld", 7)] {
+            let vals: Vec<_> = (0..n).map(|i| sb(&format!("{k}-{i}"))).collect();
+            art.cmd_lpush(k.as_bytes(), End::Right, &vals, false).unwrap();
+        }
+        for i in 0..100 {
+            art.set(sb(&format!("k{i:03}")), Value::String(sb("v")));
+        }
+        let expect = expected(&art);
+        let mut out = Vec::new();
+        let mut cur = art.save_start(&mut out);
+        let mut n = 0;
+        while !art.save_step(&mut cur, &mut out, 1 + rng.below(60) as u32) {
+            for _ in 0..rng.below(6) {
+                n += 1;
+                let k = names[rng.below(names.len() as u64) as usize];
+                let end = if rng.below(2) == 0 { End::Left } else { End::Right };
+                let v = sb(&format!("w{n}"));
+                let i = rng.below(3000) as i64 - 1500;
+                match rng.below(16) {
+                    0..=2 => drop(art.cmd_lpush(k.as_bytes(), end, &[v], false)),
+                    3..=4 => drop(art.cmd_lpop(k.as_bytes(), end, 1 + rng.below(40))),
+                    5 => drop(art.cmd_lset(k.as_bytes(), i, v)),
+                    6..=7 => {
+                        let pivot = format!("{k}-{}", rng.below(3000));
+                        drop(art.cmd_linsert(k.as_bytes(), rng.below(2) == 0, pivot.as_bytes(), v));
+                    }
+                    8 => {
+                        let x = format!("{k}-{}", rng.below(3000));
+                        drop(art.cmd_lrem(k.as_bytes(), 0, x.as_bytes()));
+                    }
+                    9 => drop(art.cmd_ltrim(k.as_bytes(), rng.below(600) as i64, -1 - rng.below(600) as i64)),
+                    10 => {
+                        let d = names[rng.below(names.len() as u64) as usize];
+                        drop(art.cmd_lmove(k.as_bytes(), d.as_bytes(), end, End::Left));
+                    }
+                    11 => {
+                        let d = names[rng.below(names.len() as u64) as usize];
+                        art.rename(k.as_bytes(), d.as_bytes(), false);
+                    }
+                    12 if rng.below(4) == 0 => {
+                        art.del(k.as_bytes());
+                    }
+                    13 => {
+                        art.expire(sb(k), Duration::from_secs(100));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(cur);
+        art.finish_save();
+        assert_eq!(decoded(&out), expect, "graine {seed}");
+        let (back, _) = reload(&out, art.now);
+        assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
+    }
+}
