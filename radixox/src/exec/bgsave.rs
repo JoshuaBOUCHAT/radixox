@@ -136,6 +136,8 @@ struct InFlight {
     buf: Buf,
     s: Stream,
     off: u64,
+    /// Soumission (diagnostic : durée d'une écriture).
+    at: Instant,
 }
 
 /// Flux brut : principal (`<tmp>.main`) ou correctifs (`<tmp>.cow`).
@@ -239,6 +241,13 @@ pub struct BgSave {
     finalize_took: Duration,
     /// Taille du fichier fusionné.
     merged: u64,
+    /// Écriture la plus longue (soumission → CQE).
+    write_max: Duration,
+    /// Écrivains garés depuis (correctifs au-delà de la pioche), plus longue attente,
+    /// attentes de plus de 10 ms.
+    park_since: Option<Instant>,
+    park_max: Duration,
+    parks_long: u32,
 }
 
 impl BgSave {
@@ -299,6 +308,10 @@ impl BgSave {
             merge_took: Duration::ZERO,
             finalize_took: Duration::ZERO,
             merged: 0,
+            write_max: Duration::ZERO,
+            park_since: None,
+            park_max: Duration::ZERO,
+            parks_long: 0,
         })
     }
 
@@ -535,7 +548,7 @@ impl BgSave {
             let off = self.len[s as usize];
             self.len[s as usize] += (b.len - b.start) as u64;
             let fd = self.fd(1 + s as usize)?;
-            self.writing[lane] = Some(InFlight { buf: b, s, off });
+            self.writing[lane] = Some(InFlight { buf: b, s, off, at: Instant::now() });
             return Some(FileOp::Write { fd, off, lane: lane as u8 });
         }
         if self.produced() && !writes && self.ready.is_empty() {
@@ -576,6 +589,7 @@ impl BgSave {
             return;
         }
         self.writes += 1;
+        self.write_max = self.write_max.max(w.at.elapsed());
         self.give(w.buf);
     }
 
@@ -596,6 +610,20 @@ impl BgSave {
     /// Correctifs revenus sous la moitié d'un tampon : les écrivains reprennent.
     pub fn cow_low(&self, art: &OxidArt) -> bool {
         self.draining(art) <= IO_BUF as u64 / 2
+    }
+
+    /// Des écrivains sont garés (diagnostic).
+    pub fn parked(&mut self) {
+        self.park_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Les écrivains garés repartent (diagnostic).
+    pub fn unparked(&mut self) {
+        if let Some(t) = self.park_since.take() {
+            let d = t.elapsed();
+            self.park_max = self.park_max.max(d);
+            self.parks_long += (d > Duration::from_millis(10)) as u32;
+        }
     }
 
     /// Octets du flux des correctifs (`<tmp>.cow`) de cette save.
@@ -732,7 +760,7 @@ impl BgSave {
             let raw = self.len[0] + self.len[1];
             rx_eprintln!(
                 "[bgsave] {:.1} MB bruts ({:.1} MB de correctifs) en {:.2?} (parcours {:.2?}), {} écritures de {} Kio, CPU {:.2?} ; \
-                 fusion {:.2?} → {:.1} MB ({}), arène {} Kio ; démarrage {:.2?}, tranche max {:.2?}, rename+fsync dossier {:.2?}",
+                 écriture max {:.2?}, écrivains garés max {:.2?} ({} fois > 10 ms) ; fusion {:.2?} → {:.1} MB ({}), arène {} Kio ; démarrage {:.2?}, tranche max {:.2?}, rename+fsync dossier {:.2?}",
                 raw as f64 / 1e6,
                 self.len[1] as f64 / 1e6,
                 self.raw_took,
@@ -740,6 +768,9 @@ impl BgSave {
                 self.writes,
                 IO_BUF >> 10,
                 self.work,
+                self.write_max,
+                self.park_max,
+                self.parks_long,
                 self.merge_took,
                 self.merged as f64 / 1e6,
                 match p.zstd {

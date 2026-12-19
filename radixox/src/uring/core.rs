@@ -1401,6 +1401,9 @@ impl Core {
         if self.bgsave.as_ref().is_some_and(|b| !b.cow_low(&self.art)) {
             return;
         }
+        if let Some(bg) = self.bgsave.as_mut() {
+            bg.unparked();
+        }
         for slot in core::mem::take(&mut self.aof_waiting) {
             let s = slot as usize;
             let o = &mut self.outs[s];
@@ -1796,6 +1799,11 @@ impl Core {
     fn bgsave_next(&mut self) {
         if self.bgsave.is_none() {
             return;
+        }
+        // Tampon rendu : les correctifs en attente y passent tout de suite (pas à la tranche
+        // suivante, bridée par la part de CPU), les écrivains garés repartent plus tôt.
+        if self.art.save_cow_len() > 0 {
+            self.bgsave.as_mut().unwrap().take_cow(&mut self.art);
         }
         // Plusieurs écritures (`bgsave::WRITES_IN_FLIGHT`), ou un fsync, ou l'attente de la
         // fusion.
@@ -3573,6 +3581,9 @@ impl Core {
         }
         self.outs[s].aof_wait = true;
         self.aof_waiting.push(slot);
+        if let Some(bg) = self.bgsave.as_mut() {
+            bg.parked();
+        }
         self.spans_to_rx(slot);
     }
 

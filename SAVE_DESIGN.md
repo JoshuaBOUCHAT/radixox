@@ -1088,6 +1088,17 @@ save suit la mémoire utilisée, comme la réserve du GC.
   128 Mio (limite par défaut d'un décodeur zstd). Sans elle : automatique, 1 Mio au plus
   (petit, bon pour `maxmemory`). Sur les valeurs memtier (répétées à plusieurs Mio
   d'écart) : dump 2M clés ~330 Mo à 1 Mio contre 70–120 Mo à 16 Mio.
+- **Bench ~8 Gio (15M clés, 2 cœurs rx2, 1:1, 2026-12-19)** : BGSAVE 49–53 s (bruts
+  8,3 Go en 17 s, fusion zstd 32–35 s → 1,2–1,6 Go), débit pendant ~200k (avant ~295k).
+  Mémoire : pic 9,72 Gio avec la save, **9,75 Gio sans** (même charge, mou des SET de
+  tailles aléatoires) → la save ne coûte rien de mesurable en plus (arène 4,9 Mio).
+  Queue : SET p99.99 158–242 ms (GET 2,2 ms, sans save 2,3 ms) : écrivains garés le
+  temps d'une écriture calée du SSD (PNY CS900, SATA sans DRAM) : écriture de 64 Kio
+  max 320 ms = attente max des garés 319 ms, 54 attentes > 10 ms. Passages suivants :
+  le disque, saturé (~50 Go écrits en quelques minutes), n'a plus fini les bruts en 70 s.
+  Correctif : les correctifs en attente passent à la pioche dès qu'une écriture rend son
+  tampon (`bgsave_next`), pas à la tranche suivante bridée par la part de CPU. Log
+  `[bgsave]` : écriture max, attente max des écrivains garés, attentes > 10 ms.
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
