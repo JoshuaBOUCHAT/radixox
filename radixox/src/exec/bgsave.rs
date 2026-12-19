@@ -18,7 +18,8 @@
 //! [`FsTask`] exécutées hors de la boucle (DURABILITY_DESIGN.md §8.6).
 //!
 //! **Mémoire** : une arène ([`Arena`]) dont la taille suit la mémoire utilisée
-//! ([`Plan`]) : [`SAVE_BUFS`] tampons alignés (écrits en `O_DIRECT` sans recopie), puis la
+//! ([`Plan`]) : une pioche de [`SAVE_BUFS`] tampons alignés de [`IO_BUF`] (écrits en
+//! `O_DIRECT` sans recopie), dont [`COW_RESERVE`] toujours laissés aux correctifs, puis la
 //! pile et le contexte zstd du thread. Le parcours produit au plus [`STAGE_LIMIT`] octets
 //! bruts à la fois, recopiés tout de suite dans le tampon de leur flux ; tous les tampons en
 //! attente du disque, la production s'arrête.
@@ -40,7 +41,7 @@ use crate::error::{Error, Result};
 use crate::fs;
 
 use super::fs_task::FsTask;
-use super::merge::{Arena, Merge, Plan};
+use super::merge::{Arena, COW_RESERVE, IO_BUF, Merge, Plan};
 use super::persist::Target;
 
 pub use super::merge::{SAVE_BUFS, WRITES_IN_FLIGHT};
@@ -240,7 +241,8 @@ impl BgSave {
         let t0 = Instant::now();
         let plan = Plan::new(radixox_lib::pages::charged(), zstd.map(|c| c.level));
         let arena = Arena::new(plan).map_err(|e| Error::from(radixox_lib::sys::OsError(e.raw_os_error())))?;
-        let free = (0..SAVE_BUFS).map(|i| Buf { ptr: arena.buf(i), cap: plan.io, len: 0, start: 0 }).collect();
+        // pris par la fin : les premiers tampons de l'arène d'abord (seuls résidents si peu servent)
+        let free = (0..SAVE_BUFS).rev().map(|i| Buf { ptr: arena.buf(i), cap: IO_BUF, len: 0, start: 0 }).collect();
         let mut create = FsTask::new();
         let wr = rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC;
         create.open(&fs::join(&target.dir, &target.tmp), rustix::fs::OFlags::WRONLY | wr, rustix::fs::Mode::from_raw_mode(0o644));
@@ -301,7 +303,13 @@ impl BgSave {
 
     /// Le tampon de `s` a de la place, ou un tampon libre peut le remplacer.
     fn room(&self, s: Stream) -> bool {
-        self.cur[s as usize].as_ref().is_some_and(|b| b.room() > 0) || !self.free.is_empty()
+        self.cur[s as usize].as_ref().is_some_and(|b| b.room() > 0) || self.can_take(s)
+    }
+
+    /// `s` peut prendre un tampon libre : les correctifs toujours, le principal seulement
+    /// au-delà des [`COW_RESERVE`] gardés pour eux.
+    fn can_take(&self, s: Stream) -> bool {
+        self.free.len() > if s == Stream::Main { COW_RESERVE } else { 0 }
     }
 
     /// Une tranche ferait avancer la save (sinon on attend seulement le disque).
@@ -323,6 +331,9 @@ impl BgSave {
         let i = s as usize;
         if self.cur[i].as_ref().is_none_or(|b| b.room() == 0) {
             self.full(s);
+            if !self.can_take(s) {
+                return None;
+            }
             self.cur[i] = Some(self.free.pop()?);
         }
         self.cur[i].as_mut()
@@ -364,6 +375,14 @@ impl BgSave {
             self.stage_pos = 0;
         }
         true
+    }
+
+    /// Correctifs produits par les commandes passés tout de suite à la pioche (pendant le
+    /// parcours) : ils n'attendent en mémoire que faute de tampon libre.
+    pub fn take_cow(&mut self, art: &mut OxidArt) {
+        if self.phase == Phase::Walk && self.err.is_none() && self.cursor.as_ref().is_some_and(|c| !c.at_tail()) {
+            self.move_cow(art);
+        }
     }
 
     /// Correctifs d'oxidart passés au tampon de leur flux ; plein, il part.
@@ -557,16 +576,16 @@ impl BgSave {
         if self.cursor.as_ref().is_some_and(|c| !c.at_tail()) { art.save_cow_len() as u64 } else { 0 }
     }
 
-    /// Correctifs en attente au-delà d'un tampon d'E/S : les écritures des clients (qui en
-    /// produisent) attendent le disque. La mémoire des correctifs ne grossit jamais
-    /// au-delà des tampons de la save.
+    /// Correctifs en attente au-delà d'un tampon (la pioche entière est prise) : les
+    /// écritures des clients (qui en produisent) attendent le disque. La mémoire des
+    /// correctifs ne grossit jamais au-delà de la pioche.
     pub fn cow_full(&self, art: &OxidArt) -> bool {
-        self.draining(art) > self.arena.plan.io as u64
+        self.draining(art) > IO_BUF as u64
     }
 
     /// Correctifs revenus sous la moitié d'un tampon : les écrivains reprennent.
     pub fn cow_low(&self, art: &OxidArt) -> bool {
-        self.draining(art) <= self.arena.plan.io as u64 / 2
+        self.draining(art) <= IO_BUF as u64 / 2
     }
 
     /// Octets du flux des correctifs (`<tmp>.cow`) de cette save.
@@ -709,7 +728,7 @@ impl BgSave {
                 self.raw_took,
                 self.walk,
                 self.writes,
-                p.io >> 10,
+                IO_BUF >> 10,
                 self.work,
                 self.merge_took,
                 self.merged as f64 / 1e6,

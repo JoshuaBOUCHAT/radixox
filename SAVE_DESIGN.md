@@ -1069,6 +1069,20 @@ save suit la mémoire utilisée, comme la réserve du GC.
 - **Fenêtre zstd de 1 Mio au plus** (`WLOG_MAX` = 20) : zstd -3 sur 100 Mo
   d'enregistrements JSON variés : 64 Kio → 41,4 % du brut, 1 Mio → 37,8 %, 16 Mio →
   37,5 %. Arène au plafond 27,6 → 6,9 Mio (tampons 4 Mio, contexte 2,5 Mio, pile).
+- **Pioche de tampons (demande de l'utilisateur)** : 32 tampons de 64 Kio (2 Mio,
+  `SAVE_BUFS` × `IO_BUF`) partagés par les deux flux ; le principal ne prend un tampon
+  que s'il en reste plus de `COW_RESERVE` = 8 libres, les correctifs prennent toujours.
+  La save s'arrête donc d'elle-même quand les correctifs ont besoin de place ; le
+  parcage des écrivains reste la borne (correctifs en attente > un tampon : pioche vide).
+  Les correctifs d'une fenêtre de commandes passent à la pioche dès la fin de la fenêtre
+  (`BgSave::take_cow`), pas à la tranche suivante. 8 écritures en vol
+  (`WRITES_IN_FLIGHT`). Le thread de fusion prend toute la pioche (1 Mio en lecture,
+  1 Mio en sortie). Pas d'écriture directe des correctifs dans la pioche : les
+  encodeurs d'oxidart écrivent dans un `Vec`, `CowBuf` reste une zone tampon vidée tout
+  de suite. Bench rx2 (2 cœurs, 2M clés, 1:1) contre 8 × 512 Kio : bruts 2,06 s
+  (512 Kio × 6 en vol) / 2,23 s (64 Kio × 16) / 2,05 s (64 Kio × 8) — ~530 Mo/s, la
+  limite du SSD SATA dans les trois cas ; mémoire en plus +10 / +7 / +7 Mio ; arène
+  6,9 → 4,9 Mio ; débit pendant la save ~200k (avant ~295k) dans les trois cas.
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
