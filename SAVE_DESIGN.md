@@ -1107,8 +1107,15 @@ save suit la mémoire utilisée, comme la réserve du GC.
   10, débit pendant la save 288–290k mais la fusion n'avance presque plus (save pas
   finie en 75–95 s) : sur 2 cœurs saturés, pas de milieu ; avec un cœur de plus, la
   fusion aurait le sien.
+- **Fusion triée : plus utile (mesure du 2026-12-19)**. Rechargement d'un dump brut sur
+  tmpfs, même base, save au repos (tout trié) contre save sous charge 1:1 (42 % de
+  correctifs, insérés un par un) : 2M clés 495 → 549 ms (+11 %), 15M clés (8,3 Go)
+  3,33 → 3,83 s (+15 %), stable sur 3 chargements. Trier 3,5 Go de correctifs coûterait
+  plus que les 0,5 s gagnées. Les deux flux n'ont donc plus besoin d'être fusionnés ;
+  piste proposée : un seul fichier, tampons de 64 Kio des deux flux entrelacés + index,
+  save finie à son fsync, compression en bonus derrière (non décidé).
 
-Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
+Reste : ~~fusion triée~~ (abandonnée, voir la mesure du 2026-12-19 plus haut) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
 thread, le cache de pages compte dans le cgroup) ; niveau zstd qui suit aussi le budget.
 
