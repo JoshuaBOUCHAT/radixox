@@ -50,6 +50,8 @@ pub const SAVE_MEM_MIN: usize = 2 << 20;
 /// Plafond du budget : au-delà, la fenêtre ne grandit plus
 /// (pioche + pile + fenêtre de 2^`WLOG_MAX` et ses tables tiennent dedans).
 pub const SAVE_MEM_MAX: usize = 32 << 20;
+/// `setpriority` : la cible est un processus (un thread sous Linux, 0 = l'appelant).
+const PRIO_PROCESS: usize = 0;
 /// Pile du thread de fusion (zstd en flux en demande peu ; à réduire après mesure).
 pub const STACK: usize = 256 << 10;
 /// Fenêtre zstd : 64 Kio au moins, 1 Mio au plus. Mesuré au niveau 3 sur 100 Mo
@@ -177,6 +179,8 @@ struct Job {
     io: usize,
     /// Masque d'affinité (`cpu_set_t` de 1024 CPU), vide : inchangée.
     cpus: [u64; 16],
+    /// `nice` du thread (`RADIXOX_SAVE_MERGE_NICE`, 0 : inchangé).
+    nice: i32,
     /// Résultat : 0 ou errno.
     err: i32,
     out_len: u64,
@@ -206,6 +210,7 @@ impl Merge {
             write: arena.buf(SAVE_BUFS / 2).as_ptr(),
             io: SAVE_BUFS / 2 * IO_BUF,
             cpus: file_cpus(),
+            nice: merge_nice(),
             err: 0,
             out_len: 0,
         });
@@ -245,6 +250,13 @@ impl Drop for Merge {
     }
 }
 
+/// `RADIXOX_SAVE_MERGE_NICE` (-20 à 19), 0 sans la variable. Un nice haut protège le débit
+/// des clients pendant la fusion, mais sous une charge qui sature le CPU du thread, la
+/// fusion n'avance presque plus (19 : pas finie en 95 s sur 2 cœurs, 8 Gio).
+fn merge_nice() -> i32 {
+    radixox_lib::sys::env("RADIXOX_SAVE_MERGE_NICE").and_then(|v| v.trim().parse::<i32>().ok()).map_or(0, |n| n.clamp(-20, 19))
+}
+
 /// `RADIXOX_FILE_CPUS` (« 1 », « 1,7 ») en masque ; vide sans la variable.
 fn file_cpus() -> [u64; 16] {
     let mut set = [0u64; 16];
@@ -263,6 +275,12 @@ extern "C" fn merge_main(arg: *mut u8) {
     if job.cpus.iter().any(|&w| w != 0) {
         // SAFETY: masque à nous, 128 octets ; pid 0 = ce thread. Échec sans conséquence.
         let _ = unsafe { sc::syscall!(SCHED_SETAFFINITY, 0, core::mem::size_of_val(&job.cpus), job.cpus.as_ptr()) };
+    }
+    // `RADIXOX_SAVE_MERGE_NICE` : cède le CPU aux envois et au reste du serveur (nice par
+    // thread sous Linux : `PRIO_PROCESS` et 0 = ce thread). Échec sans conséquence.
+    if job.nice != 0 {
+        // SAFETY: appel sans pointeur.
+        let _ = unsafe { sc::syscall!(SETPRIORITY, PRIO_PROCESS, 0, job.nice as isize as usize) };
     }
     match run(job) {
         Ok(n) => job.out_len = n,

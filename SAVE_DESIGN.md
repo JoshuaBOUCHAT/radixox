@@ -1099,6 +1099,14 @@ save suit la mémoire utilisée, comme la réserve du GC.
   Correctif : les correctifs en attente passent à la pioche dès qu'une écriture rend son
   tampon (`bgsave_next`), pas à la tranche suivante bridée par la part de CPU. Log
   `[bgsave]` : écriture max, attente max des écrivains garés, attentes > 10 ms.
+- **Même bench, dump sur tmpfs (`/dev/shm`, demande de l'utilisateur : limites hors
+  SSD)** : BGSAVE 35,1 s (bruts 8,3 Go en 10,2 s, fusion 24,7 s → 1,57 Go), écriture
+  max 3,7 ms, écrivains garés au plus 2,5 ms, SET p99.99 2,6 ms (158–242 ms sur le
+  SSD SATA). Débit : avant 299k, parcours 276k (−8 %), fusion 196k (−35 % : zstd sur le
+  CPU 1 avec les workers d'envoi). `RADIXOX_SAVE_MERGE_NICE` (0 par défaut) : à 19 ou
+  10, débit pendant la save 288–290k mais la fusion n'avance presque plus (save pas
+  finie en 75–95 s) : sur 2 cœurs saturés, pas de milieu ; avec un cœur de plus, la
+  fusion aurait le sien.
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
