@@ -21,7 +21,9 @@
 //!   jusqu'à `pos` (`seek`). Une restructuration ne déplace jamais une clé dans l'ordre
 //!   lexicographique, et tout nœud dont le contenu change est vidé avant ;
 //! - **sous-arbre détaché** (UNLINK préfixe, FLUSHDB) pendant le parcours : gardé
-//!   (sa libération attend la fin de la save) et parcouru dans les correctifs.
+//!   (sa libération attend la fin de la save) et parcouru à sa place dans la section
+//!   principale, comme s'il était encore attaché (`DetachedRoot`, règle du propriétaire :
+//!   SAVE_DESIGN.md « Sous-arbres détachés dans l'ordre »).
 //!
 //! # Pipeline d'écriture (SAVE_DESIGN.md §4bis)
 //!
@@ -73,11 +75,56 @@ impl Drop for Heavy {
     }
 }
 
-/// Sous-arbre détaché pendant le parcours : chemin de son parent et radix qui y menait.
+/// Niveau de parcours d'un détaché (son chemin : `OxidSave::walking`) : sa pile (survit
+/// aux pauses), le `pos` de sa coupe, son rang de coupe, et le chemin du parcours
+/// interrompu (ses cadres en dépendent).
+pub(crate) struct DetLevel {
+    stack: Vec<Frame>,
+    after: Option<Vec<u8>>,
+    seq: u64,
+    resume: Vec<u8>,
+}
+
+/// Sous-arbre détaché pendant le parcours. Parcouru à sa place dans l'ordre lexicographique, comme s'il était
+/// encore attaché (il ne bouge plus jusqu'à la fin de la save).
 pub(crate) struct DetachedRoot {
     pub(crate) idx: u32,
-    pub(crate) parent_path: Vec<u8>,
-    pub(crate) radix: u8,
+    /// Préfixe exact de ses clés : chemin du parent, radix, préfixe du nœud (fixe
+    /// une fois détaché). Deux détachés sont disjoints ou l'un dans l'autre.
+    pub(crate) path: Vec<u8>,
+    /// Longueur du chemin du parent dans `path`.
+    pub(crate) parent_len: u32,
+    /// Rang de la coupe (1, 2, …) : sous le chemin d'un détaché, tout ce qui a été coupé
+    /// ou créé après lui est neuf.
+    pub(crate) seq: u64,
+    /// `pos` au moment de la coupe s'il tombait dans le sous-arbre : les clés jusque-là
+    /// sont déjà écrites (nœuds à moitié parcourus), son parcours ne reprend qu'après.
+    pub(crate) after: Option<Vec<u8>>,
+}
+
+/// Le parcours, arrivé à la position `q` (une clé, ou le chemin d'un enfant s'il va y
+/// descendre), doit d'abord parcourir le détaché `d` : `d` est avant `q` et pas dessous
+/// (on y descend). `walking` = rang de coupe du détaché en cours de parcours (arbre
+/// vivant : `u64::MAX`). Si `q` est dans la région de `d`, le plus ancien des deux y
+/// tient le T0 (sous le chemin d'une coupe, tout ce qui vient après est neuf) :
+/// - parcours plus récent que `d` : rien de T0 ici, `d` passe dès l'entrée ;
+/// - plus ancien (morceau de la région coupé avant `d`) : `d` attend la sortie.
+fn det_due(d: &DetachedRoot, q: &[u8], child: bool, walking: u64) -> bool {
+    d.path.as_slice() < q
+        && !(child && d.path.starts_with(q))
+        && (walking > d.seq || !q.starts_with(&d.path))
+}
+
+/// Le détaché à parcourir avant la position `q`, s'il y en a un : parmi ceux dont le
+/// chemin est avant `q` (la fin de la liste), le premier dû. Un englobant pas encore dû
+/// ne masque pas un plus petit de sa région.
+fn det_due_at(list: &[DetachedRoot], q: &[u8], child: bool, walking: u64) -> Option<usize> {
+    list.iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, d)| d.path.as_slice() < q)
+        .find(|(_, d)| det_due(d, q, child, walking))
+        .map(|(i, _)| i)
 }
 
 /// État de save d'un `OxidArt`.
@@ -96,7 +143,11 @@ pub(crate) struct OxidSave {
     /// Condensé des correctifs de `cow`.
     pub(crate) cow_digest: Digest,
     pub(crate) heavy: Vec<Heavy>,
+    /// Sous-arbres détachés pas encore parcourus, triés par chemin décroissant (le
+    /// prochain à la fin).
     pub(crate) detached: Vec<DetachedRoot>,
+    /// Chemins des détachés en cours de parcours (un par niveau du curseur).
+    pub(crate) walking: Vec<Vec<u8>>,
     /// Sous-arbres supprimés par `deln` pendant la save : libérés après.
     pub(crate) free_after: Vec<u32>,
     /// `now` au begin : une clé expirée à T0 n'est pas écrite.
@@ -120,7 +171,7 @@ pub struct SaveCow {
     pub heavy: u64,
     /// Octets des grandes chaînes gardées.
     pub heavy_bytes: u64,
-    /// Sous-arbres détachés parcourus dans les correctifs.
+    /// Sous-arbres détachés notés pour être parcourus à leur place.
     pub detached: u64,
     /// Alloué (net) par les vidages : tas et pool.
     pub heap_bytes: i64,
@@ -141,6 +192,7 @@ impl OxidSave {
         self.cow_digest = Digest::default();
         self.heavy = Vec::new();
         self.detached = Vec::new();
+        self.walking = Vec::new();
     }
 }
 
@@ -404,9 +456,11 @@ impl OxidArt {
         }
     }
 
-    /// Le sous-arbre `idx`, encore rattaché, va être détaché pendant la save : ses nœuds
-    /// partiellement parcourus (sur le chemin de `pos`) sont vidés, puis il est noté pour
-    /// la section de correctifs. À appeler avant de toucher à son parent.
+    /// Le sous-arbre `idx`, encore rattaché, va être détaché pendant la save : noté pour
+    /// être parcouru à sa place (dans l'ordre), sauf s'il est entièrement derrière le
+    /// parcours. Rien n'est vidé : un nœud à moitié parcouru (sur le chemin de `pos`) est
+    /// fini par le parcours du détaché, qui n'écrit que les clés après `pos`. À appeler
+    /// avant de toucher à son parent.
     pub(crate) fn save_detach(&mut self, idx: u32) {
         if !self.save.active || self.save.walk_done || self.cow_off {
             return;
@@ -417,30 +471,40 @@ impl OxidArt {
         if !self.node_path(p, &mut parent_path) {
             return;
         }
-        if self.save.started {
-            let mut np = parent_path.clone();
-            np.push(radix);
-            np.extend_from_slice(&self.node(idx).prefix);
-            let mut x = idx;
-            while self.save.pos.starts_with(&np) {
-                if self.save.intact.get(x as usize) {
-                    self.save.intact.clear(x as usize);
-                    let mut path = np.clone();
-                    self.flush_node_at(x, &mut path);
-                }
-                let Some(&r) = self.save.pos.get(np.len()) else { break };
-                match self.node(x).get(r) {
-                    Some(EntryRef::Child(c)) => {
-                        np.push(r);
-                        np.extend_from_slice(&self.node(c).prefix);
-                        x = c;
-                    }
-                    _ => break,
-                }
-            }
+        let parent_len = parent_path.len() as u32;
+        let mut path = parent_path;
+        path.push(radix);
+        path.extend_from_slice(&self.node(idx).prefix);
+        if self.save.started && path < self.save.pos && !self.save.pos.starts_with(&path) {
+            // entièrement derrière le parcours : plus rien d'intact dedans
+            return;
+        }
+        // Le T0 d'une clé est dans la plus ancienne coupe qui la contient : sous le chemin
+        // d'un détaché pas fini (en attente ou en cours de parcours), tout est neuf.
+        let s = &self.save;
+        if s.detached
+            .iter()
+            .map(|d| &d.path)
+            .chain(&s.walking)
+            .any(|e| path.starts_with(e))
+        {
+            return;
         }
         self.save.stats.detached += 1;
-        self.save.detached.push(DetachedRoot { idx, parent_path, radix });
+        let seq = self.save.stats.detached;
+        let after =
+            (self.save.started && self.save.pos.starts_with(&path)).then(|| self.save.pos.clone());
+        let at = self.save.detached.partition_point(|d| d.path > path);
+        self.save.detached.insert(
+            at,
+            DetachedRoot {
+                idx,
+                path,
+                parent_len,
+                after,
+                seq,
+            },
+        );
     }
 }
 
@@ -646,7 +710,7 @@ const NEXT_END: u16 = 256;
 /// compression), `radix` = octet qui y mène (`ROOT_RADIX` pour la racine), `next` =
 /// premier radix d'entrée encore à traiter, `self_done` : valeur propre déjà traitée.
 #[derive(Clone, Copy)]
-struct Frame {
+pub(crate) struct Frame {
     idx: u32,
     depth: u32,
     radix: u16,
@@ -669,8 +733,6 @@ enum Container {
 enum Phase {
     /// Parcours de l'arbre vivant (section principale).
     Walk,
-    /// Section de correctifs : sous-arbres détachés pendant le parcours.
-    Detached,
     /// Section de correctifs : grandes chaînes et conteneurs gardés au vidage.
     Heavy,
     /// Section de correctifs : correctifs encodés au vidage, puis fin.
@@ -681,7 +743,12 @@ enum Phase {
 /// parcours, il ne garde aucun idx entre deux tranches : la pile est reconstruite
 /// depuis `OxidSave::pos` (`seek`).
 pub struct SaveCursor {
-    stack: Vec<Frame>,
+    pub(crate) stack: Vec<Frame>,
+    /// Sous-arbres détachés en cours de parcours (un niveau par détaché imbriqué, le
+    /// dernier en cours) : leurs piles restent valides d'une tranche à l'autre.
+    pub(crate) det: Vec<DetLevel>,
+    /// Le parcours s'est arrêté devant ce détaché, à parcourir d'abord.
+    det_due: Option<DetachedRoot>,
     /// La pile décrit l'arbre actuel (faux après une pause du parcours).
     stack_valid: bool,
     /// L'appelant vide les correctifs sur disque (`save_cow_move`) : la save s'arrête
@@ -724,6 +791,14 @@ pub struct SaveCursor {
 }
 
 impl SaveCursor {
+    /// Empile sur la pile en cours : celle du détaché parcouru, sinon celle du parcours.
+    fn stack_push(&mut self, f: Frame) {
+        match self.det.last_mut() {
+            Some(level) => level.stack.push(f),
+            None => self.stack.push(f),
+        }
+    }
+
     pub fn is_done(&self) -> bool {
         self.done
     }
@@ -916,6 +991,8 @@ impl OxidArt {
 
         SaveCursor {
             stack: Vec::new(),
+            det: Vec::new(),
+            det_due: None,
             stack_valid: false,
             hold: false,
             moved: false,
@@ -1000,12 +1077,37 @@ impl OxidArt {
                 emit_oldest(cur, out, &mut budget);
                 continue;
             }
+            if let Some(d) = cur.det_due.take() {
+                self.start_detached(cur, d);
+                continue;
+            }
+            if let Some(level) = cur.det.last_mut() {
+                // la pile d'un détaché survit aux pauses : elle avance toujours
+                cur.moved = true;
+                match level.stack.pop() {
+                    Some(frame) => self.save_node(cur, frame, &mut budget),
+                    None => {
+                        let level = cur.det.pop().expect("niveau en cours");
+                        self.save.walking.pop();
+                        cur.path = level.resume;
+                    }
+                }
+                continue;
+            }
             if cur.phase == Phase::Walk && !cur.stack_valid {
                 self.seek(cur);
                 cur.stack_valid = true;
             }
             if let Some(frame) = cur.stack.pop() {
                 self.save_node(cur, frame, &mut budget);
+                continue;
+            }
+            if cur.phase == Phase::Walk
+                && let Some(d) = self.save.detached.pop()
+            {
+                // fin de l'arbre vivant : les détachés restants sont tous après (le plus
+                // petit chemin d'abord ; ceux de sa région passent pendant son parcours)
+                self.start_detached(cur, d);
                 continue;
             }
             if !cur.pending.is_empty() {
@@ -1021,22 +1123,8 @@ impl OxidArt {
                     // clés sont réglés, plus aucun vidage.
                     out.push(format::T_END);
                     self.save.walk_done = true;
-                    cur.phase = Phase::Detached;
+                    cur.phase = Phase::Heavy;
                 }
-                Phase::Detached => match self.save.detached.pop() {
-                    Some(d) => {
-                        cur.path.clear();
-                        cur.path.extend_from_slice(&d.parent_path);
-                        cur.stack.push(Frame {
-                            idx: d.idx,
-                            depth: d.parent_path.len() as u32,
-                            radix: d.radix as u16,
-                            next: 0,
-                            self_done: false,
-                        });
-                    }
-                    None => cur.phase = Phase::Heavy,
-                },
                 Phase::Heavy => match self.save.heavy.pop() {
                     Some(h) => {
                         cur.path.clear();
@@ -1062,6 +1150,26 @@ impl OxidArt {
                 }
             }
         }
+    }
+
+    /// Commence le parcours du détaché `d`, par-dessus ce qui est en cours.
+    fn start_detached(&mut self, cur: &mut SaveCursor, d: DetachedRoot) {
+        let parent = d.parent_len as usize;
+        let resume = core::mem::replace(&mut cur.path, d.path[..parent].to_vec());
+        let root = Frame {
+            idx: d.idx,
+            depth: d.parent_len,
+            radix: d.path[parent] as u16,
+            next: 0,
+            self_done: false,
+        };
+        self.save.walking.push(d.path);
+        cur.det.push(DetLevel {
+            stack: vec![root],
+            after: d.after,
+            seq: d.seq,
+            resume,
+        });
     }
 
     /// Pile du parcours reconstruite depuis la racine : toutes les positions
@@ -1133,16 +1241,38 @@ impl OxidArt {
         let intact = save.intact.get(f.idx as usize);
         cur.path.extend_from_slice(&n.prefix);
         let node_len = cur.path.len();
+        // `pos` = position globale du parcours, vivant ou détaché, qui n'avance que vers
+        // l'avant (un détaché coupé en plein parcours revisite des positions déjà réglées).
+        // Un détaché coupé derrière n'est pas parcouru ; devant, il l'est à sa place.
         let mark = |save: &mut OxidSave, moved: &mut bool, path: &[u8]| {
-            if walk {
+            if walk && (!save.started || path > save.pos.as_slice()) {
                 save.pos.clear();
                 save.pos.extend_from_slice(path);
                 save.started = true;
                 *moved = true;
             }
         };
+        if !f.self_done
+            && n.has_val()
+            && let Some(i) = det_due_at(
+                &save.detached,
+                &cur.path,
+                false,
+                cur.det.last().map_or(u64::MAX, |l| l.seq),
+            )
+        {
+            cur.path.truncate(depth);
+            cur.stack_push(f);
+            cur.det_due = Some(save.detached.remove(i));
+            return;
+        }
+        // Dans un détaché, un nœud peut avoir été à moitié parcouru avant la coupe : seules
+        // les clés après le `pos` de la coupe restent à écrire.
+        // (copie : rare, seulement dans un détaché coupé en plein parcours)
+        let after = cur.det.last().and_then(|l| l.after.clone());
+        let fresh = |_: &OxidSave, key: &[u8]| after.as_deref().is_none_or(|a| key > a);
         if !f.self_done && n.has_val() {
-            if intact {
+            if intact && fresh(save, &cur.path) {
                 prefetch_value(n.tag, &n.val);
                 cur.record(n.tag, &n.val, n.exp_and_radix.exp(), false, t0);
             }
@@ -1157,16 +1287,54 @@ impl OxidArt {
         };
         while e < len {
             let radix = n.radix_at(e);
+            if !save.detached.is_empty() {
+                // position de l'entrée : la clé de la feuille, ou le chemin de l'enfant
+                cur.path.push(radix);
+                let child = matches!(n.entry_ref(e), EntryRef::Child(_));
+                if let EntryRef::Leaf { sfx: Some(sfx), .. } = n.entry_ref(e) {
+                    cur.path.extend_from_slice(sfx);
+                }
+                let due = det_due_at(
+                    &save.detached,
+                    &cur.path,
+                    child,
+                    cur.det.last().map_or(u64::MAX, |l| l.seq),
+                );
+                cur.path.truncate(node_len);
+                if let Some(i) = due {
+                    cur.stack_push(Frame {
+                        next: radix as u16,
+                        self_done: true,
+                        ..f
+                    });
+                    cur.det_due = Some(save.detached.remove(i));
+                    return;
+                }
+            }
             if *budget == 0 && cur.may_pause() {
                 // pause : suite du nœud empilée (le parcours principal la retrouve aussi
                 // par `pos` ; les sous-arbres détachés ne bougent plus)
-                cur.stack.push(Frame { next: radix as u16, self_done: true, ..f });
+                cur.stack_push(Frame {
+                    next: radix as u16,
+                    self_done: true,
+                    ..f
+                });
                 return;
             }
             match n.entry_ref(e) {
                 EntryRef::Child(c) => {
-                    cur.stack.push(Frame { next: radix as u16 + 1, self_done: true, ..f });
-                    cur.stack.push(Frame { idx: c, depth: node_len as u32, radix: radix as u16, next: 0, self_done: false });
+                    cur.stack_push(Frame {
+                        next: radix as u16 + 1,
+                        self_done: true,
+                        ..f
+                    });
+                    cur.stack_push(Frame {
+                        idx: c,
+                        depth: node_len as u32,
+                        radix: radix as u16,
+                        next: 0,
+                        self_done: false,
+                    });
                     if let Some(next) = map.get(c) {
                         prefetch_l1(next as *const Node as *const u8);
                         next.prefetch_body();
@@ -1179,7 +1347,7 @@ impl OxidArt {
                         cur.path.extend_from_slice(sfx);
                     }
                     sub(budget, 1);
-                    if intact {
+                    if intact && fresh(save, &cur.path) {
                         prefetch_value(tag, val);
                         cur.record(tag, val, ttl, false, t0);
                     }
@@ -1322,6 +1490,9 @@ pub struct Dump {
     pub seed: u64,
     pub pos: JournalPos,
     pub entries: Vec<DumpEntry>,
+    /// Les `main` premières entrées forment la section principale (avant le premier
+    /// `T_END`), en ordre lexicographique strict.
+    pub main: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1354,13 +1525,21 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
     let parse = || -> Result<Dump, LoadError> {
         let mut rd = DumpReader::new(buf, Footer::None)?;
         let mut entries = Vec::new();
+        let mut main = None;
         while !rd.done {
             while let Some(head) = rd.next_head()? {
                 let value = rd.value(head.ty)?;
                 entries.push(DumpEntry { key: rd.key().to_vec(), ttl: head.ttl, value });
             }
+            main.get_or_insert(entries.len());
         }
-        Ok(Dump { t0: rd.t0, seed: rd.seed, pos: rd.jpos, entries })
+        Ok(Dump {
+            t0: rd.t0,
+            seed: rd.seed,
+            pos: rd.jpos,
+            main: main.unwrap_or(entries.len()),
+            entries,
+        })
     };
     parse().map_err(|e| match e {
         LoadError::Dump(e) => e,

@@ -1538,7 +1538,7 @@ impl OxidArt {
                 let now = self.now;
                 let root = KEYS;
                 let mut freed = 0;
-                // la save parcourra les sous-arbres détachés dans ses correctifs
+                // la save parcourra les sous-arbres détachés à leur place
                 let subtrees: Vec<u32> = self.node(root).iter().filter_map(|(_, e)| match e {
                     EntryRef::Child(c) => Some(c),
                     EntryRef::Leaf { .. } => None,

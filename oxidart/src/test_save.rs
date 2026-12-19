@@ -1481,3 +1481,89 @@ fn random_restructuring_during_save() {
         art.check();
     }
 }
+
+/// Section principale triée strictement ; `patches` : nombre d'entrées hors de la
+/// section principale.
+fn assert_main_sorted(out: &[u8]) -> usize {
+    let d = crate::parse_dump(out).expect("dump");
+    for w in d.entries[..d.main].windows(2) {
+        assert!(
+            w[0].key < w[1].key,
+            "section principale hors d'ordre : {:?} puis {:?}",
+            String::from_utf8_lossy(&w[0].key),
+            String::from_utf8_lossy(&w[1].key)
+        );
+    }
+    d.entries.len() - d.main
+}
+
+/// UNLINK de préfixes pendant le parcours (devant, derrière, à cheval sur `pos`,
+/// imbriqués, puis des clés neuves sous le même préfixe) : les sous-arbres détachés
+/// sortent à leur place dans la section principale, triée ; dump = T0.
+#[test]
+fn detached_subtrees_are_saved_in_order() {
+    let mut rng = Rng(0xDE7A_C4ED);
+    for round in 0..300 {
+        let mut art = OxidArt::new();
+        for _ in 0..400 {
+            let mut k = String::new();
+            for _ in 0..1 + rng.below(5) {
+                k.push((b'a' + rng.below(4) as u8) as char);
+            }
+            art.set(sb(&k), Value::String(sb(&k)));
+        }
+        let expect = expected(&art);
+        let mut ops = Rng(rng.next() | 1);
+        let mut out = Vec::new();
+        let mut cur = art.save_start(&mut out);
+        while !art.save_step(&mut cur, &mut out, 1 + ops.below(4) as u32) {
+            if ops.below(3) == 0 {
+                let mut p = String::new();
+                for _ in 0..ops.below(3) + 1 {
+                    p.push((b'a' + ops.below(4) as u8) as char);
+                }
+                art.deln(p.as_bytes());
+                if ops.below(2) == 0 {
+                    p.push('z');
+                    art.set(sb(&p), Value::from_str("neuf"));
+                }
+            }
+        }
+        drop(cur);
+        art.finish_save();
+        // les vidages restants viennent des nœuds vivants modifiés (feuille coupée, fusion)
+        assert_main_sorted(&out);
+        assert_eq!(decoded(&out), expect, "round {round}");
+        art.check();
+    }
+}
+
+/// Trois préfixes coupés pendant le parcours : un derrière, un à cheval sur `pos`, un
+/// devant. Aucun vidage : les détachés sortent dans la section principale, à leur place.
+#[test]
+fn unlinked_prefixes_stay_in_the_main_section() {
+    let mut art = OxidArt::new();
+    for p in ["a", "b", "c", "d"] {
+        for i in 0..50 {
+            art.set(
+                sb(&format!("{p}:{i:03}")),
+                Value::String(sb(&format!("v{p}{i}"))),
+            );
+        }
+    }
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    while !art.save.started || art.save.pos.as_slice() < b"b:020".as_slice() {
+        assert!(!art.save_step(&mut cur, &mut out, 1));
+    }
+    assert_eq!(art.deln(b"a"), 50);
+    assert_eq!(art.deln(b"b"), 50);
+    assert_eq!(art.deln(b"c"), 50);
+    while !art.save_step(&mut cur, &mut out, 3) {}
+    drop(cur);
+    art.finish_save();
+    assert_eq!(assert_main_sorted(&out), 0, "rien dans les correctifs");
+    assert_eq!(decoded(&out), expect);
+    art.check();
+}

@@ -821,7 +821,9 @@ SET, ~1,4 feuille par nœud vidé, soit ~0,4 valeur sœur à lire par SET en plu
 - ordre de vidage dans `normalize` : l'enfant absorbé est vidé avant la libération de
   son parent (son chemin se lit par les `parent_idx`) ;
 - sous-arbres détachés pendant le parcours (`cut_prefix` : UNLINK préfixe, FLUSHDB,
-  `deln`) : nœuds partiellement parcourus vidés, puis parcourus dans les correctifs ;
+  `deln`) : nœuds partiellement parcourus vidés, puis parcourus dans les correctifs
+  (**remplacé le 2026-12-19** : parcourus à leur place dans la section principale, voir
+  « Sous-arbres détachés dans l'ordre ») ;
   `deln` pendant une save compte les clés et diffère la libération (`free_after`) ;
 - format v5 : section principale (ordre lexicographique strict), `T_END`, correctifs
   (sous-arbres détachés, valeurs gardées, puis `cow`), `T_END`. Chargement : masse puis
@@ -983,8 +985,7 @@ Consigne de l'utilisateur : « sans se soucier de la pression mémoire » ; la m
 save suit la mémoire utilisée, comme la réserve du GC.
 
 - **Deux fichiers bruts** (`radixox/src/exec/bgsave.rs`) : `<tmp>.main` reçoit la sortie
-  du curseur jusqu'à la queue (en-tête, section principale, `T_END`, sous-arbres détachés,
-  valeurs gardées) ; `<tmp>.cow` reçoit les correctifs au fil du parcours, puis, à partir
+  du curseur jusqu'à la queue (en-tête, section principale, `T_END`, valeurs gardées) ; `<tmp>.cow` reçoit les correctifs au fil du parcours, puis, à partir
   de `at_tail`, la sortie du curseur (correctifs restés en mémoire, `T_END`) et le pied.
   **Bout à bout, la paire est exactement le format v5** : chargeur inchangé. crc par flux,
   combiné (`crc32fast::Hasher::combine`) pour le pied. Plus de zstd dans le thread métier,
@@ -1018,9 +1019,60 @@ save suit la mémoire utilisée, comme la réserve du GC.
 - Mesure (binaire sans libc, 633k clés de 100 o, valeurs très compressibles) : 66,5 Mo
   bruts en 117 ms, fusion 23 ms → 0,9 Mo ; rechargement identique.
 
+- **Ajouté après mesure (même jour)** : sans zstd (`RADIXOX_SAVE_ZSTD=0`), le thread ne
+  recopie plus la paire dans un troisième fichier : il **ajoute `.cow` au bout de
+  `.main`** (`O_DIRECT`, repli `copy_file_range` / lecture + `pwrite`), et `.main` devient
+  le dump (7,7 Gio recopiés pour rien sinon). Le thread se fixe sur `RADIXOX_FILE_CPUS`
+  (`sched_setaffinity`) ; ses lectures et écritures sont en `O_DIRECT` (`Sink` : relit le
+  bloc de tête partiel, complète la fin par des zéros, `ftruncate`, `fdatasync`), sources
+  en `fadvise(DONTNEED)` avant et après. Bench 15M clés : fusion brute 21,7 s puis 44 s
+  pour 1,75 Go ajoutés — limite du SSD SATA (plein à 82 %, débit soutenu usé), pas du code :
+  le `SAVE` au premier plan, inchangé, écrit 8,2 Go en 152 s (~54 Mo/s) sur la même
+  machine ce jour-là.
+
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
 thread, le cache de pages compte dans le cgroup) ; niveau zstd qui suit aussi le budget.
+
+### Sous-arbres détachés dans l'ordre (2026-12-19)
+
+Demande de l'utilisateur : un UNLINK (préfixe, FLUSHDB, `deln`) pendant la save est
+différé, le sous-arbre sort du lien métier mais reste gardé ; il doit être sauvé « comme
+s'il existait », à sa place, pour un T0 parfait — plus à la fin dans les correctifs.
+
+- `save_detach` ne vide plus rien. Il note `DetachedRoot { idx, path, parent_len, seq,
+  after }` : `path` = chemin du parent + radix + préfixe du nœud (préfixe exact de ses
+  clés, figé), `seq` = rang de la coupe, `after` = `pos` si la coupe tombe sur le chemin
+  du parcours (nœuds à moitié parcourus : ses clés ≤ `after` sont déjà écrites). Liste
+  `OxidSave::detached` triée par chemin décroissant. Pas noté : entièrement derrière
+  `pos`, ou **sous le chemin d'un détaché pas fini** (en attente ou en cours de parcours,
+  `OxidSave::walking`) — voir la règle du propriétaire.
+- **Règle du propriétaire** : le T0 d'une clé est dans la plus ancienne coupe dont la
+  région la contient ; sous le chemin d'une coupe, tout ce qui est créé ou coupé après
+  est neuf (aucune clé T0). D'où l'élagage ci-dessus, et l'arbitrage quand la position
+  `q` tombe dans la région d'un détaché `d` en attente : le parcours en cours (vivant =
+  le plus récent) passe la main à `d` s'il est plus récent que lui, sinon (morceau de la
+  région coupé avant `d`) `d` attend qu'il en sorte.
+- **Parcours** : avant chaque position (valeur propre d'un nœud, feuille, enfant), le
+  parcours regarde si un détaché est dû (`det_due_at` : chemin avant `q`, pas un enfant
+  dans lequel on descend, règle du propriétaire) ; si oui il empile la suite du nœud et
+  ouvre un **niveau** (`SaveCursor::det` : pile du détaché, `after`, `seq`, chemin à
+  restaurer). Un détaché ne bouge plus : sa pile reste valable d'une tranche à l'autre
+  (pas de `seek`), elle est vidée avant de revenir au niveau du dessous. Imbrications
+  possibles (un détaché dû pendant le parcours d'un autre). À la fin de l'arbre vivant,
+  les détachés restants passent dans l'ordre, puis `T_END`.
+- `pos` n'avance que vers l'avant (un détaché coupé en plein parcours revisite des
+  positions déjà réglées) ; il avance aussi pendant le parcours d'un détaché.
+- `Phase::Detached` retirée. Les correctifs ne contiennent plus que les nœuds vivants
+  modifiés avant le parcours et les valeurs gardées.
+- Trouvé en testant (cinq défauts d'ordre successifs) : `pos` qui reculait ; chemin sans
+  le préfixe du nœud ; un englobant pas encore dû masquait un plus petit de sa région ;
+  chemin du niveau du dessous écrasé (d'où `resume`) ; détaché neuf sous la région d'un
+  ancien qui aspirait les morceaux T0 de l'ancien (d'où l'élagage).
+- Tests : `detached_subtrees_are_saved_in_order` (300 manches au hasard, alphabet de 4,
+  coupes et clés neuves sous le même préfixe pendant les tranches ; section principale
+  strictement triée, dump = T0 ; passé à 50 000 manches et avec alphabet de 6, clés de
+  8), `unlinked_prefixes_stay_in_the_main_section` (aucun correctif).
 
 ### Questions ouvertes
 
