@@ -1030,6 +1030,18 @@ save suit la mémoire utilisée, comme la réserve du GC.
   le `SAVE` au premier plan, inchangé, écrit 8,2 Go en 152 s (~54 Mo/s) sur la même
   machine ce jour-là.
 
+- **Correctifs prioritaires (2026-12-19, après mesure)** : quand le disque ne suit pas,
+  les correctifs s'accumulaient dans `OxidSave::cow` (un `Vec`, `drain` en tête : recopie
+  du reste à chaque tampon), le parcours prenant les tampons d'écriture. Bench 2M clés
+  (~1,1 Gio), `GET`:`SET` 1:1 sans pipeline, 60 connexions, SSD SATA : +1,4 Gio pendant
+  la save, p99.9 100 ms, débit 93k. Désormais le parcours est suspendu tant que des
+  correctifs restent en mémoire faute de tampon (`BgSave::cow_blocked`), et l'écriture
+  suivante prend d'abord un tampon de correctifs (ordre de chaque flux gardé). Même bench :
+  save 12,9 s, données vivantes stables (+0), cgroup +88 Mio, débit pendant 164k (avant
+  200k), p99.9 1,75 ms ; Valkey 9.2.1 forkless au même moment : 13,6 s, +6 Mio, débit
+  pendant 102k (avant 158k), p99.9 9,8 ms. Limite restante : des écritures plus rapides
+  que le disque feraient encore grossir les correctifs (le parcours ne peut que s'arrêter).
+
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
 thread, le cache de pages compte dans le cgroup) ; niveau zstd qui suit aussi le budget.

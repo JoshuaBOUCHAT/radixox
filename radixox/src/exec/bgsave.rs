@@ -183,6 +183,9 @@ pub struct BgSave {
     /// Flux de la sortie du parcours : le principal, puis les correctifs à partir de la
     /// queue (`SaveCursor::at_tail`).
     route: Stream,
+    /// Des correctifs attendent en mémoire faute de tampon libre : le parcours est
+    /// suspendu jusqu'à leur départ (priorité aux correctifs, mémoire bornée).
+    cow_blocked: bool,
     /// Suite de fichiers à lancer (création, puis renommage final).
     fs_req: Option<FsTask>,
     /// Une suite de fichiers est en vol.
@@ -250,6 +253,7 @@ impl BgSave {
             stage,
             stage_pos: 0,
             route: Stream::Main,
+            cow_blocked: false,
             fs_req: Some(create),
             fs_in_flight: false,
             sync_in_flight: false,
@@ -292,6 +296,7 @@ impl BgSave {
             return false;
         }
         match self.phase {
+            Phase::Walk if self.cow_blocked => self.room(Stream::Cow),
             Phase::Walk => self.room(self.route),
             Phase::Drain => true,
             Phase::Flush => self.stage_pos < self.stage.len() && self.room(self.route),
@@ -371,7 +376,11 @@ impl BgSave {
                 if self.cursor.as_ref().is_some_and(|c| !c.at_tail()) {
                     self.move_cow(art);
                 }
-                if self.pump_stage() {
+                // Correctifs d'abord : tant qu'il en reste en mémoire, le parcours (qui en
+                // produirait d'autres en laissant les écritures toucher du T0) attend le
+                // disque au lieu de les laisser s'accumuler.
+                self.cow_blocked = self.cursor.as_ref().is_some_and(|c| !c.at_tail()) && art.save_cow_len() > 0;
+                if !self.cow_blocked && self.pump_stage() {
                     let cur = self.cursor.as_mut().expect("curseur pendant le parcours");
                     if cur.at_tail() {
                         // Sortie du curseur passée au principal : la suite (correctifs restés
@@ -463,7 +472,10 @@ impl BgSave {
                 }
             }
         }
-        if let Some((mut b, s)) = self.ready.pop_front() {
+        // Correctifs d'abord (l'ordre de chaque flux est gardé) : leurs tampons reviennent
+        // plus vite, la mémoire des correctifs reste bornée.
+        let next = self.ready.iter().position(|(_, s)| *s == Stream::Cow).or((!self.ready.is_empty()).then_some(0));
+        if let Some((mut b, s)) = next.and_then(|i| self.ready.remove(i)) {
             b.pad();
             let off = self.len[s as usize];
             let fd = self.fd(1 + s as usize)?;
