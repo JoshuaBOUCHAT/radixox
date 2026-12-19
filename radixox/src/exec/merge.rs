@@ -41,8 +41,8 @@ pub const WRITES_IN_FLIGHT: usize = SAVE_BUFS - 2;
 pub const SAVE_MEM_DIV: u64 = 32;
 /// Plancher : tampons minimaux, pile et la plus petite fenêtre zstd.
 pub const SAVE_MEM_MIN: usize = 2 << 20;
-/// Plafond : au-delà, ni les tampons ni la fenêtre ne grandissent plus
-/// (`IO_MAX` × `SAVE_BUFS` + pile + fenêtre de 2^`WLOG_MAX` et ses tables ≈ 30 Mio).
+/// Plafond du budget : au-delà, ni les tampons ni la fenêtre ne grandissent plus
+/// (`IO_MAX` × `SAVE_BUFS` + pile + fenêtre de 2^`WLOG_MAX` et ses tables tiennent dedans).
 pub const SAVE_MEM_MAX: usize = 32 << 20;
 /// Un tampon d'E/S = budget / `IO_DIV`, en puissance de deux, borné.
 pub const IO_DIV: usize = 4 * SAVE_BUFS;
@@ -52,9 +52,11 @@ pub const IO_MIN: usize = 128 << 10;
 pub const IO_MAX: usize = 512 << 10;
 /// Pile du thread de fusion (zstd en flux en demande peu ; à réduire après mesure).
 pub const STACK: usize = 256 << 10;
-/// Fenêtre zstd : 64 Kio au moins, 16 Mio au plus.
+/// Fenêtre zstd : 64 Kio au moins, 1 Mio au plus. Mesuré au niveau 3 sur 100 Mo
+/// d'enregistrements JSON : 64 Kio → 41,4 % du brut, 256 Kio → 39,6 %, 1 Mio → 37,8 %,
+/// 4 Mio → 37,6 %, 16 Mio → 37,5 % ; au-delà de 1 Mio, 0,3 % gagné pour 15 Mio de plus.
 pub const WLOG_MIN: u32 = 16;
-pub const WLOG_MAX: u32 = 24;
+pub const WLOG_MAX: u32 = 20;
 
 /// Paramètres zstd retenus pour une save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

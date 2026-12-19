@@ -1064,6 +1064,11 @@ save suit la mémoire utilisée, comme la réserve du GC.
   +370 → +39 Mio (≈ l'arène), correctifs 530 → 277 Mo, débit pendant la save 140k (166k
   sans le parcage ; ~80k pendant la seconde du parcours), p99.99 7 ms ; Valkey forkless
   2 cœurs : 65k, p99.99 15 ms.
+- **Tampons d'E/S de 512 Kio au plus** (8e136f6, 4 Mio en tout) : fichiers bruts 2,44 s
+  contre 2,36 s à 1 Mio, même débit disque.
+- **Fenêtre zstd de 1 Mio au plus** (`WLOG_MAX` = 20) : zstd -3 sur 100 Mo
+  d'enregistrements JSON variés : 64 Kio → 41,4 % du brut, 1 Mio → 37,8 %, 16 Mio →
+  37,5 %. Arène au plafond 27,6 → 6,9 Mio (tampons 4 Mio, contexte 2,5 Mio, pile).
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
