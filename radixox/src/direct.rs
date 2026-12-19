@@ -159,8 +159,12 @@ impl Direct {
             // SAFETY: `ptr[..total]` lisible (copie, ou tampon intact du demandeur jusqu'au CQE,
             // qui est maintenant).
             let written = unsafe { core::slice::from_raw_parts(w.ptr, w.total) };
-            let bytes = written[start..w.prefix + w.len].to_vec();
-            self.tails.insert(w.fd, Tail { end, bytes });
+            // Plusieurs écritures en vol sur un fichier (BGSAVE) : la fin du fichier est
+            // celle de la plus lointaine, quel que soit l'ordre des CQE.
+            if self.tails.get(&w.fd).is_none_or(|t| t.end <= end) {
+                let bytes = written[start..w.prefix + w.len].to_vec();
+                self.tails.insert(w.fd, Tail { end, bytes });
+            }
             return Some((w.len as i32, held));
         }
         self.tails.remove(&w.fd);

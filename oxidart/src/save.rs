@@ -138,8 +138,10 @@ pub(crate) struct OxidSave {
     pub(crate) started: bool,
     /// Parcours principal fini : plus aucun nœud intact sous la racine des clés.
     pub(crate) walk_done: bool,
-    /// Correctifs encodés (clé complète, lcp 0), recopiés à la fin du dump.
+    /// Correctifs encodés (clé complète, lcp 0), recopiés à la fin du dump. Ceux de
+    /// `cow[..cow_head]` sont déjà partis (`save_cow_move`).
     pub(crate) cow: Vec<u8>,
+    pub(crate) cow_head: usize,
     /// Condensé des correctifs de `cow`.
     pub(crate) cow_digest: Digest,
     pub(crate) heavy: Vec<Heavy>,
@@ -195,6 +197,7 @@ impl OxidSave {
         self.walk_done = false;
         self.pos = Vec::new();
         self.cow = Vec::new();
+        self.cow_head = 0;
         self.cow_digest = Digest::default();
         self.heavy = Vec::new();
         self.detached = Vec::new();
@@ -519,7 +522,7 @@ impl OxidSave {
 impl OxidArt {
     /// Octets de correctifs en mémoire (save en cours).
     pub fn save_cow_len(&self) -> usize {
-        self.save.cow.len()
+        self.save.cow.len() - self.save.cow_head
     }
 
     /// Déplace le début des correctifs en mémoire dans `dst` (tampon d'écriture du flux
@@ -527,13 +530,17 @@ impl OxidArt {
     /// avant ceux restés en mémoire. Leur condensé reste compté. Rend les octets déplacés ;
     /// vidé, le tampon des correctifs est rendu.
     pub fn save_cow_move(&mut self, dst: &mut [u8]) -> usize {
-        let cow = &mut self.save.cow;
-        let n = cow.len().min(dst.len());
-        dst[..n].copy_from_slice(&cow[..n]);
-        if n == cow.len() {
+        let (cow, head) = (&mut self.save.cow, &mut self.save.cow_head);
+        let n = (cow.len() - *head).min(dst.len());
+        dst[..n].copy_from_slice(&cow[*head..*head + n]);
+        *head += n;
+        if *head == cow.len() {
             *cow = Vec::new();
-        } else {
-            cow.drain(..n);
+            *head = 0;
+        } else if *head >= cow.len() / 2 {
+            // tassé quand la moitié est partie : recopie amortie, pas à chaque tampon
+            cow.drain(..*head);
+            *head = 0;
         }
         n
     }
@@ -1328,8 +1335,9 @@ impl OxidArt {
                 }
                 Phase::Tail => {
                     self.save.absorb_parts();
-                    out.extend_from_slice(&self.save.cow);
+                    out.extend_from_slice(&self.save.cow[self.save.cow_head..]);
                     self.save.cow = Vec::new();
+                    self.save.cow_head = 0;
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
                     out.push(format::T_END);
                     cur.done = true;

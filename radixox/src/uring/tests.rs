@@ -197,20 +197,20 @@ impl Fake {
                 }
                 Op::ProvideBuf { bid } => self.ring.push_back(bid),
                 // Fichier du BGSAVE : écritures réelles (le dump est relu par le test).
-                Op::FileWrite { fd, off, save } => {
-                    let buf = self.core.pending_file_write(save);
+                Op::FileWrite { fd, off, save, lane } => {
+                    let buf = self.core.pending_file_write(save, lane);
                     let res = kpwrite(fd, buf, off);
-                    self.completions.push(Completion::File { res: res as i32, save });
+                    self.completions.push(Completion::File { res: res as i32, save, lane });
                 }
                 // Sortie du thread de fusion : attendue sur place (futex du noyau).
                 Op::FutexWait { addr, save, .. } => {
                     // SAFETY: mot `tid` du thread de fusion, gardé par le BGSAVE jusqu'au CQE.
                     crate::thread::join(unsafe { &*(addr as *const core::sync::atomic::AtomicU32) });
-                    self.completions.push(Completion::File { res: 0, save });
+                    self.completions.push(Completion::File { res: 0, save, lane: crate::exec::bgsave::NOT_A_WRITE });
                 }
                 Op::FileSync { fd, save } => {
                     let res = kfdatasync(fd);
-                    self.completions.push(Completion::File { res, save });
+                    self.completions.push(Completion::File { res, save, lane: crate::exec::bgsave::NOT_A_WRITE });
                 }
                 // Segment de l'AOF : écritures réelles (relues par le test).
                 Op::JournalWrite { link, .. } if self.journal_stalled => {

@@ -1041,6 +1041,17 @@ save suit la mémoire utilisée, comme la réserve du GC.
   200k), p99.9 1,75 ms ; Valkey 9.2.1 forkless au même moment : 13,6 s, +6 Mio, débit
   pendant 102k (avant 158k), p99.9 9,8 ms. Limite restante : des écritures plus rapides
   que le disque feraient encore grossir les correctifs (le parcours ne peut que s'arrêter).
+- **K écritures en vol (même jour, demande de l'utilisateur)** : 8 tampons de budget/32
+  (même mémoire, 1 Mio au plafond), jusqu'à `WRITES_IN_FLIGHT` = 6 écritures en vol,
+  plusieurs par fichier (offset fixé à la soumission, emplacement dans le `user_data` :
+  `K_FILE_W | lane << 8`). Correctifs d'abord ; le principal laisse toujours une place.
+  `Direct` garde la fin la plus lointaine par fichier, quel que soit l'ordre des CQE.
+  Les tampons pleins partent dès la fin de chaque tranche. Correctifs vidés par curseur de
+  tête (`OxidSave::cow_head`, tassés à moitié partis) : le `drain` en tête recopiait tout
+  le reste à chaque tampon (tranches de 17 à 56 ms). Mesure (même bench) : fichiers bruts
+  4,85 s (55 % de correctifs), tranche max 3,9 ms, p99.99 5,8 ms, +110 Mio ; pas de gain
+  net sur ce SSD SATA contre une écriture en vol (4,0 s), la save est dominée par la
+  fusion zstd (8 s sur 13,5).
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

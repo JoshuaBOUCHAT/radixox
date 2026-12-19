@@ -56,6 +56,10 @@ const K_FS: u64 = 11;
 /// `ftruncate` à la fin logique avant le fsync d'un fichier écrit en `O_DIRECT` : CQE
 /// seulement en cas d'échec (le fsync lié est alors annulé et le signale).
 const K_TRUNC: u64 = 12;
+/// Écriture d'un BGSAVE ; plusieurs en vol : leur emplacement (`lane`) est dans les bits
+/// 8.. du genre (`user_data` distinct par écriture).
+const K_FILE_W: u64 = 13;
+const KIND_BITS: u64 = 0xff;
 
 fn ud(kind: u64, slot: Slot) -> u64 {
     kind << 32 | slot as u64
@@ -327,12 +331,12 @@ impl Server {
                 Op::CancelSend { slot } => Sqe::cancel(ud(K_SEND, slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CANCEL, slot)),
                 Op::Close { slot } => Sqe::close(Target::Fixed(slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CLOSE, slot)),
                 // Numéro du BGSAVE dans le champ slot du user_data.
-                Op::FileWrite { fd, off, save } => {
+                Op::FileWrite { fd, off, save, lane } => {
                     // Le tampon reste intact jusqu'au CQE (invariant du BGSAVE) ; aligné et
                     // complété de zéros jusqu'au bloc : en `O_DIRECT` sans recopie.
-                    let buf = self.core.pending_file_write(save);
+                    let buf = self.core.pending_file_write(save, lane);
                     let (ptr, len) = (buf.as_ptr(), buf.len());
-                    let user_data = ud(K_FILE, save);
+                    let user_data = ud(K_FILE_W | (lane as u64) << 8, save);
                     let sqe = if crate::exec::strict()
                         // SAFETY: tampon du BGSAVE (`BgSave::writing`) : aligné, zéros après la
                         // fin jusqu'au bloc, intact jusqu'au CQE.
@@ -493,9 +497,10 @@ impl Server {
         for cqe in cqes.drain(..) {
             any += 1;
             let (kind, slot) = (cqe.user_data >> 32, cqe.user_data as u32);
+            let (kind, lane) = (kind & KIND_BITS, (kind >> 8) as u8);
             let mut res = cqe.res;
             // écriture en `O_DIRECT` : résultat ramené aux données du demandeur
-            if matches!(kind, K_FILE | K_JWRITE)
+            if matches!(kind, K_FILE | K_FILE_W | K_JWRITE)
                 && let Some((r, held)) = self.direct.complete(cqe.user_data, res)
             {
                 res = r;
@@ -509,7 +514,8 @@ impl Server {
                     self.stop = Some(self.signals.as_ref().is_some_and(|s| s.save));
                     continue;
                 }
-                K_FILE => Completion::File { res, save: slot },
+                K_FILE => Completion::File { res, save: slot, lane: crate::exec::bgsave::NOT_A_WRITE },
+                K_FILE_W => Completion::File { res, save: slot, lane },
                 K_JWRITE => Completion::JournalWrite { res, writer: slot },
                 K_JSYNC => Completion::JournalSync { res, writer: slot },
                 K_FS => Completion::Fs { id: slot, res },

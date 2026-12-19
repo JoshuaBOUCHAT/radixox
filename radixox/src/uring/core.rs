@@ -281,8 +281,9 @@ pub enum Completion {
     /// Send : octets envoyés ou `-errno`.
     Send { slot: Slot, res: i32 },
     /// Écriture ou fsync du fichier de BGSAVE : octets écrits, 0, ou `-errno` ;
-    /// `save` : numéro du BGSAVE qui l'a demandée.
-    File { res: i32, save: u32 },
+    /// `save` : numéro du BGSAVE qui l'a demandée ; `lane` : emplacement de l'écriture en
+    /// vol, ou `bgsave::NOT_A_WRITE` (fsync, attente de la fusion).
+    File { res: i32, save: u32, lane: u8 },
     /// Écriture du segment de l'AOF : octets écrits ou `-errno` ; `writer` :
     /// génération de l'écrivain qui l'a demandée.
     JournalWrite { res: i32, writer: u32 },
@@ -320,8 +321,9 @@ pub enum Op {
     Close { slot: Slot },
     /// Rendre le tampon à l'anneau.
     ProvideBuf { bid: Bid },
-    /// Écrire [`Core::pending_file_write`]`(save)` dans le fichier de BGSAVE à `off`.
-    FileWrite { fd: i32, off: u64, save: u32 },
+    /// Écrire [`Core::pending_file_write`]`(save, lane)` dans le fichier de BGSAVE à `off`.
+    /// `bgsave::WRITES_IN_FLIGHT` au plus en vol, une par `lane`.
+    FileWrite { fd: i32, off: u64, save: u32, lane: u8 },
     /// fsync (données) du fichier de BGSAVE.
     FileSync { fd: i32, save: u32 },
     /// Attendre que le mot `u32` à `addr` quitte `val` (futex) : sortie du thread de
@@ -1673,7 +1675,7 @@ impl Core {
                 self.on_recv(slot, res, bid, buf_more, more)
             }
             Completion::Send { slot, res } => self.on_send(slot, res),
-            Completion::File { res, save } => self.on_file(res, save),
+            Completion::File { res, save, lane } => self.on_file(res, save, lane),
             Completion::JournalWrite { res, writer } | Completion::JournalSync { res, writer }
                 if self.aof.as_ref().is_none_or(|w| w.generation != writer) =>
             {
@@ -1709,8 +1711,8 @@ impl Core {
     }
 
     /// Octets de l'écriture en vol (`Op::FileWrite`) du BGSAVE `save`.
-    pub fn pending_file_write(&self, save: u32) -> &[u8] {
-        self.bgsave.iter().chain(&self.bgsave_dead).find(|b| b.id == save).map_or(&[], |b| b.writing())
+    pub fn pending_file_write(&self, save: u32, lane: u8) -> &[u8] {
+        self.bgsave.iter().chain(&self.bgsave_dead).find(|b| b.id == save).map_or(&[], |b| b.writing(lane))
     }
 
     /// Un BGSAVE est en cours (DFS, vidage ou écriture du fichier).
@@ -1732,24 +1734,29 @@ impl Core {
         }
     }
 
-    fn on_file(&mut self, res: i32, save: u32) {
+    fn on_file(&mut self, res: i32, save: u32, lane: u8) {
         if self.bgsave.as_ref().is_none_or(|b| b.id != save) {
-            // BGSAVE abandonné : son opération est finie, il peut partir.
+            // BGSAVE abandonné : parti avec sa dernière opération en vol.
             let found = self.bgsave_dead.iter().position(|b| b.id == save);
             debug_assert!(found.is_some(), "CQE de fichier d'un BGSAVE inconnu");
             if let Some(i) = found {
-                self.bgsave_dead.swap_remove(i);
+                self.bgsave_dead[i].dead_done(lane);
+                if !self.bgsave_dead[i].in_flight() {
+                    self.bgsave_dead.swap_remove(i);
+                }
             }
             return;
         }
         let bg = self.bgsave.as_mut().unwrap();
-        if bg.syncing() {
-            bg.sync_done(res);
-        } else if bg.waiting() {
-            bg.wait_done(res);
+        if lane == crate::exec::bgsave::NOT_A_WRITE {
+            if bg.syncing() {
+                bg.sync_done(res);
+            } else if bg.waiting() {
+                bg.wait_done(res);
+            }
         } else {
-            bg.write_done(res);
-            if let Some(op) = bg.resume_write() {
+            bg.write_done(res, lane);
+            if let Some(op) = bg.resume_write(lane) {
                 self.push_file_op(op);
                 return;
             }
@@ -1760,7 +1767,7 @@ impl Core {
     fn push_file_op(&mut self, op: FileOp) {
         let save = self.bgsave.as_ref().expect("opération de fichier sans BGSAVE").id;
         self.ops.push(match op {
-            FileOp::Write { fd, off } => Op::FileWrite { fd, off, save },
+            FileOp::Write { fd, off, lane } => Op::FileWrite { fd, off, save, lane },
             FileOp::Sync { fd } => Op::FileSync { fd, save },
             FileOp::Wait { addr, val } => Op::FutexWait { addr, val, save },
         });
@@ -1782,10 +1789,12 @@ impl Core {
 
     /// Soumet l'écriture suivante du BGSAVE s'il y en a une ; termine-le.
     fn bgsave_next(&mut self) {
-        let Some(bg) = self.bgsave.as_mut() else { return };
-        if !bg.in_flight()
-            && let Some(op) = bg.next_file_op()
-        {
+        if self.bgsave.is_none() {
+            return;
+        }
+        // Plusieurs écritures (`bgsave::WRITES_IN_FLIGHT`), ou un fsync, ou l'attente de la
+        // fusion.
+        while let Some(op) = self.bgsave.as_mut().unwrap().next_file_op() {
             self.push_file_op(op);
         }
         // Après `next_file_op` : la fusion déjà finie y demande le renommage final.
@@ -1875,8 +1884,11 @@ impl Core {
         let end = tsc::Deadline::after(Duration::from_micros(250));
         while self.bgsave_slice_due() && !end.passed() {
             self.bgsave.as_mut().unwrap().slice(&mut self.art);
-            let bg = self.bgsave.as_ref().unwrap();
-            if bg.in_flight() || !bg.wants_slice() {
+            // Tampons pleins soumis tout de suite : plusieurs écritures en vol.
+            while let Some(op) = self.bgsave.as_mut().unwrap().next_file_op() {
+                self.push_file_op(op);
+            }
+            if !self.bgsave.as_ref().unwrap().wants_slice() {
                 break;
             }
             // Le temps passé compte dans `work` : la part se recalcule à `now`.

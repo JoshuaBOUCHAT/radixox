@@ -43,7 +43,7 @@ use super::fs_task::FsTask;
 use super::merge::{Arena, Merge, Plan};
 use super::persist::Target;
 
-pub use super::merge::SAVE_BUFS;
+pub use super::merge::{SAVE_BUFS, WRITES_IN_FLIGHT};
 
 /// Budget d'une tranche de parcours ou de vidage (nœuds).
 const TRANCHE_BUDGET: u32 = 512;
@@ -120,6 +120,13 @@ impl Buf {
     }
 }
 
+/// Écriture en vol : son tampon, son flux, l'offset de `buf.start`.
+struct InFlight {
+    buf: Buf,
+    s: Stream,
+    off: u64,
+}
+
 /// Flux brut : principal (`<tmp>.main`) ou correctifs (`<tmp>.cow`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stream {
@@ -127,11 +134,15 @@ enum Stream {
     Cow = 1,
 }
 
+/// `lane` d'un CQE de fichier qui n'est pas une écriture (fsync, attente de la fusion).
+pub const NOT_A_WRITE: u8 = u8::MAX;
+
 /// Opération de fichier demandée par le BGSAVE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOp {
-    /// Écrire [`BgSave::writing`] à l'offset donné.
-    Write { fd: RawFd, off: u64 },
+    /// Écrire [`BgSave::writing`]`(lane)` à l'offset donné. `lane` : emplacement de
+    /// l'écriture en vol (`< WRITES_IN_FLIGHT`).
+    Write { fd: RawFd, off: u64, lane: u8 },
     /// fsync (données) du fichier.
     Sync { fd: RawFd },
     /// Attendre que le mot `addr` quitte la valeur `val` (futex : sortie du thread de
@@ -173,9 +184,12 @@ pub struct BgSave {
     cur: [Option<Buf>; 2],
     /// Tampons pleins à écrire, dans l'ordre.
     ready: VecDeque<(Buf, Stream)>,
-    /// Écriture en vol : le noyau lit le tampon jusqu'au CQE, jamais modifié avant.
-    writing: Option<(Buf, Stream)>,
-    /// Octets écrits, par flux.
+    /// Écritures en vol, [`WRITES_IN_FLIGHT`] au plus, plusieurs par flux (offset fixé à
+    /// la soumission) : le noyau lit le tampon jusqu'au CQE, jamais modifié avant. Les
+    /// correctifs passent d'abord, et le principal laisse toujours une place pour eux.
+    writing: [Option<InFlight>; WRITES_IN_FLIGHT],
+    /// Octets soumis, par flux (offset de la prochaine écriture ; écrits une fois plus
+    /// rien en vol).
     len: [u64; 2],
     /// Sortie brute du parcours pas encore passée à son flux : `stage[stage_pos..]`.
     stage: Vec<u8>,
@@ -248,7 +262,7 @@ impl BgSave {
             free,
             cur: [None, None],
             ready: VecDeque::with_capacity(SAVE_BUFS),
-            writing: None,
+            writing: [const { None }; WRITES_IN_FLIGHT],
             len: [0; 2],
             stage,
             stage_pos: 0,
@@ -438,11 +452,16 @@ impl BgSave {
     /// Prochaine opération de fichier à soumettre, s'il y en a une (au plus une en vol).
     /// `None` aussi quand le BGSAVE est fini ou en erreur.
     pub fn next_file_op(&mut self) -> Option<FileOp> {
-        if self.in_flight() || self.err.is_some() || matches!(self.phase, Phase::Finalize | Phase::Done) {
+        if self.sync_in_flight || self.wait_in_flight || self.fs_in_flight || self.err.is_some() {
+            return None;
+        }
+        if matches!(self.phase, Phase::Finalize | Phase::Done) {
             return None;
         }
         self.files.as_ref()?;
+        let writes = self.writing.iter().any(Option::is_some);
         match self.phase {
+            Phase::Sync(_) | Phase::Merge if writes => return None,
             Phase::Sync(s) => {
                 self.sync_in_flight = true;
                 return Some(FileOp::Sync { fd: self.fd(1 + s as usize)? });
@@ -473,16 +492,24 @@ impl BgSave {
             }
         }
         // Correctifs d'abord (l'ordre de chaque flux est gardé) : leurs tampons reviennent
-        // plus vite, la mémoire des correctifs reste bornée.
-        let next = self.ready.iter().position(|(_, s)| *s == Stream::Cow).or((!self.ready.is_empty()).then_some(0));
-        if let Some((mut b, s)) = next.and_then(|i| self.ready.remove(i)) {
+        // plus vite, la mémoire des correctifs reste bornée. Le principal laisse toujours
+        // une place libre pour eux.
+        let busy = self.writing.iter().filter(|w| w.is_some()).count();
+        let lane = self.writing.iter().position(Option::is_none)?;
+        for s in [Stream::Cow, Stream::Main] {
+            if s == Stream::Main && busy + 1 >= WRITES_IN_FLIGHT {
+                continue;
+            }
+            let Some(i) = self.ready.iter().position(|(_, x)| *x == s) else { continue };
+            let (mut b, _) = self.ready.remove(i)?;
             b.pad();
             let off = self.len[s as usize];
+            self.len[s as usize] += (b.len - b.start) as u64;
             let fd = self.fd(1 + s as usize)?;
-            self.writing = Some((b, s));
-            return Some(FileOp::Write { fd, off });
+            self.writing[lane] = Some(InFlight { buf: b, s, off });
+            return Some(FileOp::Write { fd, off, lane: lane as u8 });
         }
-        if self.produced() {
+        if self.produced() && !writes && self.ready.is_empty() {
             self.raw_took = self.start.elapsed();
             self.phase = Phase::Sync(Stream::Main);
             self.sync_in_flight = true;
@@ -499,28 +526,28 @@ impl BgSave {
 
     /// Octets de l'écriture en vol. Le tampon est aligné sur [`BLOCK`] et complété de zéros
     /// jusqu'au bloc suivant (écriture `O_DIRECT` sans recopie).
-    pub fn writing(&self) -> &[u8] {
-        self.writing.as_ref().map_or(&[], |(b, _)| b.data())
+    pub fn writing(&self, lane: u8) -> &[u8] {
+        self.writing.get(lane as usize).and_then(Option::as_ref).map_or(&[], |w| w.buf.data())
     }
 
     /// Fin d'une écriture (`res` : octets écrits ou `-errno`).
-    pub fn write_done(&mut self, res: i32) {
-        let Some((mut b, s)) = self.writing.take() else { return };
+    pub fn write_done(&mut self, res: i32, lane: u8) {
+        let Some(mut w) = self.writing.get_mut(lane as usize).and_then(Option::take) else { return };
         if res < 0 {
             self.err = Some(Error::from(radixox_lib::sys::OsError(-res)));
-            self.give(b);
+            self.give(w.buf);
             return;
         }
         let n = res as usize;
-        self.len[s as usize] += n as u64;
-        b.start += n;
-        if b.start < b.len {
-            // Écriture courte (disque plein…) : le reste repart.
-            self.writing = Some((b, s));
+        w.buf.start += n;
+        w.off += n as u64;
+        if w.buf.start < w.buf.len {
+            // Écriture courte (disque plein…) : le reste repart à sa place.
+            self.writing[lane as usize] = Some(w);
             return;
         }
         self.writes += 1;
-        self.give(b);
+        self.give(w.buf);
     }
 
     /// Correctifs en mémoire (tas, comptés dans les données) que le parcours passera à
@@ -541,9 +568,20 @@ impl BgSave {
     }
 
     /// Écriture partielle à reprendre : même tampon, offset avancé.
-    pub fn resume_write(&self) -> Option<FileOp> {
-        let (_, s) = self.writing.as_ref()?;
-        Some(FileOp::Write { fd: self.fd(1 + *s as usize)?, off: self.len[*s as usize] })
+    pub fn resume_write(&self, lane: u8) -> Option<FileOp> {
+        let w = self.writing.get(lane as usize)?.as_ref()?;
+        Some(FileOp::Write { fd: self.fd(1 + w.s as usize)?, off: w.off, lane })
+    }
+
+    /// CQE d'un BGSAVE abandonné : l'écriture `lane`, ou ([`NOT_A_WRITE`]) le fsync /
+    /// l'attente en vol, n'est plus en vol.
+    pub fn dead_done(&mut self, lane: u8) {
+        if lane == NOT_A_WRITE {
+            self.sync_in_flight = false;
+            self.wait_in_flight = false;
+        } else if let Some(w) = self.writing.get_mut(lane as usize) {
+            *w = None;
+        }
     }
 
     /// Fin d'un fsync : le suivant, ou le thread de fusion une fois les deux faits.
@@ -705,7 +743,7 @@ impl BgSave {
 
     /// Une écriture, un fsync, l'attente de la fusion ou une suite de fichiers est en vol.
     pub fn in_flight(&self) -> bool {
-        self.writing.is_some() || self.sync_in_flight || self.wait_in_flight || self.fs_in_flight
+        self.writing.iter().any(Option::is_some) || self.sync_in_flight || self.wait_in_flight || self.fs_in_flight
     }
 }
 

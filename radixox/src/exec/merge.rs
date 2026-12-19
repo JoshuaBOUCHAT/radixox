@@ -31,9 +31,12 @@ use zstd_safe::zstd_sys as zs;
 use crate::direct::BLOCK;
 use crate::thread::{self, GUARD, Mapping};
 
-/// Tampons d'écriture d'une save : un en vol, un par flux qui se remplit (principal,
-/// correctifs), un d'avance. Deux d'entre eux servent ensuite au thread (lecture, sortie).
-pub const SAVE_BUFS: usize = 4;
+/// Tampons d'écriture d'une save : un par flux qui se remplit (principal, correctifs),
+/// les autres en vol ([`WRITES_IN_FLIGHT`]) : il faut plusieurs écritures concurrentes
+/// pour saturer un SSD. Deux d'entre eux servent ensuite au thread (lecture, sortie).
+pub const SAVE_BUFS: usize = 8;
+/// Écritures d'une save en vol au plus : tous les tampons sauf un par flux.
+pub const WRITES_IN_FLIGHT: usize = SAVE_BUFS - 2;
 /// Part de la mémoire utilisée accordée à la save (comme `GC_RESERVE_DIV`).
 pub const SAVE_MEM_DIV: u64 = 32;
 /// Plancher : tampons minimaux, pile et la plus petite fenêtre zstd.
@@ -42,10 +45,11 @@ pub const SAVE_MEM_MIN: usize = 2 << 20;
 /// (`IO_MAX` × `SAVE_BUFS` + pile + fenêtre de 2^`WLOG_MAX` et ses tables ≈ 30 Mio).
 pub const SAVE_MEM_MAX: usize = 32 << 20;
 /// Un tampon d'E/S = budget / `IO_DIV`, en puissance de deux, borné.
-pub const IO_DIV: usize = 16;
-pub const IO_MIN: usize = 256 << 10;
-/// Au-delà, un disque ne va pas plus vite (écritures séquentielles de 2 Mio).
-pub const IO_MAX: usize = 2 << 20;
+pub const IO_DIV: usize = 4 * SAVE_BUFS;
+pub const IO_MIN: usize = 128 << 10;
+/// Au-delà, un disque ne va pas plus vite (écritures séquentielles de 1 Mio, plusieurs en
+/// vol).
+pub const IO_MAX: usize = 1 << 20;
 /// Pile du thread de fusion (zstd en flux en demande peu ; à réduire après mesure).
 pub const STACK: usize = 256 << 10;
 /// Fenêtre zstd : 64 Kio au moins, 16 Mio au plus.
