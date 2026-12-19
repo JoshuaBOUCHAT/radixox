@@ -933,8 +933,8 @@ fn min_wait(ring: &Ring) -> MinWait {
 ///   recv simples en `IOSQE_ASYNC` au lieu du multishot ; `RADIXOX_IOWQ_WORKERS`
 ///   fixe le plafond de workers réseau (1 par défaut : sans plafond, le noyau
 ///   peut en créer des dizaines) ; `RADIXOX_IOWQ_CPUS` (« 1,7 ») les épingle.
-/// - `RADIXOX_FILE_CPUS` (« 1 ») : écritures du dump en `IOSQE_ASYNC`, un worker
-///   fichiers épinglé sur ces CPU. La copie dans le cache de pages et le fsync
+/// - `RADIXOX_FILE_CPUS` (« 1 ») : écritures du dump en `IOSQE_ASYNC`, autant de
+///   workers fichiers que d'écritures de save en vol, épinglés sur ces CPU. La copie dans le cache de pages et le fsync
 ///   ne prennent plus notre cœur (l'équivalent du fils de Valkey sur un autre
 ///   cœur, §8.2).
 ///
@@ -948,9 +948,10 @@ fn setup_iowq(ring: &Ring) -> Result<(bool, bool, bool)> {
         return Ok((false, false, false));
     }
     let workers: u32 = env("RADIXOX_IOWQ_WORKERS").and_then(|v| v.parse().ok()).unwrap_or(1);
-    // [bounded (disque), unbounded (réseau)] ; 0 = inchangé. Une écriture du
-    // dump au plus en vol : un worker fichiers suffit.
-    let mut max = [u32::from(file_cpus.is_some()), if net { workers.max(1) } else { 0 }];
+    // [bounded (disque), unbounded (réseau)] ; 0 = inchangé. Un worker par écriture
+    // du dump en vol : avec un seul, elles passaient l'une après l'autre.
+    let files = if file_cpus.is_some() { crate::exec::bgsave::WRITES_IN_FLIGHT as u32 } else { 0 };
+    let mut max = [files, if net { workers.max(1) } else { 0 }];
     ring.register_iowq_max_workers(&mut max)?;
     let mut parts = Vec::new();
     if net {
