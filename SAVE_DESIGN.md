@@ -1083,6 +1083,11 @@ save suit la mémoire utilisée, comme la réserve du GC.
   (512 Kio × 6 en vol) / 2,23 s (64 Kio × 16) / 2,05 s (64 Kio × 8) — ~530 Mo/s, la
   limite du SSD SATA dans les trois cas ; mémoire en plus +10 / +7 / +7 Mio ; arène
   6,9 → 4,9 Mio ; débit pendant la save ~200k (avant ~295k) dans les trois cas.
+- **Fenêtre zstd réglable** (`RADIXOX_SAVE_ZSTD_WINDOW`, taille à la Redis, demande de
+  l'utilisateur) : imposée, prise telle quelle (l'arène grandit d'autant), 1 Kio à
+  128 Mio (limite par défaut d'un décodeur zstd). Sans elle : automatique, 1 Mio au plus
+  (petit, bon pour `maxmemory`). Sur les valeurs memtier (répétées à plusieurs Mio
+  d'écart) : dump 2M clés ~330 Mo à 1 Mio contre 70–120 Mo à 16 Mio.
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

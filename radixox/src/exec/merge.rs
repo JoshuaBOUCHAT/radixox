@@ -57,6 +57,10 @@ pub const STACK: usize = 256 << 10;
 /// 4 Mio → 37,6 %, 16 Mio → 37,5 % ; au-delà de 1 Mio, 0,3 % gagné pour 15 Mio de plus.
 pub const WLOG_MIN: u32 = 16;
 pub const WLOG_MAX: u32 = 20;
+/// Fenêtre imposée (`RADIXOX_SAVE_ZSTD_WINDOW`) : au plus 128 Mio, la limite par défaut
+/// d'un décodeur zstd (le chargement doit pouvoir lire le dump) ; 1 Kio au moins.
+pub const WLOG_FORCED_MIN: u32 = 10;
+pub const WLOG_FORCED_MAX: u32 = 27;
 
 /// Paramètres zstd retenus pour une save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,11 +98,16 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn new(used: u64, level: Option<i32>) -> Self {
+    /// `wlog` : fenêtre imposée (`RADIXOX_SAVE_ZSTD_WINDOW`), prise telle quelle (l'arène
+    /// grandit d'autant) ; sinon la plus grande jusqu'à 2^[`WLOG_MAX`] qui tient au budget.
+    pub fn new(used: u64, level: Option<i32>, wlog: Option<u32>) -> Self {
         let budget = ((used / SAVE_MEM_DIV) as usize).clamp(SAVE_MEM_MIN, SAVE_MEM_MAX);
         let fixed = GUARD + STACK + SAVE_BUFS * IO_BUF;
         let rest = budget.saturating_sub(fixed);
         let zstd = level.map(|l| {
+            if let Some(w) = wlog {
+                return zparams(l, w.clamp(WLOG_FORCED_MIN, WLOG_FORCED_MAX));
+            }
             (WLOG_MIN..=WLOG_MAX).rev().map(|w| zparams(l, w)).find(|z| z.ws <= rest).unwrap_or_else(|| zparams(l, WLOG_MIN))
         });
         Self { budget, zstd }
@@ -497,21 +506,24 @@ mod tests {
 
     #[test]
     fn plan_grows_with_memory_then_caps() {
-        let small = Plan::new(0, Some(3));
+        let small = Plan::new(0, Some(3), None);
         assert_eq!(small.budget, SAVE_MEM_MIN);
         assert_eq!(small.zstd.unwrap().wlog, WLOG_MIN, "{small:?}");
-        let big = Plan::new(1 << 40, Some(3));
+        let big = Plan::new(1 << 40, Some(3), None);
         assert_eq!(big.budget, SAVE_MEM_MAX);
         assert_eq!(big.zstd.unwrap().wlog, WLOG_MAX, "{big:?}");
         assert!(big.arena_len() <= SAVE_MEM_MAX, "{} > plafond", big.arena_len());
         let mut last = 0;
         for gib in [0u64, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
-            let p = Plan::new(gib << 20, Some(3));
+            let p = Plan::new(gib << 20, Some(3), None);
             let w = p.zstd.unwrap().wlog;
             assert!(w >= last, "fenêtre décroissante à {gib} Mio : {p:?}");
             last = w;
         }
-        assert_eq!(Plan::new(1 << 30, None).zstd, None);
+        assert_eq!(Plan::new(1 << 30, None, None).zstd, None);
+        // fenêtre imposée : prise telle quelle, bornée à ce que lit un décodeur
+        assert_eq!(Plan::new(0, Some(3), Some(24)).zstd.unwrap().wlog, 24);
+        assert_eq!(Plan::new(0, Some(3), Some(40)).zstd.unwrap().wlog, WLOG_FORCED_MAX);
     }
 
     /// Paire écrite dans un dossier temporaire : (principal, correctifs, sortie), contenu
@@ -540,7 +552,7 @@ mod tests {
     fn raw_merge_appends_patches_to_main() {
         let (dir, files, want) = pair("raw");
         let lens = [5_000_123, 700_001];
-        let n = merge(Plan::new(0, None), &files, lens);
+        let n = merge(Plan::new(0, None, None), &files, lens);
         assert_eq!(n, want.len() as u64);
         assert_eq!(std::fs::read(dir.join("m")).unwrap(), want, "principal complété");
         let _ = std::fs::remove_dir_all(&dir);
@@ -550,7 +562,7 @@ mod tests {
     fn zstd_merge_is_one_frame_of_both_files() {
         let (dir, files, want) = pair("zstd");
         let lens = [5_000_123, 700_001];
-        let n = merge(Plan::new(256 << 20, Some(3)), &files, lens);
+        let n = merge(Plan::new(256 << 20, Some(3), None), &files, lens);
         let out = std::fs::read(dir.join("o")).unwrap();
         assert_eq!(out.len() as u64, n);
         assert!(out.len() < want.len() / 4, "compressé : {} octets", out.len());

@@ -59,6 +59,8 @@ pub const DEFAULT_CPU_SHARE: f64 = 0.1;
 #[derive(Clone, Copy)]
 pub struct ZstdConf {
     level: i32,
+    /// Fenêtre imposée (log2), `RADIXOX_SAVE_ZSTD_WINDOW` ; sinon choisie d'après le budget.
+    wlog: Option<u32>,
 }
 
 pub fn zstd_conf() -> Option<ZstdConf> {
@@ -72,7 +74,15 @@ pub fn zstd_conf() -> Option<ZstdConf> {
     if level == 0 {
         return None;
     }
-    Some(ZstdConf { level: level.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level()) })
+    // taille à la Redis (`16mb`), arrondie à la puissance de deux inférieure
+    let wlog = sys::env("RADIXOX_SAVE_ZSTD_WINDOW").and_then(|v| match super::maxmem::parse_size(&v) {
+        Some(n) if n > 0 => Some(n.ilog2()),
+        _ => {
+            rx_eprintln!("[bgsave] RADIXOX_SAVE_ZSTD_WINDOW={v} invalide, fenêtre automatique");
+            None
+        }
+    });
+    Some(ZstdConf { level: level.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level()), wlog })
 }
 
 /// Part du thread accordée au BGSAVE sous charge (entre 0 et 1).
@@ -239,7 +249,7 @@ impl BgSave {
             return Err(Error::msg("Background save already in progress"));
         }
         let t0 = Instant::now();
-        let plan = Plan::new(radixox_lib::pages::charged(), zstd.map(|c| c.level));
+        let plan = Plan::new(radixox_lib::pages::charged(), zstd.map(|c| c.level), zstd.and_then(|c| c.wlog));
         let arena = Arena::new(plan).map_err(|e| Error::from(radixox_lib::sys::OsError(e.raw_os_error())))?;
         // pris par la fin : les premiers tampons de l'arène d'abord (seuls résidents si peu servent)
         let free = (0..SAVE_BUFS).rev().map(|i| Buf { ptr: arena.buf(i), cap: IO_BUF, len: 0, start: 0 }).collect();

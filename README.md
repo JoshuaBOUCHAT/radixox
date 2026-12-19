@@ -578,6 +578,7 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_MAXMEMORY` / `_POLICY` | `0` / `noeviction` | limit of the whole process; `allkeys-` / `volatile-` `random` `lru` `lfu`, `volatile-ttl` |
 | `RADIXOX_SAVE` | `3600 1 300 100 60 10000` | automatic `BGSAVE` rules, `""` = off |
 | `RADIXOX_SAVE_ZSTD` | `3` | dump compression level, `0` = raw |
+| `RADIXOX_SAVE_ZSTD_WINDOW` | unset | zstd window of a save (`16mb`, up to `128mb`); unset = sized to memory, 1 MiB at most |
 | `RADIXOX_SAVE_RESERVE` | `0` | memory kept free under `maxmemory` for a save's copies |
 | `RADIXOX_APPENDONLY` / `RADIXOX_APPENDFSYNC` | `no` / `everysec` | AOF |
 | `RADIXOX_AUTO_AOF_REWRITE_PERCENTAGE` / `_MIN_SIZE` | `100` / `64mb` | log rewrite trigger |
