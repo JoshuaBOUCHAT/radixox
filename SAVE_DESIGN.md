@@ -1052,6 +1052,18 @@ save suit la mémoire utilisée, comme la réserve du GC.
   4,85 s (55 % de correctifs), tranche max 3,9 ms, p99.99 5,8 ms, +110 Mio ; pas de gain
   net sur ce SSD SATA contre une écriture en vol (4,0 s), la save est dominée par la
   fusion zstd (8 s sur 13,5).
+- **io-wq** : `RADIXOX_FILE_CPUS` plafonnait les workers bornés à 1 (les K écritures
+  passaient l'une après l'autre) : un worker par écriture en vol (18bec4b). Fichiers
+  bruts 1,1 Go en 2,4 s (2 ou 3 cœurs).
+- **Correctifs en morceaux de 64 Kio** (`CowBuf`, 489fe7a) : plus de `Vec` qui double.
+- **Les tampons ne grossissent jamais (demande de l'utilisateur)** : correctifs en
+  attente au-delà d'un tampon d'E/S (`BgSave::cow_full`) → les écritures des clients
+  attendent le disque (même parcage que l'AOF en retard, `Gate::over_cap`), les lectures
+  continuent ; reprise sous la moitié d'un tampon (`cow_low`, `aof_unpark`). Le parcours
+  reste suspendu tant que des correctifs attendent. Bench 2 cœurs (2M clés, 1:1) : mémoire
+  +370 → +39 Mio (≈ l'arène), correctifs 530 → 277 Mo, débit pendant la save 140k (166k
+  sans le parcage ; ~80k pendant la seconde du parcours), p99.99 7 ms ; Valkey forkless
+  2 cœurs : 65k, p99.99 15 ms.
 
 Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

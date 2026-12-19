@@ -557,6 +557,18 @@ impl BgSave {
         if self.cursor.as_ref().is_some_and(|c| !c.at_tail()) { art.save_cow_len() as u64 } else { 0 }
     }
 
+    /// Correctifs en attente au-delà d'un tampon d'E/S : les écritures des clients (qui en
+    /// produisent) attendent le disque. La mémoire des correctifs ne grossit jamais
+    /// au-delà des tampons de la save.
+    pub fn cow_full(&self, art: &OxidArt) -> bool {
+        self.draining(art) > self.arena.plan.io as u64
+    }
+
+    /// Correctifs revenus sous la moitié d'un tampon : les écrivains reprennent.
+    pub fn cow_low(&self, art: &OxidArt) -> bool {
+        self.draining(art) <= self.arena.plan.io as u64 / 2
+    }
+
     /// Octets du flux des correctifs (`<tmp>.cow`) de cette save.
     pub fn cow_spilled(&self) -> u64 {
         self.len[Stream::Cow as usize]

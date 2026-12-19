@@ -1387,14 +1387,18 @@ impl Core {
         });
     }
 
-    /// Le retard du flux est repassé sous la moitié du plafond : les écrivains
-    /// parqués reprennent (§7.6).
+    /// Le retard du flux est repassé sous la moitié du plafond, et les correctifs de la
+    /// save sous la moitié d'un tampon : les écrivains parqués reprennent (§7.6).
     fn aof_unpark(&mut self) {
         if self.aof_waiting.is_empty() {
             return;
         }
-        let (Some(w), Some(j)) = (&self.aof, &self.journal) else { return };
-        if w.pending(j) > self.cfg.aof_max_pending / 2 {
+        if let (Some(w), Some(j)) = (&self.aof, &self.journal)
+            && w.pending(j) > self.cfg.aof_max_pending / 2
+        {
+            return;
+        }
+        if self.bgsave.as_ref().is_some_and(|b| !b.cow_low(&self.art)) {
             return;
         }
         for slot in core::mem::take(&mut self.aof_waiting) {
@@ -1731,6 +1735,7 @@ impl Core {
             if in_flight {
                 self.bgsave_dead.push(bg);
             }
+            self.aof_unpark();
         }
     }
 
@@ -1797,6 +1802,8 @@ impl Core {
         while let Some(op) = self.bgsave.as_mut().unwrap().next_file_op() {
             self.push_file_op(op);
         }
+        // Correctifs partis : les écrivains arrêtés par `cow_full` reprennent.
+        self.aof_unpark();
         // Après `next_file_op` : la fusion déjà finie y demande le renommage final.
         let bg = self.bgsave.as_mut().unwrap();
         if let Some(task) = bg.take_fs() {
@@ -1818,6 +1825,7 @@ impl Core {
                 w.rewrite_done(&target, res.is_ok());
             }
             self.bgsave = None;
+            self.aof_unpark();
             self.aof_pump();
             self.repl_bgsave_done(&target, res.is_ok());
         }
