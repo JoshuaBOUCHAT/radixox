@@ -530,7 +530,7 @@ impl ValTrees {
 
 
     /// Nombre d'entrées, recompté en O(n) (le cardinal est tenu par l'appelant, dans la
-    /// valeur de la clé ; ceci sert aux tests et à l'oracle `oxidart-legacy`).
+    /// valeur de la clé ; ceci sert aux tests).
     pub fn set_count(&self, root: u32) -> u32 {
         let mut n = 0;
         self.set_for_each(root, |_m| n += 1);

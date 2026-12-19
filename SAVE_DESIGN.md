@@ -1220,8 +1220,8 @@ liste d'octets différés ni de copie T0 des seaux de collision (`valart/src/sav
   LSET, LINSERT, LREM, LTRIM, LMOVE, RENAME, DEL, EXPIRE). Il échoue si l'on décale
   les trous d'une position, et il atteint l'invariant si l'on retire le vidage.
 
-**Bilan (2026-12-19)** : plus aucune image en production. `SaveBarrier` ne sert plus
-qu'à l'oracle `oxidart-legacy`. Les nœuds d'oxidart, les nœuds et seaux de valart, les
+**Bilan (2026-12-19)** : plus aucune image. `SaveBarrier` n'a plus d'utilisateur
+(`oxidart-legacy` retiré le même jour). Les nœuds d'oxidart, les nœuds et seaux de valart, les
 en-têtes et feuilles de ZSet, les tranches de bitset et les blocs de List sont tous
 vidés avant leur première écriture, puis parcourus à leur place.
 

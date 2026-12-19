@@ -39,8 +39,8 @@ eviction = ["radixox-lib/eviction"]
 
 [dev-dependencies]
 rand = "0.8"
-# Ancien arbre, oracle des tests différentiels (retiré à la publication).
-oxidart-legacy = { path = "../oxidart-legacy", features = ["regex"] }
+# exemples : `WriteBuf` sur `Vec<u8>` (feature `std` de zstd-safe)
+zstd-safe = { version = "8.1", default-features = false, features = ["experimental", "std"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(radixox_nopool)', 'cfg(radixox_sysalloc)', 'cfg(radixox_list128)', 'cfg(radixox_list512)'] }

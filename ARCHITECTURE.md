@@ -130,7 +130,7 @@ l'atomicité (RUNTIME_ARCH §8.1).
 - **TTL** : horloge murale en ms (`tick()` lit `SystemTime`), expiration paresseuse à la
   lecture + évicteur actif par échantillonnage (`evict_expired`). Pendant une save, les
   lectures ne suppriment pas et l'évicteur est en pause.
-- Oracle de test : `oxidart-legacy` (ancien arbre 64 o), tests différentiels `test_diff.rs`.
+- Oracle de test : `oxidart-legacy` et `test_diff.rs` retirés le 2026-12-19 (code et tests à maintenir pour rien) ; restent les tests de modèle d'oxidart, et un fuzz contre Valkey à faire.
 
 ### 2.2 Valeurs
 

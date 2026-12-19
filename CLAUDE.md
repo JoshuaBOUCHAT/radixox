@@ -37,7 +37,6 @@ runtime (noyau ≥ 6.12), Linux uniquement, Rust 2024.
 
 ```
 oxidart/        arbre des clés : TTL, préfixe / glob / range, descentes entrelacées, save
-oxidart-legacy/ ancien arbre (nœuds 64 o), oracle des tests différentiels, non publié
 valart/         radix compacts pour les valeurs Hash et Set
 radixox-lib/    SharedByte, parseur RESP (cmd.rs) et encodeur, barrière de save
 radixox/        lib no_std : `exec` (commandes, encodage, jobs, BGSAVE), `uring` (cœur sans
@@ -64,7 +63,7 @@ cargo run --release --bin radixox         # écoute 127.0.0.1:6379 (RADIXOX_BIND
 
 cargo nextest run --workspace --features oxidart/regex   # tout, en parallèle (~36 s ; cargo test : plusieurs minutes)
 cargo nextest run -p radixox -E 'kind(lib)'              # faux noyau seul (~6 s)
-cargo test -p oxidart --features regex    # arbre (dont tests différentiels contre oxidart-legacy)
+cargo test -p oxidart --features regex    # arbre
 cargo test -p radixox-lib                 # parseur, SharedByte, barrière
 cargo build -p radixox-lib -p valart -p oxidart --no-default-features --features oxidart/regex   # #![no_std] + alloc : ne doit pas casser
 cargo build -p radixox --lib --no-default-features   # lib radixox no_std

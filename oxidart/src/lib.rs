@@ -117,8 +117,6 @@ mod test_binary;
 #[cfg(test)]
 mod test_node;
 
-#[cfg(test)]
-mod test_diff;
 
 #[cfg(test)]
 mod test_detached;
