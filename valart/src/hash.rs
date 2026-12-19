@@ -17,9 +17,7 @@ use radixox_lib::shared_byte::SharedByte;
 
 use crate::common::{DISPATCH_LEVELS, Slot, mix64};
 use crate::overflow::{NO_CHILD, swar_find};
-use crate::{HashOverflow, NodeType, ValNode, ValNodeImage, ValSer, ValTrees, prefetch_slot};
-use radixox_lib::save_barrier::T0;
-use radixox_lib::varint::{put_bytes, put_varint};
+use crate::{HashOverflow, NodeType, ValNode, ValTrees, prefetch_slot};
 
 /// Entrées inline max (nœud sans enfant).
 pub(crate) const INLINE_HASH_LEN: usize = 6;
@@ -53,20 +51,6 @@ pub struct HashNode {
 impl PreFetch for HashNode {}
 
 impl HashNode {
-    /// Image T0 pour la save (SAVE_DESIGN.md §2.A) : copie bit à bit, bloc
-    /// overflow copié. Les entrées ne sont pas clonées : valart diffère
-    /// toutes ses libérations pendant une save. Libérer avec `free_image`.
-    pub(crate) fn image_copy(&self) -> ManuallyDrop<Self> {
-        // SAFETY: copie bit à bit jamais droppée ; son overflow est remplacé
-        // par une copie à elle avant toute utilisation.
-        let mut copy = ManuallyDrop::new(unsafe { core::ptr::read(self) });
-        if let Some(ov) = &self.overflow {
-            let ov = ManuallyDrop::into_inner(ov.shallow_copy());
-            unsafe { core::ptr::write(&mut copy.overflow, Some(ov)) };
-        }
-        copy
-    }
-
     /// Prefetch des blocs des 8 premières entrées (save).
     pub(crate) fn prefetch_entries(&self) {
         for n in 0..self.len().min(8) {
@@ -76,11 +60,10 @@ impl HashNode {
         }
     }
 
-    /// Libère le bloc overflow d'une image, sans toucher aux entrées.
-    pub(crate) fn free_image(img: &mut ManuallyDrop<Self>) {
-        if let Some(ov) = img.overflow.take() {
-            HashOverflow::free_shallow(ManuallyDrop::new(ov));
-        }
+    /// Pointeur retour (parent) ; à la racine, l'indice de la clé (save : remontée).
+    #[inline]
+    pub(crate) fn parent_or_card(&self) -> u32 {
+        self.parent_or_card
     }
 }
 
@@ -599,13 +582,13 @@ impl ValTrees {
         self.hash_node(root).parent_or_card
     }
 
-    /// Pose l'indice de la racine `root` (s'il a changé : une racine écrite pendant une
-    /// save est capturée).
+    /// Pose l'indice de la racine `root`. Pas un contenu : pas de vidage de save.
     #[inline]
     pub fn set_hash_root_hint(&mut self, root: u32, hint: u32) {
-        if self.hash_node(root).parent_or_card != hint {
-            self.hash_node_mut(root).parent_or_card = hint;
-        }
+        debug_assert!(self.nodes.is_occupied(root));
+        // SAFETY: racine occupée, de type Hash ; seul l'indice change.
+        let node = unsafe { &mut self.nodes.get_unchecked_mut(root).hash };
+        node.parent_or_card = hint;
     }
 
     fn hash_locate(&self, root: u32, field: &[u8]) -> Option<Loc> {
@@ -691,11 +674,9 @@ impl ValTrees {
                 return true;
             };
             if node.ctrl_of(slot) == ctrl && node.key(slot).as_slice() == field.as_slice() {
-                // Écrasement sur place (MEMORY_ARCH.md §16.5), jamais pendant une save :
-                // l'image d'un nœud copie ses `SharedByte` bit à bit (rc reste à 1).
-                let saving = self.save.is_active();
+                // Écrasement sur place (MEMORY_ARCH.md §16.5) : le nœud est vidé avant.
                 let cur = self.hash_node_mut(idx).val_mut(slot);
-                if !saving && cur.overwrite_from(&val) {
+                if cur.overwrite_from(&val) {
                     return false;
                 }
                 let old = core::mem::replace(cur, val);
@@ -718,9 +699,9 @@ impl ValTrees {
             self.hash_node_mut(idx).set_child(slot, new_child);
             return true;
         }
+        self.hbucket_touch(idx, root);
         let bucket = self.hash_collisions.get_mut(idx);
         if let Some(entry) = bucket.iter_mut().find(|(k, _)| k.as_slice() == field.as_slice()) {
-            // La vue T0 des collisions clone (rc == 2) : l'écrasement se refuse seul.
             if !entry.1.overwrite_from(&val) {
                 entry.1 = val;
             }
@@ -759,7 +740,7 @@ impl ValTrees {
                 self.hash_remove_leaf(idx, slot, parent)
             } else {
                 // Invariant 2 : on remonte une feuille du sous-arbre.
-                let (key, val, key_ctrl, child_emptied) = self.hash_take_leaf(child, depth + 1);
+                let (key, val, key_ctrl, child_emptied) = self.hash_take_leaf(root, child, depth + 1);
                 let node = self.hash_node_mut(idx);
                 let old = node.replace_entry(slot, key, val, key_ctrl);
                 if child_emptied {
@@ -772,6 +753,10 @@ impl ValTrees {
             return true;
         }
 
+        if !self.hash_collisions.get(idx).iter().any(|(k, _)| k.as_slice() == field) {
+            return false;
+        }
+        self.hbucket_touch(idx, root);
         let bucket = self.hash_collisions.get_mut(idx);
         let Some(pos) = bucket.iter().position(|(k, _)| k.as_slice() == field) else {
             return false;
@@ -804,95 +789,6 @@ impl ValTrees {
         let bucket = self.hash_collisions.get(idx);
         let (k, v) = &bucket[(mix64(rnd) % bucket.len() as u64) as usize];
         Some((k, v))
-    }
-
-    /// Cardinal de la vue T0 de `hash` (O(n), sans consommer les images) : pour un
-    /// appelant qui ne tient pas le cardinal T0 lui-même (oracle legacy).
-    pub fn hash_count_t0(&self, root: u32) -> u32 {
-        let mut n = 0;
-        let mut stack = vec![(root, 0usize)];
-        while let Some((idx, depth)) = stack.pop() {
-            if depth == DISPATCH_LEVELS {
-                n += self.hash_collisions.get_t0(idx).len() as u32;
-                continue;
-            }
-            let node: &HashNode = match self.save.peek(idx) {
-                Some(T0::Slab) => unsafe { &self.nodes.get_unchecked(idx).hash },
-                Some(T0::Image(ValNodeImage::Hash(x))) => x,
-                _ => panic!("nœud valart {idx} absent de la vue T0"),
-            };
-            for k in 0..node.len() {
-                let child = node.child(node.slot_at(k));
-                if child != NO_CHILD {
-                    stack.push((child, depth + 1));
-                }
-            }
-            n += node.len() as u32;
-        }
-        n
-    }
-
-    /// Démarre la sérialisation du conteneur `root` pendant une save : écrit
-    /// sa cardinalité T0 et prépare `ser`. Format : `varint nb | (varint len | champ | varint len | valeur)*`.
-    /// `card` : cardinal T0 du conteneur (tenu par l'appelant, dans la valeur de la clé).
-    pub fn hash_ser_begin(&mut self, root: u32, card: u32, ser: &mut ValSer, out: &mut Vec<u8>) {
-        debug_assert!(self.save.peek(root).is_some(), "racine valart {root} absente de la vue T0");
-        put_varint(out, card as u64);
-        ser.stack.clear();
-        ser.stack.push((root, 0));
-    }
-
-    /// Sérialise des nœuds du conteneur jusqu'à épuiser `budget` (1 par
-    /// nœud + 1 par entrée ; un nœud est toujours traité en entier).
-    /// Retourne `true` quand le conteneur est fini.
-    ///
-    /// Par nœud : prefetch des entrées, empilement des enfants, prefetch du
-    /// nouveau haut de pile, puis écriture des entrées (en cache).
-    pub fn hash_ser_step(&mut self, ser: &mut ValSer, out: &mut Vec<u8>, budget: &mut u32) -> bool {
-        let Self { nodes, save, hash_collisions: collisions, .. } = self;
-        while let Some((idx, depth)) = ser.stack.pop() {
-            if depth as usize == DISPATCH_LEVELS {
-                let bucket = collisions.get_t0(idx);
-                for (k, v) in bucket {
-                    put_bytes(out, k);
-                    put_bytes(out, v);
-                }
-                *budget = budget.saturating_sub(1 + bucket.len() as u32);
-            } else {
-                let node: &HashNode = match save.take(idx) {
-                    Some(T0::Slab) => unsafe { &nodes.get_unchecked(idx).hash },
-                    Some(T0::Image(ValNodeImage::Hash(n))) => n,
-                    _ => panic!("nœud valart {idx} absent de la vue T0"),
-                };
-                let len = node.len();
-                for n in 0..len {
-                    let slot = node.slot_at(n);
-                    node.key(slot).prefetch();
-                    node.val(slot).prefetch();
-                }
-                for n in 0..len {
-                    let child = node.child(node.slot_at(n));
-                    if child != NO_CHILD {
-                        ser.stack.push((child, depth + 1));
-                    }
-                }
-                if let Some(&(top, d)) = ser.stack.last()
-                    && (d as usize) < DISPATCH_LEVELS
-                {
-                    prefetch_slot(nodes, top);
-                }
-                for n in 0..len {
-                    let slot = node.slot_at(n);
-                    put_bytes(out, node.key(slot));
-                    put_bytes(out, node.val(slot));
-                }
-                *budget = budget.saturating_sub(1 + len as u32);
-            }
-            if *budget == 0 {
-                return ser.stack.is_empty();
-            }
-        }
-        true
     }
 
     /// HGETALL / HKEYS / HVALS : parcours complet, ordre sans signification.
@@ -941,9 +837,9 @@ impl ValTrees {
     /// Libère tout le Hash, racine comprise. `root` n'est plus valide après.
     ///
     /// Pendant une save, la destruction est différée à `finish_save` (le
-    /// parcours peut encore lire ce conteneur dans la vue T0).
+    /// parcours peut encore lire ce conteneur pour sa clé T0).
     pub fn hash_drop(&mut self, root: u32) {
-        if self.save.is_active() {
+        if self.save.active {
             self.deferred_drops.push((NodeType::Hash, root));
             return;
         }
@@ -1011,8 +907,9 @@ impl ValTrees {
 
     /// Détache une feuille du sous-arbre `idx` (niveau `depth`) et retourne
     /// `(champ, valeur, ctrl, sous-arbre_vidé)`. Voir `set.rs::take_leaf`.
-    fn hash_take_leaf(&mut self, idx: u32, depth: usize) -> (SharedByte, SharedByte, u8, bool) {
+    fn hash_take_leaf(&mut self, root: u32, idx: u32, depth: usize) -> (SharedByte, SharedByte, u8, bool) {
         if depth == DISPATCH_LEVELS {
+            self.hbucket_touch(idx, root);
             let bucket = self.hash_collisions.get_mut(idx);
             let (key, val) = bucket.pop().expect("bucket de collision vide");
             let emptied = bucket.is_empty();
@@ -1035,7 +932,7 @@ impl ValTrees {
             }
             (key, val, ctrl, emptied)
         } else {
-            let (key, val, ctrl, child_emptied) = self.hash_take_leaf(child, depth + 1);
+            let (key, val, ctrl, child_emptied) = self.hash_take_leaf(root, child, depth + 1);
             if child_emptied {
                 self.hash_node_mut(idx).set_child(slot, NO_CHILD);
             }
@@ -1126,155 +1023,6 @@ mod tests {
         let old = get(t, root, field);
         assert_eq!(t.hash_remove(root, field.as_bytes()), old.is_some(), "{field}");
         old
-    }
-
-    /// Sérialise le Hash `root` pendant une save, tranche par tranche
-    /// (`budget` par tranche, `between` appelé entre deux tranches), et
-    /// décode le résultat.
-    fn ser_all(
-        t: &mut ValTrees,
-        root: u32,
-        budget: u32,
-        mut between: impl FnMut(&mut ValTrees),
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
-        use radixox_lib::varint::{get_bytes, get_varint};
-        let (mut out, mut ser) = (Vec::new(), crate::ValSer::default());
-        let card = t.hash_len(root);
-        t.hash_ser_begin(root, card, &mut ser, &mut out);
-        loop {
-            let mut b = budget;
-            if t.hash_ser_step(&mut ser, &mut out, &mut b) {
-                break;
-            }
-            between(t);
-        }
-        let mut pos = 0;
-        let n = get_varint(&out, &mut pos).unwrap();
-        let mut got: Vec<_> = (0..n)
-            .map(|_| {
-                let k = get_bytes(&out, &mut pos).unwrap().to_vec();
-                (k, get_bytes(&out, &mut pos).unwrap().to_vec())
-            })
-            .collect();
-        assert_eq!(pos, out.len());
-        got.sort();
-        got
-    }
-
-    /// Un conteneur sérialisé sur plusieurs tranches : la racine est déjà
-    /// écrite quand HDEL fait remonter des entrées des feuilles vers elle,
-    /// puis les supprime depuis la racine (non capturée). Les images des
-    /// feuilles référencent encore ces entrées : elles doivent survivre
-    /// jusqu'à `finish_save` (sous ASan, l'ancienne règle « on ne diffère
-    /// que ce qui sort d'un nœud capturé » fait un use-after-free ici).
-    #[test]
-    fn save_entries_moved_up_then_removed() {
-        let mut t = trees();
-        t.hash_mask = 0; // chaîne : une entrée par niveau
-        let root = t.hash_create();
-        for i in 0..6 {
-            t.hash_set(root, sb(format!("f{i}")), sb(format!("valeur-longue-{i}")));
-        }
-        let mut expect = Vec::new();
-        t.hash_for_each(root, |k, v| expect.push((k.to_vec(), v.to_vec())));
-        expect.sort();
-
-        t.begin_save();
-        // Budget 1 : la racine est écrite seule dans la première tranche.
-        let mut first = true;
-        let got = ser_all(&mut t, root, 1, |t| {
-            if core::mem::take(&mut first) {
-                for i in 0..6 {
-                    assert!(t.hash_remove(root, format!("f{i}").as_bytes()));
-                }
-            }
-        });
-        t.finish_save();
-        assert_eq!(got, expect);
-        assert_eq!(t.hash_len(root), 0);
-    }
-
-    /// Liste différée vidée par tranches après la save : un gros Hash
-    /// supprimé (DEL) et des champs supprimés (HDEL) pendant la save sont
-    /// détruits petit à petit, sans dépasser le budget d'un nœud.
-    #[test]
-    fn deferred_list_drained_by_tranches() {
-        let mut t = trees();
-        let nodes = |t: &ValTrees| {
-            let mut n = 0;
-            t.nodes.for_each_occupied(|_, _| n += 1);
-            n
-        };
-        let big = t.hash_create();
-        for i in 0..20_000 {
-            t.hash_set(big, sb(format!("f{i}")), sb(format!("valeur-longue-{i}")));
-        }
-        let big_nodes = nodes(&t);
-        let small = t.hash_create();
-        for i in 0..100 {
-            t.hash_set(small, sb(format!("f{i}")), sb("v"));
-        }
-        let before = nodes(&t);
-
-        t.begin_save();
-        t.hash_drop(big);
-        for i in 0..50 {
-            assert!(t.hash_remove(small, format!("f{i}").as_bytes()));
-        }
-        // Le Hash supprimé reste intact ; HDEL ne libère que des nœuds
-        // devenus vides (capturés), les entrées sont différées.
-        assert!(nodes(&t) >= big_nodes, "Hash supprimé détruit pendant la save");
-        t.end_save();
-        assert_eq!(t.deferred_len(), (100, 1));
-
-        let mut tranches = 0;
-        let mut last = nodes(&t);
-        while !t.drain_deferred(64) {
-            tranches += 1;
-            let now = nodes(&t);
-            // Un nœud (≤ 1 + 255 entrées) au plus au-delà du budget.
-            assert!(now <= last, "tranche {tranches}");
-            last = now;
-        }
-        assert!(tranches > 100, "{tranches} tranches");
-        assert_eq!(t.deferred_len(), (0, 0));
-        assert!(nodes(&t) < before / 10);
-        assert_eq!(t.hash_len(small), 50);
-        t.hash_check(small);
-        // Hors save, une suppression est immédiate.
-        assert!(t.drain_deferred(1));
-    }
-
-    /// Buckets de collision modifiés pendant la save : le parcours T0 lit
-    /// la copie faite au `begin_save`.
-    #[test]
-    fn save_collision_buckets_t0() {
-        let mut t = trees();
-        t.hash_mask = 0;
-        let root = t.hash_create();
-        for i in 0..40 {
-            t.hash_set(root, sb(format!("f{i}")), sb(format!("valeur-longue-{i}")));
-        }
-        let mut expect = Vec::new();
-        t.hash_for_each(root, |k, v| expect.push((k.to_vec(), v.to_vec())));
-        expect.sort();
-
-        t.begin_save();
-        let mut first = true;
-        let got = ser_all(&mut t, root, 1, |t| {
-            if core::mem::take(&mut first) {
-                for i in (0..40).step_by(2) {
-                    assert!(t.hash_remove(root, format!("f{i}").as_bytes()));
-                }
-                for i in 40..60 {
-                    t.hash_set(root, sb(format!("f{i}")), sb("nouveau"));
-                }
-                assert!(!t.hash_set(root, sb("f39"), sb("écrasé")));
-            }
-        });
-        t.finish_save();
-        assert_eq!(got, expect);
-        t.hash_check(root);
     }
 
     #[test]

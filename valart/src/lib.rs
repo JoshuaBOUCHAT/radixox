@@ -25,13 +25,13 @@ use prelude::*;
 use core::mem::{ManuallyDrop, offset_of};
 
 use radixox_lib::hislab::HiSlab;
-use radixox_lib::save_barrier::{SaveBarrier, T0};
 use radixox_lib::shared_byte::SharedByte;
 
 mod common;
 mod compact;
 mod hash;
 mod overflow;
+mod save;
 mod scan;
 mod set;
 
@@ -39,6 +39,7 @@ use common::CollisionBuckets;
 use hash::HashNode;
 pub use compact::ValCompaction;
 pub use overflow::{HashOverflow, SetOverflow};
+pub use save::{PART_HASH, PART_SET, ValSer};
 use set::SetNode;
 
 // Toutes les variantes doivent porter leur `node_type` au même offset : c'est
@@ -86,46 +87,12 @@ impl Drop for ValNode {
     }
 }
 
-/// Curseur de sérialisation d'un conteneur (Hash ou Set), reprenable d'une
-/// tranche à l'autre : seuls des idx `(nœud ou bucket, profondeur)` y
-/// restent entre deux appels. Réutilisable (capacité gardée).
-#[derive(Default)]
-pub struct ValSer {
-    stack: Vec<(u32, u8)>,
-}
-
 /// Prefetch des 128 B d'un nœud du slab (occupé ou non : la zone est mappée).
 #[inline(always)]
 fn prefetch_slot(nodes: &HiSlab<ValNode>, idx: u32) {
     let p = unsafe { nodes.get_unchecked(idx) } as *const ValNode as *const u8;
     radixox_lib::prefetch::prefetch_l1(p);
     radixox_lib::prefetch::prefetch_l1(unsafe { p.add(64) });
-}
-
-/// Image T0 d'un nœud valart (SAVE_DESIGN.md §2.A) : copie bit à bit, bloc
-/// overflow copié, entrées non clonées. Sûr parce que valart ne détruit
-/// aucune entrée pendant une save (liste différée, §2.B).
-enum ValNodeImage {
-    Hash(ManuallyDrop<HashNode>),
-    Set(ManuallyDrop<SetNode>),
-}
-
-impl ValNodeImage {
-    fn capture(node: &ValNode) -> Self {
-        match node.tag() {
-            NodeType::Hash => Self::Hash(unsafe { &node.hash }.image_copy()),
-            NodeType::Set => Self::Set(unsafe { &node.set }.image_copy()),
-        }
-    }
-}
-
-impl Drop for ValNodeImage {
-    fn drop(&mut self) {
-        match self {
-            Self::Hash(h) => HashNode::free_image(h),
-            Self::Set(s) => SetNode::free_image(s),
-        }
-    }
 }
 
 /// Ce que le GC voit dans valart (MEMORY_ARCH.md §16.6, §17.4) : les `SharedByte` (clés,
@@ -160,11 +127,10 @@ pub struct ValTrees {
     /// persister dans le dump : la position de chaque entrée en dépend.
     seed: u64,
     hasher: foldhash::quality::FixedState,
-    /// Save progressive : barrière COW sur `nodes`.
-    save: SaveBarrier<ValNodeImage>,
-    /// Pendant une save : clés/valeurs sorties d'un nœud, et conteneurs
-    /// supprimés. Détruits après la save, par tranches (`drain_deferred`).
-    deferred_bytes: Vec<SharedByte>,
+    /// Save sans copie : bits intacts et morceaux vidés (`save.rs`).
+    save: save::ValSave,
+    /// Conteneurs supprimés pendant une save : gardés (le parcours de leur clé T0 les
+    /// lit encore), détruits après, par tranches (`drain_deferred`).
     deferred_drops: Vec<(NodeType, u32)>,
     /// Conteneur différé en cours de destruction (pile d'idx valart).
     draining: Option<(NodeType, Vec<(u32, usize)>)>,
@@ -192,8 +158,7 @@ impl ValTrees {
             hash_collisions: CollisionBuckets::default(),
             seed,
             hasher: foldhash::quality::FixedState::with_seed(seed),
-            save: SaveBarrier::new(),
-            deferred_bytes: Vec::new(),
+            save: save::ValSave::default(),
             deferred_drops: Vec::new(),
             draining: None,
             #[cfg(test)]
@@ -201,38 +166,21 @@ impl ValTrees {
         }
     }
 
-    // ─── Points de passage (SAVE_DESIGN.md §3) ──────────────────────────────
+    // ─── Points de passage ─────────────────────────────────────────────────
     //
     // `hash_node_mut` / `set_node_mut` sont les seuls accès `&mut` à un nœud,
-    // `free_hash_node` / `free_set_node` les seules libérations : la barrière
-    // de save y est branchée (`before_write`). Une clé ou valeur qui *sort*
-    // d'un nœud (suppression, remplacement) passe par `dispose`. Les buckets
-    // de collision n'ont pas de barrière (copiés au T0).
-    //
-    // Pendant une save, *tout* ce qui sort d'un nœud est différé, pas
-    // seulement ce qui sort d'un nœud capturé : HDEL/SREM font remonter des
-    // entrées d'une feuille (capturée) vers un ancêtre (peut-être déjà
-    // sérialisé, donc non capturé) ; les détruire depuis l'ancêtre laisserait
-    // l'image de la feuille pointer dans le vide.
-
-    #[inline]
-    fn before_write(&mut self, idx: u32) {
-        let Self { nodes, save, .. } = self;
-        save.before_write(idx, || {
-            ValNodeImage::capture(unsafe { nodes.get_unchecked(idx) })
-        });
-    }
+    // `free_hash_node` / `free_set_node` les seules libérations : le vidage de save y est
+    // branché (`before_write`, `save.rs`). Les seaux de collision passent par
+    // `hbucket_touch` / `sbucket_touch` avant toute modification.
 
     /// GC (MEMORY_ARCH.md §16.6, §17.4) : visite les blocs de débordement et les `SharedByte` des slots occupés à partir
     /// de `from`, au plus `budget` slots ; rend le slot où reprendre, `None` à la fin.
     /// Les zones de collision (rares) sont visitées d'un coup, une fois les slots finis.
     ///
     /// Accès sans `before_write` : réécrire un pointeur vers les mêmes octets n'est pas
-    /// une mutation. **Jamais pendant une save** : l'image d'un nœud copie ses
-    /// `SharedByte` bit à bit, déplacer l'original laisserait l'image pointer sur un
-    /// emplacement libéré.
+    /// une mutation. Pas pendant une save (gelé par l'appelant).
     pub fn gc_visit(&mut self, from: u32, budget: u32, f: &mut impl ValVisitor) -> Option<u32> {
-        debug_assert!(!self.save.is_active(), "GC de valart pendant une save");
+        debug_assert!(!self.save.active, "GC de valart pendant une save");
         let mut at = from;
         for _ in 0..budget {
             let Some(i) = self.nodes.next_occupied(at) else {
@@ -258,53 +206,18 @@ impl ValTrees {
         self.nodes.slot_span()
     }
 
-    /// Seul point où une clé/valeur sortie du nœud `node` est détruite.
+    /// Seul point où une clé/valeur sortie du nœud `node` est détruite : son nœud a été
+    /// vidé avant (`before_write`), elle est détruite tout de suite.
     #[inline]
     fn dispose(&mut self, node: u32, bytes: SharedByte) {
-        let _ = node;
-        if self.save.is_active() {
-            self.deferred_bytes.push(bytes);
-        }
+        let _ = (node, bytes);
     }
 
-    /// Démarre une save : fige la vue T0 du slab.
-    pub fn begin_save(&mut self) {
-        // Normalement déjà vide (le serveur attend la fin du vidage avant
-        // d'accepter une nouvelle save) : filet de sécurité, d'un coup.
-        while !self.drain_deferred(u32::MAX) {}
-        let nodes = &self.nodes;
-        self.save.begin_with(|buf| {
-            nodes.copy_occupancy(buf);
-        });
-        self.set_collisions.snapshot_t0();
-        self.hash_collisions.snapshot_t0();
-    }
-
-    /// Termine la save (fin normale ou abandon) et vide d'un coup la liste
-    /// différée. Le serveur utilise plutôt `end_save` + `drain_deferred`.
-    pub fn finish_save(&mut self) {
-        self.end_save();
-        while !self.drain_deferred(u32::MAX) {}
-    }
-
-    /// Ferme la barrière (images libérées). La liste différée reste à vider
-    /// par [`drain_deferred`](Self::drain_deferred) : plus rien ne la
-    /// référence (images détruites, conteneurs inaccessibles depuis oxidart)
-    /// et elle ne grossit plus (hors save, tout est détruit tout de suite).
-    pub fn end_save(&mut self) {
-        self.save.finish();
-        self.set_collisions.clear_t0();
-        self.hash_collisions.clear_t0();
-    }
-
-    /// Une tranche du vidage de la liste différée (SAVE_DESIGN.md §2.B) :
-    /// coût 1 par valeur, 1 par nœud et 1 par entrée d'un conteneur détruit ;
-    /// un nœud est toujours détruit en entier. `true` quand tout est vidé.
+    /// Une tranche de la destruction des conteneurs supprimés pendant la save : coût 1 par
+    /// nœud et 1 par entrée ; un nœud est toujours détruit en entier. `true` quand tout
+    /// est détruit.
     pub fn drain_deferred(&mut self, mut budget: u32) -> bool {
-        debug_assert!(!self.save.is_active(), "vidage pendant une save");
-        let n = (budget as usize).min(self.deferred_bytes.len());
-        self.deferred_bytes.truncate(self.deferred_bytes.len() - n);
-        budget -= n as u32;
+        debug_assert!(!self.save.active, "vidage pendant une save");
         while budget > 0 {
             let (kind, mut stack) = match self.draining.take() {
                 Some(d) => d,
@@ -321,17 +234,16 @@ impl ValTrees {
                 self.draining = Some((kind, stack));
             }
         }
-        if self.deferred_bytes.capacity() > 0 && self.deferred_bytes.is_empty() && self.deferred_drops.is_empty() {
+        if self.deferred_drops.capacity() > 0 && self.deferred_drops.is_empty() {
             // Une grosse liste ne garde pas sa mémoire jusqu'à la save suivante.
-            self.deferred_bytes = Vec::new();
             self.deferred_drops = Vec::new();
         }
-        self.deferred_bytes.is_empty() && self.deferred_drops.is_empty() && self.draining.is_none()
+        self.deferred_drops.is_empty() && self.draining.is_none()
     }
 
-    /// Taille de la liste différée : (valeurs, conteneurs dont un en cours).
-    pub fn deferred_len(&self) -> (usize, usize) {
-        (self.deferred_bytes.len(), self.deferred_drops.len() + self.draining.is_some() as usize)
+    /// Conteneurs supprimés pendant la save pas encore détruits (dont un en cours).
+    pub fn deferred_len(&self) -> usize {
+        self.deferred_drops.len() + self.draining.is_some() as usize
     }
 
     /// Prefetch de la racine d'un conteneur (128 B), avant de le sérialiser.
@@ -340,21 +252,13 @@ impl ValTrees {
         prefetch_slot(&self.nodes, root);
     }
 
-    /// Prefetch des entrées de la racine d'un conteneur, lue dans sa version
-    /// T0 (à appeler quand la racine est en cache : `prefetch_root` une
-    /// visite plus tôt). Au plus 8 entrées.
+    /// Prefetch des entrées de la racine d'un conteneur (à appeler quand la racine est
+    /// en cache : `prefetch_root` une visite plus tôt). Au plus 8 entrées.
     pub fn prefetch_root_entries(&self, root: u32) {
-        match self.save.peek(root) {
-            Some(T0::Slab) => {
-                let node = unsafe { self.nodes.get_unchecked(root) };
-                match node.tag() {
-                    NodeType::Hash => unsafe { &node.hash }.prefetch_entries(),
-                    NodeType::Set => unsafe { &node.set }.prefetch_entries(),
-                }
-            }
-            Some(T0::Image(ValNodeImage::Hash(h))) => h.prefetch_entries(),
-            Some(T0::Image(ValNodeImage::Set(s))) => s.prefetch_entries(),
-            None => {}
+        let node = unsafe { self.nodes.get_unchecked(root) };
+        match node.tag() {
+            NodeType::Hash => unsafe { &node.hash }.prefetch_entries(),
+            NodeType::Set => unsafe { &node.set }.prefetch_entries(),
         }
     }
 
@@ -374,10 +278,6 @@ impl ValTrees {
     #[inline]
     pub fn probe_step(&self, set: bool, h: u64, idx: &mut u32, depth: &mut u8, ovf: &mut bool) -> bool {
         if set { self.set_probe_step(h, idx, depth, ovf) } else { self.hash_probe_step(h, idx, depth, ovf) }
-    }
-
-    pub fn is_saving(&self) -> bool {
-        self.save.is_active()
     }
 
     /// Rend la fin touchée de la slab des nœuds au-dessus du dernier occupé, si elle

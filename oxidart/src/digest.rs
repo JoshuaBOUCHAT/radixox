@@ -128,6 +128,31 @@ pub(crate) fn seq_term(key: &[u8], ty: u8, exp: Option<u64>, (sum, card): (u64, 
     h
 }
 
+/// Termes des entrées d'un Hash/Set décodé, sans le terme de tête (morceau v6 d'une clé
+/// sautée au reload).
+pub(crate) fn entry_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value) {
+    match v {
+        Value::Hash(fields) => {
+            let p = prefix(key, format::T_HASH, exp);
+            for (f, v) in fields {
+                let mut h = p.clone();
+                part(&mut h, f);
+                part(&mut h, v);
+                d.add(h);
+            }
+        }
+        Value::Set(members) => {
+            let p = prefix(key, format::T_SET, exp);
+            for m in members {
+                let mut h = p.clone();
+                part(&mut h, m);
+                d.add(h);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Termes d'une valeur décodée (parcours de l'arbre, clés sautées au reload).
 pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value) {
     match v {

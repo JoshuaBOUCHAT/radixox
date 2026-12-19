@@ -838,6 +838,17 @@ fn reload_reads_version_1() {
     for i in 0..3 {
         art.del(format!("bigz{i}").as_bytes());
     }
+    // Hash et Set en morceaux depuis la v6 (avant : cardinal puis entrées)
+    let containers: Vec<_> = art
+        .getn(SharedByte::from_str(""))
+        .into_iter()
+        .filter(|(_, v)| matches!(v, Value::Hash(_) | Value::Set(_)))
+        .map(|(k, _)| k)
+        .collect();
+    assert!(!containers.is_empty());
+    for k in containers {
+        art.del(&k);
+    }
     let (v2, _) = dump_digest_of(&mut art);
     // En-tête v2 = v1 + 36 octets (seq, replid, offset) après la graine.
     const AFTER_SEED: usize = 4 + 1 + 1 + 8 + 8;
@@ -1566,4 +1577,64 @@ fn unlinked_prefixes_stay_in_the_main_section() {
     assert_eq!(assert_main_sorted(&out), 0, "rien dans les correctifs");
     assert_eq!(decoded(&out), expect);
     art.check();
+}
+
+/// Gros Hash/Set écrits pendant leur parcours et avant (HSET, HDEL, SADD, SREM, SPOP,
+/// RENAME vers une clé neuve ou un autre conteneur, DEL, EXPIRE) : chaque nœud valart
+/// touché écrit ses entrées T0 en morceaux (aucune image) ; dump = T0, et le rechargement
+/// (morceaux fusionnés, condensé vérifié) aussi.
+#[test]
+fn containers_written_during_save_are_t0() {
+    for seed in 0..12u64 {
+        let mut rng = Rng(0xC0_47A1_4E25 ^ seed.wrapping_mul(0x9E37_79B9));
+        let mut art = OxidArt::new();
+        art.set_now(1_000);
+        let names = ["ha", "hb", "hc", "sa", "sb", "sc", "x"];
+        for h in ["ha", "hb", "hc"] {
+            for i in 0..1500 {
+                let _ = art.cmd_hset(h.as_bytes(), &[(sb(&format!("f{i}")), sb(&format!("v{i}")))], None);
+            }
+        }
+        for s in ["sa", "sb", "sc"] {
+            let m: Vec<_> = (0..1500).map(|i| sb(&format!("m{i}"))).collect();
+            let _ = art.cmd_sadd(s.as_bytes(), &m, None);
+        }
+        for i in 0..200 {
+            art.set(sb(&format!("k{i:03}")), Value::String(sb("v")));
+        }
+        let expect = expected(&art);
+        let mut out = Vec::new();
+        let mut cur = art.save_start(&mut out);
+        while !art.save_step(&mut cur, &mut out, 1 + rng.below(40) as u32) {
+            for _ in 0..rng.below(8) {
+                let k = names[rng.below(names.len() as u64) as usize];
+                let f = rng.below(2000);
+                match rng.below(12) {
+                    0..=2 => drop(art.cmd_hset(k.as_bytes(), &[(sb(&format!("f{f}")), sb("neuf"))], None)),
+                    3 => drop(art.cmd_hdel(k.as_bytes(), &[sb(&format!("f{f}"))])),
+                    4..=5 => drop(art.cmd_sadd(k.as_bytes(), &[sb(&format!("m{f}"))], None)),
+                    6 => drop(art.cmd_srem(k.as_bytes(), &[sb(&format!("m{f}"))])),
+                    7 => drop(art.cmd_spop(k.as_bytes(), Some(b"5"))),
+                    8 => {
+                        let d = names[rng.below(names.len() as u64) as usize];
+                        art.rename(k.as_bytes(), d.as_bytes(), false);
+                    }
+                    9 if rng.below(4) == 0 => {
+                        art.del(k.as_bytes());
+                    }
+                    10 => {
+                        art.expire(sb(k), Duration::from_secs(100));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(cur);
+        assert!(art.save.binds.is_empty(), "racines encore liées en fin de save");
+        art.finish_save();
+        assert_eq!(decoded(&out), expect, "graine {seed}");
+        assert!(art.save.last_cow.leaves > 0, "aucun vidage");
+        let (back, _) = reload(&out, art.now);
+        assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
+    }
 }

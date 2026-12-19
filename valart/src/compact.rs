@@ -39,7 +39,7 @@ impl ValTrees {
     /// `force` : toujours, sans garder de libre (tests). Rien pendant une save ou une
     /// destruction différée.
     pub fn compact_want(&self, force: bool) -> Option<ValCompaction> {
-        if self.save.is_active() || self.draining.is_some() {
+        if self.save.active || self.draining.is_some() {
             return None;
         }
         let span = self.nodes.last_occupied()? + 1;
@@ -64,7 +64,7 @@ impl ValTrees {
         budget: u32,
         mut owner: impl FnMut(u32, u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
-        if self.save.is_active() || self.draining.is_some() {
+        if self.save.active || self.draining.is_some() {
             return Some((c.moved, 0));
         }
         let mut spent = 0;

@@ -38,9 +38,7 @@ use radixox_lib::shared_byte::SharedByte;
 
 use crate::common::{DISPATCH_LEVELS, Slot, mix64};
 use crate::overflow::{NO_CHILD, swar_find};
-use crate::{NodeType, SetOverflow, ValNode, ValNodeImage, ValSer, ValTrees, prefetch_slot};
-use radixox_lib::save_barrier::T0;
-use radixox_lib::varint::{put_bytes, put_varint};
+use crate::{NodeType, SetOverflow, ValNode, ValTrees, prefetch_slot};
 
 /// Entrées inline max (nœud sans enfant).
 pub(crate) const INLINE_SET_LEN: usize = 11;
@@ -74,20 +72,6 @@ pub struct SetNode {
 impl PreFetch for SetNode {}
 
 impl SetNode {
-    /// Image T0 pour la save (SAVE_DESIGN.md §2.A) : copie bit à bit, bloc
-    /// overflow copié. Les entrées ne sont pas clonées : valart diffère
-    /// toutes ses libérations pendant une save. Libérer avec `free_image`.
-    pub(crate) fn image_copy(&self) -> ManuallyDrop<Self> {
-        // SAFETY: copie bit à bit jamais droppée ; son overflow est remplacé
-        // par une copie à elle avant toute utilisation.
-        let mut copy = ManuallyDrop::new(unsafe { core::ptr::read(self) });
-        if let Some(ov) = &self.overflow {
-            let ov = ManuallyDrop::into_inner(ov.shallow_copy());
-            unsafe { core::ptr::write(&mut copy.overflow, Some(ov)) };
-        }
-        copy
-    }
-
     /// Prefetch des blocs des 8 premières entrées (save).
     pub(crate) fn prefetch_entries(&self) {
         for n in 0..self.len().min(8) {
@@ -96,11 +80,10 @@ impl SetNode {
         }
     }
 
-    /// Libère le bloc overflow d'une image, sans toucher aux entrées.
-    pub(crate) fn free_image(img: &mut ManuallyDrop<Self>) {
-        if let Some(ov) = img.overflow.take() {
-            SetOverflow::free_shallow(ManuallyDrop::new(ov));
-        }
+    /// Pointeur retour (parent) ; à la racine, l'indice de la clé (save : remontée).
+    #[inline]
+    pub(crate) fn parent_or_card(&self) -> u32 {
+        self.parent_or_card
     }
 }
 
@@ -565,13 +548,13 @@ impl ValTrees {
         self.set_node(root).parent_or_card
     }
 
-    /// Pose l'indice de la racine `root` (s'il a changé : une racine écrite pendant une
-    /// save est capturée).
+    /// Pose l'indice de la racine `root`. Pas un contenu : pas de vidage de save.
     #[inline]
     pub fn set_set_root_hint(&mut self, root: u32, hint: u32) {
-        if self.set_node(root).parent_or_card != hint {
-            self.set_node_mut(root).parent_or_card = hint;
-        }
+        debug_assert!(self.nodes.is_occupied(root));
+        // SAFETY: racine occupée, de type Set ; seul l'indice change.
+        let node = unsafe { &mut self.nodes.get_unchecked_mut(root).set };
+        node.parent_or_card = hint;
     }
 
     /// Un pas de [`ValTrees::probe_step`] dans un Set.
@@ -663,11 +646,11 @@ impl ValTrees {
             self.set_node_mut(idx).set_child(slot, new_child);
             return true;
         }
-        let bucket = self.set_collisions.get_mut(idx);
-        if bucket.iter().any(|k| k.as_slice() == member.as_slice()) {
+        if self.set_collisions.get(idx).iter().any(|k| k.as_slice() == member.as_slice()) {
             return false;
         }
-        bucket.push(member);
+        self.sbucket_touch(idx, root);
+        self.set_collisions.get_mut(idx).push(member);
         true
     }
 
@@ -700,7 +683,7 @@ impl ValTrees {
             } else {
                 // Invariant 2 : pas de trou, on remonte une feuille du
                 // sous-arbre (toutes partagent h[0..=depth] avec ce slot).
-                let (key, key_ctrl, child_emptied) = self.take_leaf(child, depth + 1);
+                let (key, key_ctrl, child_emptied) = self.take_leaf(root, child, depth + 1);
                 let node = self.set_node_mut(idx);
                 let old = node.replace_key(slot, key, key_ctrl);
                 if child_emptied {
@@ -712,6 +695,10 @@ impl ValTrees {
             return true;
         }
 
+        if !self.set_collisions.get(idx).iter().any(|k| k.as_slice() == member) {
+            return false;
+        }
+        self.sbucket_touch(idx, root);
         let bucket = self.set_collisions.get_mut(idx);
         let Some(pos) = bucket.iter().position(|k| k.as_slice() == member) else {
             return false;
@@ -751,6 +738,7 @@ impl ValTrees {
             parent = Some((idx, slot));
             idx = child;
         }
+        self.sbucket_touch(idx, root);
         let bucket = self.set_collisions.get_mut(idx);
         let key = bucket.pop().expect("bucket de collision vide");
         if bucket.is_empty() {
@@ -779,92 +767,6 @@ impl ValTrees {
         }
         let bucket = self.set_collisions.get(idx);
         Some(&bucket[(mix64(rnd) % bucket.len() as u64) as usize])
-    }
-
-    /// Cardinal de la vue T0 de `set` (O(n), sans consommer les images) : pour un
-    /// appelant qui ne tient pas le cardinal T0 lui-même (oracle legacy).
-    pub fn set_count_t0(&self, root: u32) -> u32 {
-        let mut n = 0;
-        let mut stack = vec![(root, 0usize)];
-        while let Some((idx, depth)) = stack.pop() {
-            if depth == DISPATCH_LEVELS {
-                n += self.set_collisions.get_t0(idx).len() as u32;
-                continue;
-            }
-            let node: &SetNode = match self.save.peek(idx) {
-                Some(T0::Slab) => unsafe { &self.nodes.get_unchecked(idx).set },
-                Some(T0::Image(ValNodeImage::Set(x))) => x,
-                _ => panic!("nœud valart {idx} absent de la vue T0"),
-            };
-            for k in 0..node.len() {
-                let child = node.child(node.slot_at(k));
-                if child != NO_CHILD {
-                    stack.push((child, depth + 1));
-                }
-            }
-            n += node.len() as u32;
-        }
-        n
-    }
-
-    /// Démarre la sérialisation du conteneur `root` pendant une save : écrit
-    /// sa cardinalité T0 et prépare `ser`. Format : `varint nb | (varint len | membre)*`.
-    /// `card` : cardinal T0 du conteneur (tenu par l'appelant, dans la valeur de la clé).
-    pub fn set_ser_begin(&mut self, root: u32, card: u32, ser: &mut ValSer, out: &mut Vec<u8>) {
-        debug_assert!(self.save.peek(root).is_some(), "racine valart {root} absente de la vue T0");
-        put_varint(out, card as u64);
-        ser.stack.clear();
-        ser.stack.push((root, 0));
-    }
-
-    /// Sérialise des nœuds du conteneur jusqu'à épuiser `budget` (1 par
-    /// nœud + 1 par entrée ; un nœud est toujours traité en entier).
-    /// Retourne `true` quand le conteneur est fini.
-    ///
-    /// Par nœud : prefetch des entrées, empilement des enfants, prefetch du
-    /// nouveau haut de pile, puis écriture des entrées (en cache).
-    pub fn set_ser_step(&mut self, ser: &mut ValSer, out: &mut Vec<u8>, budget: &mut u32) -> bool {
-        let Self { nodes, save, set_collisions: collisions, .. } = self;
-        while let Some((idx, depth)) = ser.stack.pop() {
-            if depth as usize == DISPATCH_LEVELS {
-                let bucket = collisions.get_t0(idx);
-                for k in bucket {
-                    put_bytes(out, k);
-                }
-                *budget = budget.saturating_sub(1 + bucket.len() as u32);
-            } else {
-                let node: &SetNode = match save.take(idx) {
-                    Some(T0::Slab) => unsafe { &nodes.get_unchecked(idx).set },
-                    Some(T0::Image(ValNodeImage::Set(n))) => n,
-                    _ => panic!("nœud valart {idx} absent de la vue T0"),
-                };
-                let len = node.len();
-                for n in 0..len {
-                    let slot = node.slot_at(n);
-                    node.key(slot).prefetch();
-                }
-                for n in 0..len {
-                    let child = node.child(node.slot_at(n));
-                    if child != NO_CHILD {
-                        ser.stack.push((child, depth + 1));
-                    }
-                }
-                if let Some(&(top, d)) = ser.stack.last()
-                    && (d as usize) < DISPATCH_LEVELS
-                {
-                    prefetch_slot(nodes, top);
-                }
-                for n in 0..len {
-                    let slot = node.slot_at(n);
-                    put_bytes(out, node.key(slot));
-                }
-                *budget = budget.saturating_sub(1 + len as u32);
-            }
-            if *budget == 0 {
-                return ser.stack.is_empty();
-            }
-        }
-        true
     }
 
     /// SMEMBERS : parcours complet. Ordre = ordre du trie, sans signification.
@@ -914,7 +816,7 @@ impl ValTrees {
     /// Pendant une save, la destruction est différée à `finish_save` (le
     /// parcours peut encore lire ce conteneur dans la vue T0).
     pub fn set_drop(&mut self, root: u32) {
-        if self.save.is_active() {
+        if self.save.active {
             self.deferred_drops.push((NodeType::Set, root));
             return;
         }
@@ -978,8 +880,9 @@ impl ValTrees {
     /// Détache une feuille du sous-arbre `idx` (niveau `depth`) et retourne
     /// `(clé, ctrl, sous-arbre_vidé)`. Si le sous-arbre est vidé, son node (ou
     /// bucket) est déjà libéré : l'appelant doit effacer son pointeur.
-    fn take_leaf(&mut self, idx: u32, depth: usize) -> (SharedByte, u8, bool) {
+    fn take_leaf(&mut self, root: u32, idx: u32, depth: usize) -> (SharedByte, u8, bool) {
         if depth == DISPATCH_LEVELS {
+            self.sbucket_touch(idx, root);
             let bucket = self.set_collisions.get_mut(idx);
             let key = bucket.pop().expect("bucket de collision vide");
             let emptied = bucket.is_empty();
@@ -1002,7 +905,7 @@ impl ValTrees {
             }
             (key, ctrl, emptied)
         } else {
-            let (key, ctrl, child_emptied) = self.take_leaf(child, depth + 1);
+            let (key, ctrl, child_emptied) = self.take_leaf(root, child, depth + 1);
             if child_emptied {
                 self.set_node_mut(idx).set_child(slot, NO_CHILD);
             }

@@ -439,8 +439,7 @@ impl OxidArt {
         loop {
             let finished = match cur.container {
                 Container::None => true,
-                Container::Hash => valart().hash_ser_step(&mut cur.ser, out, &mut budget),
-                Container::Set => valart().set_ser_step(&mut cur.ser, out, &mut budget),
+                Container::Hash | Container::Set => unreachable!("conteneurs écrits d'un coup"),
             };
             if !finished {
                 cur.own_pending(); // I5
@@ -591,15 +590,18 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
             sub(budget, 1 + (sb.len() >> 12) as u32);
         }
         PVal::Int(n) => put_varint(out, zigzag(*n)),
+        // Oracle : la save de l'ancien arbre se fait sans écriture concurrente (tests
+        // différentiels) ; conteneur écrit d'un coup sur l'état vivant.
         PVal::Hash(root) => {
-            let card = valart().hash_count_t0(*root);
-            valart().hash_ser_begin(*root, card, &mut cur.ser, out);
-            cur.container = Container::Hash;
+            put_varint(out, valart().hash_count(*root) as u64);
+            valart().hash_for_each(*root, |k, v| {
+                put_bytes(out, k);
+                put_bytes(out, v);
+            });
         }
         PVal::Set(root) => {
-            let card = valart().set_count_t0(*root);
-            valart().set_ser_begin(*root, card, &mut cur.ser, out);
-            cur.container = Container::Set;
+            put_varint(out, valart().set_count(*root) as u64);
+            valart().set_for_each(*root, |m| put_bytes(out, m));
         }
         PVal::Idx(idx) => put_varint(out, *idx as u64),
     }

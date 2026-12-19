@@ -148,6 +148,9 @@ pub(crate) struct OxidSave {
     pub(crate) detached: Vec<DetachedRoot>,
     /// Chemins des détachés en cours de parcours (un par niveau du curseur).
     pub(crate) walking: Vec<Vec<u8>>,
+    /// Racines valart des Hash/Set T0 pas encore finis (visités par le parcours ou gardés
+    /// pour la fin) → clé et échéance T0 : étiquette des morceaux vidés par valart.
+    pub(crate) binds: alloc::collections::BTreeMap<u32, (Vec<u8>, Option<u64>)>,
     /// Sous-arbres supprimés par `deln` pendant la save : libérés après.
     pub(crate) free_after: Vec<u32>,
     /// `now` au begin : une clé expirée à T0 n'est pas écrite.
@@ -193,6 +196,50 @@ impl OxidSave {
         self.heavy = Vec::new();
         self.detached = Vec::new();
         self.walking = Vec::new();
+        self.binds = Default::default();
+    }
+
+    /// Le Hash/Set de racine `root` est T0 sous `key` : ses morceaux vidés porteront
+    /// cette clé.
+    fn bind(&mut self, tag: Tag, val: &ValUnion, key: &[u8], exp: Option<u64>) {
+        if matches!(tag, Tag::Hash | Tag::Set) {
+            // SAFETY: tag Hash/Set : `idx` est la racine valart.
+            self.binds.insert(unsafe { val.idx }, (key.to_vec(), exp));
+        }
+    }
+
+    /// Morceaux vidés par valart depuis la dernière reprise → correctifs, avec la clé T0
+    /// de leur racine (`T_*_PART`). Une racine sans clé (conteneur expiré à T0) : rien.
+    fn absorb_val_parts(&mut self) {
+        if valart().save_parts_len() == 0 {
+            return;
+        }
+        use radixox_lib::varint::{get_bytes, get_varint};
+        let parts = valart().save_take_parts();
+        let mut pos = 0;
+        while pos < parts.len() {
+            let root = u32::from_le_bytes(parts[pos..pos + 4].try_into().expect("racine"));
+            let set = parts[pos + 4] == valart::PART_SET;
+            pos += 5;
+            let start = pos;
+            let k = get_varint(&parts, &mut pos).expect("morceau valart");
+            for _ in 0..k {
+                get_bytes(&parts, &mut pos).expect("entrée valart");
+                if !set {
+                    get_bytes(&parts, &mut pos).expect("entrée valart");
+                }
+            }
+            let Some((key, exp)) = self.binds.get(&root) else { continue };
+            let (ty, part) = if set { (format::T_SET, format::T_SET_PART) } else { (format::T_HASH, format::T_HASH_PART) };
+            let before = self.cow.len();
+            // échéance T0 : le chargeur saute (et compte) les morceaux d'une clé expirée
+            put_head(&mut self.cow, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
+            self.cow.extend_from_slice(&parts[start..pos]);
+            self.cow.push(0);
+            digest_entries(&mut self.cow_digest, &digest::prefix(key, ty, *exp), &parts[start..pos], !set);
+            self.stats.leaves += k;
+            self.stats.cow_bytes += (self.cow.len() - before) as u64;
+        }
     }
 }
 
@@ -279,19 +326,27 @@ unsafe fn encode_inline(out: &mut Vec<u8>, tag: Tag, val: &ValUnion) {
         match tag {
             Tag::Bytes => put_bytes(out, &val.bytes),
             Tag::Int => put_varint(out, zigzag(val.integer)),
+            // v6 : un morceau, puis la fin
             Tag::HashSmall => {
-                put_varint(out, crate::packed::len(val.ptr) as u64);
-                for (f, v) in crate::packed::iter(val.ptr) {
-                    put_bytes(out, f);
-                    put_bytes(out, v);
+                let n = crate::packed::len(val.ptr);
+                if n > 0 {
+                    put_varint(out, n as u64);
+                    for (f, v) in crate::packed::iter(val.ptr) {
+                        put_bytes(out, f);
+                        put_bytes(out, v);
+                    }
                 }
+                out.push(0);
             }
             Tag::SetSmall => {
                 let members = crate::small::entries::<1>(val.ptr);
-                put_varint(out, members.len() as u64);
-                for [m] in members {
-                    put_bytes(out, m);
+                if !members.is_empty() {
+                    put_varint(out, members.len() as u64);
+                    for [m] in members {
+                        put_bytes(out, m);
+                    }
                 }
+                out.push(0);
             }
             _ => unreachable!("valeur en ligne"),
         }
@@ -350,6 +405,7 @@ impl OxidSave {
                 _ => unsafe { core::ptr::read(val) },
             };
             self.stats.heavy += 1;
+            self.bind(tag, &val, key, exp);
             self.heavy.push(Heavy { key: key.to_vec(), tag, val, exp });
             return;
         }
@@ -650,7 +706,11 @@ pub mod format {
     /// section vide). 3 : ZSet dans l'enregistrement de sa clé, List dans la section.
     /// 2 : position du journal dans l'en-tête, condensé dans le pied (DURABILITY_DESIGN.md
     /// §6.3), ZSet dans la section du début. Lues : 1 à 4.
-    pub const VERSION: u8 = 5;
+    /// 6 : Hash/Set en morceaux (`varint k | k entrées`, fin `varint 0`), morceaux vidés
+    /// pendant la save dans les correctifs (`T_HASH_PART`, `T_SET_PART`, fusionnés au
+    /// chargement dans le conteneur de la clé).
+    pub const VERSION: u8 = 6;
+    pub const VERSION_5: u8 = 5;
     pub const VERSION_4: u8 = 4;
     pub const VERSION_3: u8 = 3;
     pub const VERSION_2: u8 = 2;
@@ -664,6 +724,10 @@ pub mod format {
     pub const T_LIST: u8 = 6;
     /// Bitset : nombre de bits à 1, puis les offsets en deltas varint (le premier tel quel).
     pub const T_BITSET: u8 = 7;
+    /// Morceaux d'un Hash / Set (v6, correctifs seulement) : entrées T0 de nœuds valart
+    /// modifiés pendant la save, à ajouter au conteneur de la clé.
+    pub const T_HASH_PART: u8 = 8;
+    pub const T_SET_PART: u8 = 9;
     pub const T_END: u8 = 0x0F;
     pub const TYPE_MASK: u8 = 0x0F;
     pub const TTL_BIT: u8 = 0x80;
@@ -825,32 +889,12 @@ impl SaveCursor {
         self.digest
     }
 
-    /// Début d'un conteneur valart : terme de tête (cardinal, lu dans `card`,
-    /// écrit par `*_ser_begin`), préfixe gardé pour ses entrées.
-    fn begin_container_digest(&mut self, key: Option<(crc32fast::Hasher, Vec<u8>, Option<u64>)>, card: &[u8], ty: u8) {
+    /// Début d'un conteneur valart : terme de tête (cardinal T0, tenu par la valeur de
+    /// la clé), préfixe gardé pour ses entrées.
+    fn begin_container_digest(&mut self, key: Option<(crc32fast::Hasher, Vec<u8>, Option<u64>)>, card: u32, ty: u8) {
         let (pre, key, exp) = key.expect("clé d'un conteneur valart");
-        let mut pos = 0;
-        let card = radixox_lib::varint::get_varint(card, &mut pos).expect("cardinal écrit");
-        self.digest.add(digest::head_term(&key, ty, exp, card));
+        self.digest.add(digest::head_term(&key, ty, exp, card as u64));
         self.ctr_prefix = Some(pre);
-    }
-
-    /// Termes des entrées d'un conteneur valart que la dernière étape du
-    /// sérialiseur a écrites dans `out[from..]` (des entrées entières).
-    fn digest_entries(&mut self, out: &[u8], hash: bool) {
-        use radixox_lib::varint::get_bytes;
-        let Some(p) = &self.ctr_prefix else { return };
-        let mut pos = 0;
-        while pos < out.len() {
-            let mut h = p.clone();
-            let f = get_bytes(out, &mut pos).expect("entrée écrite par le sérialiseur");
-            digest::part(&mut h, f);
-            if hash {
-                let v = get_bytes(out, &mut pos).expect("entrée écrite par le sérialiseur");
-                digest::part(&mut h, v);
-            }
-            self.digest.add(h);
-        }
     }
 
     /// Avant de rendre la main : plus aucun pointeur emprunté au slab dans les
@@ -1031,6 +1075,7 @@ impl OxidArt {
         }
         cur.moved = false;
         cur.limit = limit;
+        self.save.absorb_val_parts();
         loop {
             if let Some((sb, off)) = &mut cur.copying {
                 // au moins un morceau par appel : la copie avance toujours
@@ -1049,18 +1094,23 @@ impl OxidArt {
             let mark = out.len();
             let finished = match cur.container {
                 Container::None => true,
-                Container::Hash => valart().hash_ser_step(&mut cur.ser, out, &mut budget),
-                Container::Set => valart().set_ser_step(&mut cur.ser, out, &mut budget),
+                Container::Hash | Container::Set => valart().ser_step(&mut cur.ser, out, &mut budget),
                 Container::ZSet => cur.zser.as_mut().expect("ZSet en cours").step(out, &mut budget, &mut cur.digest),
                 Container::List => cur.lser.as_mut().expect("List en cours").step(out, &mut budget, &mut cur.digest),
                 Container::Bitset => cur.bser.as_mut().expect("bitset en cours").step(out, &mut budget, &mut cur.digest),
             };
-            if matches!(cur.container, Container::Hash | Container::Set) {
-                cur.digest_entries(&out[mark..], cur.container == Container::Hash);
+            if matches!(cur.container, Container::Hash | Container::Set)
+                && let Some(p) = &cur.ctr_prefix
+            {
+                digest_entries(&mut cur.digest, p, &out[mark..], cur.container == Container::Hash);
             }
             if !finished {
                 cur.pause();
                 return false;
+            }
+            if matches!(cur.container, Container::Hash | Container::Set) {
+                // fini : plus aucun nœud intact, plus de morceau pour cette racine
+                self.save.binds.remove(&cur.ser.root());
             }
             cur.container = Container::None;
             cur.zser = None;
@@ -1132,15 +1182,18 @@ impl OxidArt {
                         prefetch_value(h.tag, &h.val);
                         sub(&mut budget, 1);
                         cur.record(h.tag, &h.val, h.exp, true, self.save.t0);
+                        // (lié depuis `patch`)
                         // le clone d'une grande chaîne est rendu ici, hors des commandes
                     }
                     None => cur.phase = Phase::Tail,
                 },
                 Phase::Tail if cur.hold => {
+                    self.save.absorb_val_parts();
                     cur.pause();
                     return false;
                 }
                 Phase::Tail => {
+                    self.save.absorb_val_parts();
                     out.extend_from_slice(&self.save.cow);
                     self.save.cow = Vec::new();
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
@@ -1275,6 +1328,7 @@ impl OxidArt {
             if intact && fresh(save, &cur.path) {
                 prefetch_value(n.tag, &n.val);
                 cur.record(n.tag, &n.val, n.exp_and_radix.exp(), false, t0);
+                save.bind(n.tag, &n.val, &cur.path, n.exp_and_radix.exp());
             }
             mark(save, &mut cur.moved, &cur.path);
         }
@@ -1350,6 +1404,7 @@ impl OxidArt {
                     if intact && fresh(save, &cur.path) {
                         prefetch_value(tag, val);
                         cur.record(tag, val, ttl, false, t0);
+                        save.bind(tag, val, &cur.path, ttl);
                     }
                     mark(save, &mut cur.moved, &cur.path);
                     cur.path.truncate(node_len);
@@ -1415,6 +1470,24 @@ impl SaveCursor {
     }
 }
 
+/// Termes des entrées de morceaux `varint k | k entrées` (jusqu'à `varint 0` ou la fin
+/// de `b`), de préfixe `p`.
+fn digest_entries(d: &mut Digest, p: &crc32fast::Hasher, b: &[u8], hash: bool) {
+    use radixox_lib::varint::{get_bytes, get_varint};
+    let mut pos = 0;
+    while pos < b.len() {
+        let k = get_varint(b, &mut pos).expect("morceau écrit");
+        for _ in 0..k {
+            let mut h = p.clone();
+            digest::part(&mut h, get_bytes(b, &mut pos).expect("entrée écrite"));
+            if hash {
+                digest::part(&mut h, get_bytes(b, &mut pos).expect("entrée écrite"));
+            }
+            d.add(h);
+        }
+    }
+}
+
 /// Écrit l'enregistrement en attente le plus ancien. Un conteneur démarre son
 /// sérialiseur ; `save_step` le termine avant toute autre écriture.
 fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
@@ -1434,15 +1507,13 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
         }
         PVal::Int(n) => put_varint(out, zigzag(*n)),
         PVal::Hash(root, card) => {
-            let mark = out.len();
-            valart().hash_ser_begin(*root, *card, &mut cur.ser, out);
-            cur.begin_container_digest(p.key.take(), &out[mark..], format::T_HASH);
+            valart().ser_begin(*root, false, &mut cur.ser);
+            cur.begin_container_digest(p.key.take(), *card, format::T_HASH);
             cur.container = Container::Hash;
         }
         PVal::Set(root, card) => {
-            let mark = out.len();
-            valart().set_ser_begin(*root, *card, &mut cur.ser, out);
-            cur.begin_container_digest(p.key.take(), &out[mark..], format::T_SET);
+            valart().ser_begin(*root, true, &mut cur.ser);
+            cur.begin_container_digest(p.key.take(), *card, format::T_SET);
             cur.container = Container::Set;
         }
         PVal::List(idx) => {
@@ -1524,11 +1595,28 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
     use crate::load::{DumpReader, Footer, LoadError};
     let parse = || -> Result<Dump, LoadError> {
         let mut rd = DumpReader::new(buf, Footer::None)?;
-        let mut entries = Vec::new();
+        let mut entries: Vec<DumpEntry> = Vec::new();
         let mut main = None;
+        // v6 : les morceaux de Hash/Set rejoignent l'entrée de leur clé
+        let mut index: Option<alloc::collections::BTreeMap<Vec<u8>, usize>> = None;
         while !rd.done {
             while let Some(head) = rd.next_head()? {
                 let value = rd.value(head.ty)?;
+                if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART) {
+                    let index = index.get_or_insert_with(|| {
+                        entries.iter().enumerate().map(|(i, e)| (e.key.clone(), i)).collect()
+                    });
+                    let at = *index.get(rd.key()).ok_or(DumpError("morceau de conteneur sans sa clé"))?;
+                    match (&mut entries[at].value, value) {
+                        (crate::value::Value::Hash(a), crate::value::Value::Hash(b)) => a.extend(b),
+                        (crate::value::Value::Set(a), crate::value::Value::Set(b)) => a.extend(b),
+                        _ => return Err(DumpError("morceau d'un autre type").into()),
+                    }
+                    continue;
+                }
+                if let Some(index) = &mut index {
+                    index.insert(rd.key().to_vec(), entries.len());
+                }
                 entries.push(DumpEntry { key: rd.key().to_vec(), ttl: head.ttl, value });
             }
             main.get_or_insert(entries.len());

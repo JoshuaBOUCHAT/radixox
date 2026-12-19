@@ -232,7 +232,7 @@ impl<R: Source> DumpReader<R> {
             return Err(DumpError("magic invalide").into());
         }
         rd.version = rd.byte()?;
-        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION) {
+        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION) {
             return Err(DumpError("version inconnue").into());
         }
         if rd.byte()? != format::TTL_UNIT_SECONDS {
@@ -375,7 +375,7 @@ impl<R: Source> DumpReader<R> {
         }
         let tag = self.byte()?;
         if tag == format::T_END {
-            if self.version >= format::VERSION && !self.main_done {
+            if self.version >= format::VERSION_5 && !self.main_done {
                 self.main_done = true;
                 return Ok(None);
             }
@@ -550,21 +550,40 @@ impl<R: Source> DumpReader<R> {
         Ok(v)
     }
 
+    /// Entrées d'un Hash/Set : `varint n | n entrées` jusqu'à la v5, morceaux
+    /// `varint k | k entrées` jusqu'à `varint 0` depuis la v6. `f` lit une entrée.
+    fn entries(&mut self, mut f: impl FnMut(&mut Self) -> Result<(), LoadError>) -> Result<(), LoadError> {
+        if self.version < format::VERSION {
+            for _ in 0..self.varint()? {
+                f(self)?;
+            }
+            return Ok(());
+        }
+        loop {
+            let k = self.varint()?;
+            if k == 0 {
+                return Ok(());
+            }
+            for _ in 0..k {
+                f(self)?;
+            }
+        }
+    }
+
     /// Valeur de l'enregistrement courant, en `Value` (tests, outils).
     pub(crate) fn value(&mut self, ty: u8) -> Result<Value, LoadError> {
         Ok(match ty {
             format::T_STRING => Value::String(self.bytes()?),
             format::T_INT => Value::Int(unzigzag(self.varint()?)),
-            format::T_HASH => {
-                let n = self.varint()?;
-                let pairs = (0..n)
-                    .map(|_| Ok((self.bytes()?, self.bytes()?)))
-                    .collect::<Result<_, LoadError>>()?;
+            format::T_HASH | format::T_HASH_PART => {
+                let mut pairs = Vec::new();
+                self.entries(|r| Ok(pairs.push((r.bytes()?, r.bytes()?))))?;
                 Value::Hash(pairs)
             }
-            format::T_SET => {
-                let n = self.varint()?;
-                Value::Set((0..n).map(|_| self.bytes()).collect::<Result<_, _>>()?)
+            format::T_SET | format::T_SET_PART => {
+                let mut members = Vec::new();
+                self.entries(|r| Ok(members.push(r.bytes()?)))?;
+                Value::Set(members)
             }
             format::T_ZSET => Value::ZSet(self.zset()?),
             format::T_LIST => Value::List(self.list()?),
@@ -584,41 +603,57 @@ impl<R: Source> DumpReader<R> {
             ),
             format::T_INT => RawVal::new(Tag::Int, ValUnion { integer: unzigzag(self.varint()?) }),
             format::T_HASH => {
-                let n = self.varint()?;
-                if n as usize <= crate::packed::MAX_ENTRIES {
-                    let mut pairs = Vec::with_capacity(n as usize);
-                    for _ in 0..n {
-                        pairs.push((self.bytes()?, self.bytes()?));
+                // les premières entrées en tampon tant qu'elles tiennent dans un bloc
+                // compact ; au-delà, l'arbre valart (sans `Vec` de tout le Hash)
+                let mut pairs = Vec::new();
+                let mut raw: Option<RawVal> = None;
+                self.entries(|r| {
+                    let (field, val) = (r.bytes()?, r.bytes()?);
+                    match &mut raw {
+                        Some(raw) => unsafe { raw.val.cont.card += valart().hash_set(raw.val.idx, field, val) as u32 },
+                        None if pairs.len() < crate::packed::MAX_ENTRIES => pairs.push((field, val)),
+                        None => {
+                            let root = valart().hash_create();
+                            // Possédée dès maintenant : libérée si la suite est illisible.
+                            let mut t = RawVal::new(Tag::Hash, ValUnion { cont: Cont { idx: root, card: 0 } });
+                            for (f, v) in pairs.drain(..).chain(core::iter::once((field, val))) {
+                                unsafe { t.val.cont.card += valart().hash_set(root, f, v) as u32 };
+                            }
+                            raw = Some(t);
+                        }
                     }
-                    let (tag, val) = crate::value::hash_into_raw(pairs);
-                    RawVal::new(tag, val)
-                } else {
-                    let root = valart().hash_create();
-                    // Possédée dès maintenant : libérée si la suite est illisible.
-                    let mut raw = RawVal::new(Tag::Hash, ValUnion { cont: Cont { idx: root, card: 0 } });
-                    for _ in 0..n {
-                        let (field, val) = (self.bytes()?, self.bytes()?);
-                        unsafe { raw.val.cont.card += valart().hash_set(root, field, val) as u32 };
+                    Ok(())
+                })?;
+                match raw {
+                    Some(raw) => raw,
+                    None => {
+                        let (tag, val) = crate::value::hash_into_raw(pairs);
+                        RawVal::new(tag, val)
                     }
-                    raw
                 }
             }
             format::T_SET => {
-                let n = self.varint()?;
-                if n as usize <= SMALL_MAX {
-                    let mut members = Vec::with_capacity(n as usize);
-                    for _ in 0..n {
-                        members.push([self.bytes()?]);
+                let mut members = Vec::new();
+                let mut raw: Option<RawVal> = None;
+                self.entries(|r| {
+                    let member = r.bytes()?;
+                    match &mut raw {
+                        Some(raw) => unsafe { raw.val.cont.card += valart().set_add(raw.val.idx, member) as u32 },
+                        None if members.len() < SMALL_MAX => members.push([member]),
+                        None => {
+                            let root = valart().set_create();
+                            let mut t = RawVal::new(Tag::Set, ValUnion { cont: Cont { idx: root, card: 0 } });
+                            for [m] in members.drain(..).chain(core::iter::once([member])) {
+                                unsafe { t.val.cont.card += valart().set_add(root, m) as u32 };
+                            }
+                            raw = Some(t);
+                        }
                     }
-                    RawVal::new(Tag::SetSmall, ValUnion { ptr: small::from_entries::<1>(members.into_iter()) })
-                } else {
-                    let root = valart().set_create();
-                    let mut raw = RawVal::new(Tag::Set, ValUnion { cont: Cont { idx: root, card: 0 } });
-                    for _ in 0..n {
-                        let member = self.bytes()?;
-                        unsafe { raw.val.cont.card += valart().set_add(root, member) as u32 };
-                    }
-                    raw
+                    Ok(())
+                })?;
+                match raw {
+                    Some(raw) => raw,
+                    None => RawVal::new(Tag::SetSmall, ValUnion { ptr: small::from_entries::<1>(members.into_iter()) }),
                 }
             }
             format::T_ZSET => {
@@ -803,14 +838,24 @@ impl OxidArt {
                     let exp = rd.t0.saturating_add(ttl);
                     if exp < now {
                         let v = rd.value(head.ty)?;
-                        value_terms(&mut skipped, rd.key(), Some(exp), &v);
-                        stats.expired += 1;
+                        if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART) {
+                            // les entrées seules : la tête est comptée avec son enregistrement
+                            crate::digest::entry_terms(&mut skipped, rd.key(), Some(exp), &v);
+                        } else {
+                            value_terms(&mut skipped, rd.key(), Some(exp), &v);
+                            stats.expired += 1;
+                        }
                         continue;
                     }
                     Some(exp)
                 }
                 None => None,
             };
+            if matches!(head.ty, format::T_HASH_PART | format::T_SET_PART) {
+                // v6 : entrées T0 d'un Hash/Set dont la clé est déjà chargée
+                self.load_part(&mut rd, head.ty)?;
+                continue;
+            }
             let val = rd.raw_value(head.ty)?;
             if !self.set_raw(rd.key(), val, exp, Some(false)) {
                 return Err(DumpError("clé en double").into());
@@ -830,6 +875,31 @@ impl OxidArt {
             stats.digest_checked = true;
         }
         Ok(stats)
+    }
+
+    /// Morceau d'un Hash/Set (correctifs v6) : ses entrées vont dans le conteneur de la
+    /// clé, chargé avant (enregistrement de tête dans la section principale ou plus haut
+    /// dans les correctifs).
+    fn load_part<R: Source>(&mut self, rd: &mut DumpReader<R>, ty: u8) -> Result<(), LoadError> {
+        let key = rd.key().to_vec();
+        let want = if ty == format::T_HASH_PART { [Tag::Hash, Tag::HashSmall] } else { [Tag::Set, Tag::SetSmall] };
+        if !self.get_ref(&key).is_some_and(|v| want.contains(&v.tag)) {
+            return Err(DumpError("morceau de conteneur sans sa clé").into());
+        }
+        match rd.value(ty)? {
+            Value::Hash(pairs) => {
+                if !pairs.is_empty() {
+                    self.cmd_hset(&key, &pairs, None).map_err(|_| DumpError("morceau de Hash : type"))?;
+                }
+            }
+            Value::Set(members) => {
+                if !members.is_empty() {
+                    self.cmd_sadd(&key, &members, None).map_err(|_| DumpError("morceau de Set : type"))?;
+                }
+            }
+            _ => unreachable!("morceau Hash/Set"),
+        }
+        Ok(())
     }
 
     /// Ferme les nœuds ouverts au-delà de la profondeur `l` (voir le module).

@@ -1079,3 +1079,50 @@ s'il existait », à sa place, pour un T0 parfait — plus à la fin dans les co
 - `COW_SERIALIZE_MAX` (16 Kio = `POOL_MAX_LEN` ?), `COW_FLUSH_MAX_BYTES`, plafond de la liste
   des objets lourds, `SISTER_PREFETCH_HEAD`, `SISTER_PREFETCH_AHEAD`.
 - Flux COW compressé (zstd comme le principal) ou brut (~1 % du dump) ?
+
+### Hash et Set nœud par nœud, sans copie (2026-12-19)
+
+Demande de l'utilisateur : « la save doit marcher sur oxidart exactement partout, node par
+node ». Choix : **par nœud, comme oxidart**. valart n'a plus de `SaveBarrier`, d'images, de
+liste d'octets différés ni de copie T0 des seaux de collision (`valart/src/save.rs`).
+
+- **Bit intact** par nœud du slab valart (bitmap d'occupation copié au début) et par seau de
+  collision (Hash, Set). `before_write` (seuls accès `&mut` et libérations) vide un nœud
+  intact : ses entrées partent dans `ValTrees::save.parts` en un morceau étiqueté par la
+  racine du conteneur (remontée des pointeurs retour), puis le bit tombe. Les seaux passent
+  par `hbucket_touch` / `sbucket_touch` (racine passée par la commande). Ce qui sort d'un
+  nœud est détruit tout de suite (écrit avant) ; l'écrasement sur place est permis pendant
+  la save. L'indice de racine (`set_*_root_hint`) n'est pas un contenu : pas de vidage.
+- **Parcours d'un conteneur** (`ValSer`, `ser_begin` / `ser_step`) : DFS préfixe des nœuds
+  dans l'ordre des radix ; nœud ou seau intact → un morceau, bit baissé. Entre deux appels,
+  seuls la racine et le **chemin de radix du dernier nœud entré** restent : la pile est
+  refaite depuis la racine (`ser_seek`), un nœud libéré entre-temps n'est jamais relu.
+  Valart ne fait ni découpe ni réparentage : une entrée ne change de nœud qu'après le
+  vidage des deux, un nœud neuf n'est jamais intact → chaque entrée T0 est écrite une fois.
+- **Racine stable** pendant la save : un conteneur supprimé n'est détruit qu'après
+  (`deferred_drops`, simple libération retardée, rien de copié) ; compactage gelé.
+- **Clé des morceaux** : oxidart lie chaque racine T0 à sa clé et son échéance T0
+  (`OxidSave::binds`) quand le parcours visite la clé ou quand le vidage d'un nœud oxidart
+  la garde pour la fin (`heavy`) ; déliée quand son parcours est fini. Toute écriture d'un
+  conteneur passe d'abord par `value_mut` sur le nœud oxidart de sa clé : un conteneur pas
+  encore visité est donc toujours dans `heavy` avant que valart ne vide un de ses nœuds.
+  La clé T0 reste juste après RENAME. Racine non liée (clé expirée à T0) : morceau ignoré.
+  `absorb_val_parts` (début de chaque tranche, et en `Tail`) recopie les morceaux dans les
+  correctifs : `T_HASH_PART` / `T_SET_PART`, clé T0, échéance T0 en TTL, morceau, `0` ;
+  termes du condensé (préfixe clé/type/échéance T0, inchangé : les dumps v5 restent lisibles).
+- **Format v6** : Hash/Set (petits compris) en morceaux `varint k | k entrées`, fin
+  `varint 0` (le cardinal T0 n'est plus écrit : le terme de tête du condensé le prend dans
+  la valeur de la clé). Chargeur : v ≤ 5 cardinal puis entrées, v6 morceaux (tampon tant
+  que ça tient dans un bloc compact, puis arbre valart) ; un `*_PART` des correctifs est
+  ajouté au conteneur de sa clé (`load_part`, `cmd_hset` / `cmd_sadd`), sauté et compté au
+  condensé si la clé a expiré depuis.
+- `oxidart-legacy` (oracle) écrit ses conteneurs d'un coup sur l'état vivant : sa save
+  sous écritures n'est plus testée (trois tests retirés), seule `test_diff` l'utilise, hors
+  écriture.
+- Tests : `valart::save::tests` (Hash, Set, collisions forcées, chaînes profondes, mutations
+  entre chaque tranche sur plusieurs conteneurs, conteneur supprimé), `containers_written_
+  during_save_are_t0` (gros Hash/Set, HSET/HDEL/SADD/SREM/SPOP/RENAME/DEL/EXPIRE pendant le
+  parcours, rechargé avec condensé) ; contrôle négatif : sans vidage, les deux échouent.
+
+Reste (conteneurs) : ZSet, List, bitset gardent encore leurs images (`SaveBarrier`) ;
+GC du pool sur valart pendant la save (plus d'images : à rouvrir).

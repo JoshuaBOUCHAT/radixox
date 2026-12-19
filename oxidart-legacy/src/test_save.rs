@@ -113,52 +113,9 @@ fn random_op(art: &mut OxidArt, rng: &mut Rng) {
     }
 }
 
-#[test]
-fn save_t0_view_matches_snapshot() {
-    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-    let mut art = OxidArt::new();
-    art.set_now(1_000);
-    for round in 0..60 {
-        for _ in 0..400 {
-            random_op(&mut art, &mut rng);
-        }
-        let expect = expected(&art);
-        let mut ops = Rng(rng.next() | 1);
-        let n_ops = 1 + rng.below(8);
-        // Budget 1 : un nœud par tranche, mutations entre chaque nœud.
-        let got = save_all(&mut art, || 1, |a| {
-            for _ in 0..ops.below(n_ops) {
-                random_op(a, &mut ops);
-            }
-        });
-        assert_eq!(got.len(), expect.len(), "round {round}");
-        assert_eq!(got, expect, "round {round}");
-    }
-}
-
-#[test]
-fn save_heavy_mutation_before_traversal() {
-    // Toutes les mutations avant le premier pas : un maximum d'images.
-    let mut rng = Rng(77);
-    let mut art = OxidArt::new();
-    art.set_now(1_000);
-    for _ in 0..3_000 {
-        random_op(&mut art, &mut rng);
-    }
-    let expect = expected(&art);
-    let mut first = true;
-    let got = save_all(&mut art, || 64, |a| {
-        if std::mem::take(&mut first) {
-            for _ in 0..3_000 {
-                random_op(a, &mut rng);
-            }
-        }
-    });
-    assert_eq!(got, expect);
-    // Après la save, l'arbre vivant est cohérent et les libérations
-    // différées ont été faites.
-    let _ = expected(&art);
-}
+// Save sous écritures concurrentes : plus testée sur l'oracle depuis la save sans copie de
+// valart (2026-12-19, plus d'images T0 des nœuds valart). L'oracle ne sauve que hors
+// écriture (`test_diff`) ; la save sous écritures est testée sur oxidart (`test_save`).
 
 #[test]
 fn save_flushdb_during_save() {
@@ -177,38 +134,6 @@ fn save_flushdb_during_save() {
     });
     assert_eq!(got, expect);
     assert!(expected(&art).is_empty());
-}
-
-/// Save complète en tranches de budget aléatoire, mutations aléatoires
-/// entre les tranches ; le dump décodé doit être l'état T0, TTL compris.
-#[test]
-fn dump_roundtrip_with_tranches() {
-    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-    let mut art = OxidArt::new();
-    art.set_now(1_000);
-    for round in 0..40 {
-        for _ in 0..500 {
-            random_op(&mut art, &mut rng);
-        }
-        let expect = expected(&art);
-        let t0 = art.now;
-        let mut out = Vec::new();
-        let mut cur = art.save_start(&mut out);
-        let mut ops = Rng(rng.next() | 1);
-        let mut steps = 0;
-        while !art.save_step(&mut cur, &mut out, 1 + ops.below(64) as u32) {
-            steps += 1;
-            for _ in 0..ops.below(4) {
-                random_op(&mut art, &mut ops);
-            }
-        }
-        art.finish_save();
-        assert!(steps > 0 || expect.len() < 4, "round {round} : une seule tranche");
-        assert_eq!(parse_dump(&out).unwrap().t0, t0);
-        let got = decoded(&out);
-        assert_eq!(got.len(), expect.len(), "round {round}");
-        assert_eq!(got, expect, "round {round}");
-    }
 }
 
 /// lcp : les clés d'un même sous-arbre ne répètent pas leur préfixe.
