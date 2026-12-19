@@ -130,7 +130,8 @@ sec_kv() {
     fresh
     if [ $srv = rx ]; then rx "${RX_SAVE[@]}"; else vk 0,1 "${VK1[@]}"; fi
     kv_fill $srv
-    kv_runs "$srv 1c" 1 16 64
+    # KV_RUNS=0 : save juste après le chargement (mémoire de la save sans écritures passées)
+    [ "${KV_RUNS:-1}" = 0 ] || kv_runs "$srv 1c" 1 16 64
     sleep 12
     say "$srv mémoire après les runs (10 % de SET, tailles aléatoires) : $(anon) Mio"
     # SCAN par préfixe

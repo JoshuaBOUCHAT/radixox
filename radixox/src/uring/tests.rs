@@ -202,12 +202,11 @@ impl Fake {
                     let res = kpwrite(fd, buf, off);
                     self.completions.push(Completion::File { res: res as i32, save });
                 }
-                Op::FileRead { fd, off, save } => {
-                    let buf = self.core.pending_file_read(save);
-                    // SAFETY: fd ouvert par le cœur pendant toute l'opération.
-                    let f = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd) };
-                    let res = rustix::io::pread(f, buf, off).map_or_else(|e| -e.raw_os_error(), |n| n as i32);
-                    self.completions.push(Completion::File { res, save });
+                // Sortie du thread de fusion : attendue sur place (futex du noyau).
+                Op::FutexWait { addr, save, .. } => {
+                    // SAFETY: mot `tid` du thread de fusion, gardé par le BGSAVE jusqu'au CQE.
+                    crate::thread::join(unsafe { &*(addr as *const core::sync::atomic::AtomicU32) });
+                    self.completions.push(Completion::File { res: 0, save });
                 }
                 Op::FileSync { fd, save } => {
                     let res = kfdatasync(fd);

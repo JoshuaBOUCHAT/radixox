@@ -196,6 +196,17 @@ impl Sqe {
         Self { addr: path as u64, ..Self::new(IoringOp::Unlinkat, Target::Fd(dirfd)) }
     }
 
+    /// Attente futex (`IORING_OP_FUTEX_WAIT`, noyau ≥ 6.7) : finit quand le mot `u32` à
+    /// `addr` est réveillé, ou tout de suite (`-EAGAIN`) s'il ne vaut plus `val`. Futex
+    /// partagé (pas `FUTEX2_PRIVATE`) : réveillable par le noyau (`CLONE_CHILD_CLEARTID`).
+    pub fn futex_wait(addr: *const u32, val: u32) -> Self {
+        /// `FUTEX2_SIZE_U32`.
+        const SIZE_U32: i32 = 2;
+        /// `FUTEX_BITSET_MATCH_ANY`.
+        const MATCH_ANY: u64 = u32::MAX as u64;
+        Self { addr: addr as u64, off: val as u64, addr3: MATCH_ANY, ..Self::new(IoringOp::FutexWait, Target::Fd(SIZE_U32)) }
+    }
+
     /// Ajoute des drapeaux `IOSQE_*` ([`flags`]).
     pub fn flags(mut self, f: u8) -> Self {
         self.flags |= f;

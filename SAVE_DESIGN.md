@@ -977,6 +977,51 @@ relu en fin de dump.
   4 Kio par série, 32 séries par passe. Au-delà (correctifs > 8 Mio), passes
   intermédiaires sur le fichier des correctifs. Cas courant : correctifs ~1 % du dump.
 
+### État : save brute + thread de fusion (implémenté le 2026-12-19)
+
+Consigne de l'utilisateur : « sans se soucier de la pression mémoire » ; la mémoire de la
+save suit la mémoire utilisée, comme la réserve du GC.
+
+- **Deux fichiers bruts** (`radixox/src/exec/bgsave.rs`) : `<tmp>.main` reçoit la sortie
+  du curseur jusqu'à la queue (en-tête, section principale, `T_END`, sous-arbres détachés,
+  valeurs gardées) ; `<tmp>.cow` reçoit les correctifs au fil du parcours, puis, à partir
+  de `at_tail`, la sortie du curseur (correctifs restés en mémoire, `T_END`) et le pied.
+  **Bout à bout, la paire est exactement le format v5** : chargeur inchangé. crc par flux,
+  combiné (`crc32fast::Hasher::combine`) pour le pied. Plus de zstd dans le thread métier,
+  plus de relecture de `<tmp>.cow` (`FileOp::Read`, `Op::FileRead` retirés).
+- **Fin** : écritures → fsync de `.main` puis de `.cow` (la boucle tronque aussi les fins
+  `O_DIRECT`) → **thread de fusion** (`exec/merge.rs`) : lit les deux fichiers par
+  tampons, une seule trame zstd en flux (`ZSTD_initStaticCStream` dans l'arène, aucune
+  allocation), écrit `<tmp>` (écritures bufferisées), `fdatasync`, `fadvise(DONTNEED)` des
+  trois fichiers → la boucle attend sa sortie par **`IORING_OP_FUTEX_WAIT` sur le mot `tid`**
+  (`CLONE_CHILD_CLEARTID` : réveil par le noyau à la sortie du thread, pile comprise ; pas
+  d'eventfd) → `rename`, suppression de la paire, fsync du dossier. `LASTSAVE` au rename
+  (la reprise d'une paire après plantage pendant la fusion n'est pas faite : on garde alors
+  le dump précédent, comme une save interrompue).
+- **Helper de thread** (`radixox/src/thread.rs`) : `clone` direct en assembleur x86_64
+  (`CLONE_VM | FILES | FS | SIGHAND | THREAD | SYSVSEM | PARENT_SETTID | CHILD_CLEARTID`,
+  sans `SETTLS` : `%fs` partagé, le C n'y lit que le canari), `Mapping` (mmap anonyme
+  `NORESERVE`, page de garde), `exited` / `join` (futex). Hors x86_64 : exécution sur
+  place. Règles du code d'un tel thread : ni allocation, ni panique, ni état du métier.
+  Marche dans le binaire sans libc et dans les processus de test (glibc).
+- **Mémoire** (`merge::Plan`) : budget = `utilisée / 32` (registre des pages), entre
+  2 Mio et 32 Mio. Un tampon d'E/S = budget / 16 en puissance de deux, de 256 Kio à
+  2 Mio ; 4 tampons, pile 256 Kio, et le reste au contexte zstd : la plus grande fenêtre
+  de 2^16 à 2^24 qui tient, tables grandies d'autant (`hashLog`, `chainLog`). Niveau :
+  `RADIXOX_SAVE_ZSTD` (3 par défaut, 0 = brut). Une seule arène `mmap` : rien de résident
+  avant usage, pile et contexte seulement pendant la fusion. Le thread prend deux des
+  quatre tampons (lecture, sortie). **Non comptée par le registre des pages** (v1).
+  Mesuré : 2 Mio → fenêtre 64 Kio, arène 2,2 Mio ; 114 Mo utilisés → 512 Kio, arène
+  3,3 Mio ; plafond (≥ 1 Gio) : fenêtre 16 Mio, tampons de 2 Mio.
+- Prêt des pages de la réserve du GC retiré de la save (décision du 2026-12-18) ;
+  `pool::lend_page` reste dans le pool, inutilisé.
+- Mesure (binaire sans libc, 633k clés de 100 o, valeurs très compressibles) : 66,5 Mo
+  bruts en 117 ms, fusion 23 ms → 0,9 Mo ; rechargement identique.
+
+Reste : fusion **triée** (correctifs en séries triées, chargeur en masse seul) ; reprise
+d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
+thread, le cache de pages compte dans le cgroup) ; niveau zstd qui suit aussi le budget.
+
 ### Questions ouvertes
 
 - `COW_SERIALIZE_MAX` (16 Kio = `POOL_MAX_LEN` ?), `COW_FLUSH_MAX_BYTES`, plafond de la liste

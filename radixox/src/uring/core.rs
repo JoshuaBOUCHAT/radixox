@@ -324,8 +324,9 @@ pub enum Op {
     FileWrite { fd: i32, off: u64, save: u32 },
     /// fsync (données) du fichier de BGSAVE.
     FileSync { fd: i32, save: u32 },
-    /// Lecture des correctifs du BGSAVE `save` dans [`Core::pending_file_read`].
-    FileRead { fd: i32, off: u64, save: u32 },
+    /// Attendre que le mot `u32` à `addr` quitte `val` (futex) : sortie du thread de
+    /// fusion du BGSAVE `save`. Le mot reste à l'adresse jusqu'au CQE.
+    FutexWait { addr: usize, val: u32, save: u32 },
     /// Écrire [`Core::pending_journal_write`]`(writer)` dans le segment de l'AOF à `off`.
     /// `link` : l'op suivante (le `JournalSync` du cycle) lui est liée
     /// (`IOSQE_IO_LINK`), soumise dans la même tournée.
@@ -1707,14 +1708,6 @@ impl Core {
         }
     }
 
-    /// Tampon de la lecture en vol (`Op::FileRead`) du BGSAVE `save` : intact jusqu'au CQE.
-    pub fn pending_file_read(&mut self, save: u32) -> &mut [u8] {
-        match self.bgsave.iter_mut().chain(&mut self.bgsave_dead).find(|b| b.id == save) {
-            Some(b) => b.reading_mut(),
-            None => &mut [],
-        }
-    }
-
     /// Octets de l'écriture en vol (`Op::FileWrite`) du BGSAVE `save`.
     pub fn pending_file_write(&self, save: u32) -> &[u8] {
         self.bgsave.iter().chain(&self.bgsave_dead).find(|b| b.id == save).map_or(&[], |b| b.writing())
@@ -1752,8 +1745,8 @@ impl Core {
         let bg = self.bgsave.as_mut().unwrap();
         if bg.syncing() {
             bg.sync_done(res);
-        } else if bg.reading_in_flight() {
-            bg.read_done(res);
+        } else if bg.waiting() {
+            bg.wait_done(res);
         } else {
             bg.write_done(res);
             if let Some(op) = bg.resume_write() {
@@ -1769,7 +1762,7 @@ impl Core {
         self.ops.push(match op {
             FileOp::Write { fd, off } => Op::FileWrite { fd, off, save },
             FileOp::Sync { fd } => Op::FileSync { fd, save },
-            FileOp::Read { fd, off } => Op::FileRead { fd, off, save },
+            FileOp::Wait { addr, val } => Op::FutexWait { addr, val, save },
         });
     }
 
@@ -1790,15 +1783,16 @@ impl Core {
     /// Soumet l'écriture suivante du BGSAVE s'il y en a une ; termine-le.
     fn bgsave_next(&mut self) {
         let Some(bg) = self.bgsave.as_mut() else { return };
-        if let Some(task) = bg.take_fs() {
-            let save = bg.id;
-            self.fs_push(Lane::Save, FsOwner::Save(save), task);
-        }
-        let bg = self.bgsave.as_mut().unwrap();
         if !bg.in_flight()
             && let Some(op) = bg.next_file_op()
         {
             self.push_file_op(op);
+        }
+        // Après `next_file_op` : la fusion déjà finie y demande le renommage final.
+        let bg = self.bgsave.as_mut().unwrap();
+        if let Some(task) = bg.take_fs() {
+            let save = bg.id;
+            self.fs_push(Lane::Save, FsOwner::Save(save), task);
         }
         let bg = self.bgsave.as_mut().unwrap();
         if bg.in_flight() {

@@ -1,0 +1,561 @@
+//! Thread de fusion d'une save (SAVE_DESIGN.md, « Save brute + thread de fusion ») : le
+//! thread métier écrit deux fichiers bruts (`<tmp>.main` : en-tête et section principale,
+//! `<tmp>.cow` : correctifs et pied), ce thread les met bout à bout, puis `fdatasync`.
+//! Bout à bout, la paire est le format v5 : le chargeur ne change pas.
+//! - avec zstd : les deux dans `<tmp>`, une trame zstd (contexte statique, aucune
+//!   allocation) ;
+//! - sans zstd : `<tmp>.cow` ajouté au bout de `<tmp>.main` (`copy_file_range`), qui
+//!   devient le dump : le principal n'est pas réécrit.
+//!
+//! Le thread est épinglé sur `RADIXOX_FILE_CPUS` s'il est donné (avec les workers io-wq des
+//! écritures : hors du cœur du serveur).
+//!
+//! **Mémoire de la save** ([`Plan`]) : comme la réserve du GC, elle suit la mémoire
+//! utilisée (`utilisée / SAVE_MEM_DIV`, entre [`SAVE_MEM_MIN`] et [`SAVE_MEM_MAX`]).
+//! D'abord des tampons d'E/S ([`IO_MIN`] à [`IO_MAX`]) et la pile du thread ; le reste va à
+//! la fenêtre zstd (plus grande fenêtre et tables qui tiennent, de [`WLOG_MIN`] à
+//! [`WLOG_MAX`]). Tout est dans une seule région anonyme ([`Arena`]) : rien n'est résident
+//! avant d'être touché (la pile et le contexte zstd seulement pendant la fusion). Non
+//! comptée par le registre des pages (v1).
+
+#[allow(unused_imports)]
+use crate::prelude::*;
+
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use rustix::fd::{BorrowedFd, RawFd};
+use rustix::io::Errno;
+use zstd_safe::zstd_sys as zs;
+
+use crate::direct::BLOCK;
+use crate::thread::{self, GUARD, Mapping};
+
+/// Tampons d'écriture d'une save : un en vol, un par flux qui se remplit (principal,
+/// correctifs), un d'avance. Deux d'entre eux servent ensuite au thread (lecture, sortie).
+pub const SAVE_BUFS: usize = 4;
+/// Part de la mémoire utilisée accordée à la save (comme `GC_RESERVE_DIV`).
+pub const SAVE_MEM_DIV: u64 = 32;
+/// Plancher : tampons minimaux, pile et la plus petite fenêtre zstd.
+pub const SAVE_MEM_MIN: usize = 2 << 20;
+/// Plafond : au-delà, ni les tampons ni la fenêtre ne grandissent plus
+/// (`IO_MAX` × `SAVE_BUFS` + pile + fenêtre de 2^`WLOG_MAX` et ses tables ≈ 30 Mio).
+pub const SAVE_MEM_MAX: usize = 32 << 20;
+/// Un tampon d'E/S = budget / `IO_DIV`, en puissance de deux, borné.
+pub const IO_DIV: usize = 16;
+pub const IO_MIN: usize = 256 << 10;
+/// Au-delà, un disque ne va pas plus vite (écritures séquentielles de 2 Mio).
+pub const IO_MAX: usize = 2 << 20;
+/// Pile du thread de fusion (zstd en flux en demande peu ; à réduire après mesure).
+pub const STACK: usize = 256 << 10;
+/// Fenêtre zstd : 64 Kio au moins, 16 Mio au plus.
+pub const WLOG_MIN: u32 = 16;
+pub const WLOG_MAX: u32 = 24;
+
+/// Paramètres zstd retenus pour une save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZParams {
+    pub level: i32,
+    pub wlog: u32,
+    pub hlog: u32,
+    pub clog: u32,
+    /// Contexte statique (`ZSTD_estimateCStreamSize_usingCParams`), arrondi à la page.
+    pub ws: usize,
+}
+
+/// Paramètres de compression au niveau `level` avec une fenêtre de 2^`wlog` : les tables
+/// suivent la fenêtre (grandies d'autant quand elle dépasse celle du niveau, bornées par
+/// elle sinon).
+fn zparams(level: i32, wlog: u32) -> ZParams {
+    // SAFETY: fonction pure de libzstd (paramètres du niveau, taille de source inconnue).
+    let mut p = unsafe { zs::ZSTD_getCParams(level, 0, 0) };
+    let extra = wlog.saturating_sub(p.windowLog);
+    p.windowLog = wlog;
+    p.hashLog = (p.hashLog + extra).min(wlog);
+    p.chainLog = (p.chainLog + extra).min(wlog + 1);
+    // SAFETY: fonction pure.
+    let ws = unsafe { zs::ZSTD_estimateCStreamSize_usingCParams(p) }.next_multiple_of(GUARD);
+    ZParams { level, wlog, hlog: p.hashLog, clog: p.chainLog, ws }
+}
+
+/// Mémoire d'une save, choisie au démarrage d'après la mémoire utilisée.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Budget visé (l'arène peut le dépasser au plancher : fenêtre minimale garantie).
+    pub budget: usize,
+    /// Taille d'un tampon d'E/S (multiple de [`BLOCK`]).
+    pub io: usize,
+    /// `None` : sortie brute (`RADIXOX_SAVE_ZSTD=0`).
+    pub zstd: Option<ZParams>,
+}
+
+impl Plan {
+    pub fn new(used: u64, level: Option<i32>) -> Self {
+        let budget = ((used / SAVE_MEM_DIV) as usize).clamp(SAVE_MEM_MIN, SAVE_MEM_MAX);
+        let io = (budget / IO_DIV).next_power_of_two().clamp(IO_MIN, IO_MAX);
+        let fixed = GUARD + STACK + SAVE_BUFS * io;
+        let rest = budget.saturating_sub(fixed);
+        let zstd = level.map(|l| {
+            (WLOG_MIN..=WLOG_MAX).rev().map(|w| zparams(l, w)).find(|z| z.ws <= rest).unwrap_or_else(|| zparams(l, WLOG_MIN))
+        });
+        Self { budget, io, zstd }
+    }
+
+    /// Taille de l'arène : garde, pile, contexte zstd, tampons.
+    pub fn arena_len(&self) -> usize {
+        GUARD + STACK + self.zstd.map_or(0, |z| z.ws) + SAVE_BUFS * self.io
+    }
+}
+
+/// Région de la save : `[garde | pile | contexte zstd | tampons]`.
+pub struct Arena {
+    map: Mapping,
+    pub plan: Plan,
+}
+
+impl Arena {
+    pub fn new(plan: Plan) -> Result<Self, Errno> {
+        let map = Mapping::new(plan.arena_len())?;
+        map.guard(0, GUARD)?;
+        Ok(Self { map, plan })
+    }
+
+    fn at(&self, off: usize) -> NonNull<u8> {
+        // SAFETY: `off` dans la région (offsets calculés d'après le plan).
+        unsafe { self.map.ptr().add(off) }
+    }
+
+    fn stack_top(&self) -> NonNull<u8> {
+        self.at(GUARD + STACK)
+    }
+
+    fn ws(&self) -> (NonNull<u8>, usize) {
+        (self.at(GUARD + STACK), self.plan.zstd.map_or(0, |z| z.ws))
+    }
+
+    /// Le tampon `i` (`< SAVE_BUFS`), aligné sur la page.
+    pub fn buf(&self, i: usize) -> NonNull<u8> {
+        debug_assert!(i < SAVE_BUFS);
+        let (_, ws) = self.ws();
+        self.at(GUARD + STACK + ws + i * self.plan.io)
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+/// Ce que le thread lit, écrit et rend. À adresse fixe (boîte) tant qu'il tourne ; le
+/// thread métier ne lit les résultats qu'après sa sortie (`tid` à 0).
+#[repr(C)]
+struct Job {
+    tid: AtomicU32,
+    cancel: AtomicBool,
+    /// Fichiers bruts et leur longueur logique, dans l'ordre du flux.
+    src: [(RawFd, u64); 2],
+    out: RawFd,
+    zstd: Option<ZParams>,
+    ws: (*mut u8, usize),
+    read: *mut u8,
+    write: *mut u8,
+    io: usize,
+    /// Masque d'affinité (`cpu_set_t` de 1024 CPU), vide : inchangée.
+    cpus: [u64; 16],
+    /// Résultat : 0 ou errno.
+    err: i32,
+    out_len: u64,
+}
+
+/// Fusion en cours : attendue (bloquant) au drop si elle tourne encore.
+pub struct Merge {
+    job: Box<Job>,
+}
+
+impl Merge {
+    /// Lance le thread de fusion : `src` (principal puis correctifs) bout à bout, compressés
+    /// dans `out` ; sans zstd (plan), les correctifs ajoutés au bout du principal (`out`
+    /// ignoré). L'arène doit survivre à la fusion (la [`Merge`] est rendue avant elle).
+    pub fn spawn(arena: &Arena, src: [(RawFd, u64); 2], out: RawFd) -> Result<Self, Errno> {
+        let job = Box::new(Job {
+            tid: AtomicU32::new(0),
+            cancel: AtomicBool::new(false),
+            src,
+            out,
+            zstd: arena.plan.zstd,
+            ws: {
+                let (p, n) = arena.ws();
+                (p.as_ptr(), n)
+            },
+            read: arena.buf(0).as_ptr(),
+            write: arena.buf(1).as_ptr(),
+            io: arena.plan.io,
+            cpus: file_cpus(),
+            err: 0,
+            out_len: 0,
+        });
+        let arg = (&*job as *const Job).cast_mut().cast::<u8>();
+        // SAFETY: pile dans l'arène (garde dessous), alignée ; boîte et arène gardées jusqu'à
+        // la sortie du thread (drop de `Merge` : attente) ; `merge_main` suit les règles de
+        // `thread` (appels système et zstd statique seulement).
+        unsafe { thread::spawn(arena.stack_top(), &job.tid, merge_main, arg)? };
+        Ok(Self { job })
+    }
+
+    /// Mot `tid` : à 0 quand le thread est sorti (attente par futex dans la boucle).
+    pub fn tid(&self) -> &AtomicU32 {
+        &self.job.tid
+    }
+
+    pub fn exited(&self) -> bool {
+        thread::exited(&self.job.tid)
+    }
+
+    /// Demande l'arrêt au prochain morceau (abandon de la save).
+    pub fn cancel(&self) {
+        self.job.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Résultat, le thread sorti : octets écrits dans `out`.
+    pub fn result(&self) -> Result<u64, Errno> {
+        debug_assert!(self.exited());
+        if self.job.err != 0 { Err(Errno::from_raw_os_error(self.job.err)) } else { Ok(self.job.out_len) }
+    }
+}
+
+impl Drop for Merge {
+    fn drop(&mut self) {
+        self.cancel();
+        thread::join(&self.job.tid);
+    }
+}
+
+/// `RADIXOX_FILE_CPUS` (« 1 », « 1,7 ») en masque ; vide sans la variable.
+fn file_cpus() -> [u64; 16] {
+    let mut set = [0u64; 16];
+    if let Some(v) = radixox_lib::sys::env("RADIXOX_FILE_CPUS") {
+        for c in v.split(',').filter_map(|c| c.trim().parse::<usize>().ok()).filter(|&c| c < 1024) {
+            set[c / 64] |= 1 << (c % 64);
+        }
+    }
+    set
+}
+
+extern "C" fn merge_main(arg: *mut u8) {
+    // SAFETY: `Job` de `Merge::spawn`, vivant jusqu'à notre sortie ; le thread métier n'y
+    // touche plus (sauf `cancel`, atomique) avant.
+    let job = unsafe { &mut *arg.cast::<Job>() };
+    if job.cpus.iter().any(|&w| w != 0) {
+        // SAFETY: masque à nous, 128 octets ; pid 0 = ce thread. Échec sans conséquence.
+        let _ = unsafe { sc::syscall!(SCHED_SETAFFINITY, 0, core::mem::size_of_val(&job.cpus), job.cpus.as_ptr()) };
+    }
+    match run(job) {
+        Ok(n) => job.out_len = n,
+        Err(e) => job.err = e.raw_os_error(),
+    }
+}
+
+fn fd(raw: RawFd) -> BorrowedFd<'static> {
+    // SAFETY: descripteurs tenus par le BGSAVE jusqu'à la sortie du thread.
+    unsafe { BorrowedFd::borrow_raw(raw) }
+}
+
+fn write_all(out: RawFd, mut buf: &[u8], off: &mut u64) -> Result<(), Errno> {
+    while !buf.is_empty() {
+        let n = rustix::io::pwrite(fd(out), buf, *off)?;
+        if n == 0 {
+            return Err(Errno::IO);
+        }
+        *off += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+/// Lit `[off, off + n)` de `src` dans `buf`. Lecture arrondie au bloc : le fichier peut
+/// avoir `O_DIRECT` (posé par la boucle pour l'écrire), sa fin est tronquée à la fin
+/// logique, la lecture s'arrête là.
+fn read_exact(src: RawFd, buf: &mut [u8], off: u64, n: usize) -> Result<(), Errno> {
+    let want = n.next_multiple_of(BLOCK).min(buf.len());
+    let mut got = 0;
+    while got < n {
+        let r = rustix::io::pread(fd(src), &mut buf[got..want], off + got as u64)?;
+        if r == 0 {
+            return Err(Errno::IO);
+        }
+        got += r;
+    }
+    Ok(())
+}
+
+fn zcheck(r: usize) -> Result<usize, Errno> {
+    // SAFETY: fonction pure.
+    if unsafe { zs::ZSTD_isError(r) } != 0 { Err(Errno::IO) } else { Ok(r) }
+}
+
+/// Contexte zstd statique dans `ws`, aux paramètres du plan.
+fn zinit(z: &ZParams, ws: (*mut u8, usize)) -> Result<*mut zs::ZSTD_CCtx, Errno> {
+    // SAFETY: `ws` : région de l'arène à nous, alignée sur la page, de la taille estimée.
+    let cctx = unsafe { zs::ZSTD_initStaticCStream(ws.0.cast(), ws.1) };
+    if cctx.is_null() {
+        return Err(Errno::NOMEM);
+    }
+    for (p, v) in [
+        (zs::ZSTD_cParameter::ZSTD_c_compressionLevel, z.level),
+        (zs::ZSTD_cParameter::ZSTD_c_windowLog, z.wlog as i32),
+        (zs::ZSTD_cParameter::ZSTD_c_hashLog, z.hlog as i32),
+        (zs::ZSTD_cParameter::ZSTD_c_chainLog, z.clog as i32),
+    ] {
+        // SAFETY: contexte valide.
+        zcheck(unsafe { zs::ZSTD_CCtx_setParameter(cctx, p, v) })?;
+    }
+    Ok(cctx)
+}
+
+/// Pose ou retire `O_DIRECT` ; `false` si le système de fichiers le refuse.
+fn set_direct(raw: RawFd, on: bool) -> bool {
+    use rustix::fs::OFlags;
+    let Ok(fl) = rustix::fs::fcntl_getfl(fd(raw)) else { return false };
+    if fl.contains(OFlags::DIRECT) == on {
+        return true;
+    }
+    let fl = if on { fl | OFlags::DIRECT } else { fl - OFlags::DIRECT };
+    rustix::fs::fcntl_setfl(fd(raw), fl).is_ok()
+}
+
+/// Sortie séquentielle par un tampon aligné de l'arène. En `O_DIRECT` (hors du cache de
+/// pages, que le cgroup compte et dont la réclamation freinait l'ajout : 80 Mo/s mesurés),
+/// les écritures partent par tampons entiers ; une sortie qui commence au milieu d'un bloc
+/// relit d'abord ce bloc, la fin est complétée de zéros puis tronquée.
+struct Sink<'a> {
+    out: RawFd,
+    buf: &'a mut [u8],
+    len: usize,
+    /// Offset du fichier de `buf[0]`.
+    off: u64,
+    direct: bool,
+}
+
+impl<'a> Sink<'a> {
+    fn new(out: RawFd, buf: &'a mut [u8], start: u64) -> Result<Self, Errno> {
+        let direct = set_direct(out, true);
+        let mut s = Self { out, buf, len: 0, off: start, direct };
+        let head = (start % BLOCK as u64) as usize;
+        if direct && head > 0 {
+            s.off = start - head as u64;
+            read_exact(out, s.buf, s.off, head)?;
+            s.len = head;
+        }
+        Ok(s)
+    }
+
+    /// Place libre du tampon (sortie de zstd), à valider par [`Sink::advance`].
+    fn spare(&mut self) -> &mut [u8] {
+        &mut self.buf[self.len..]
+    }
+
+    fn advance(&mut self, n: usize) -> Result<(), Errno> {
+        self.len += n;
+        if self.len == self.buf.len() {
+            write_all(self.out, self.buf, &mut self.off)?;
+            self.len = 0;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, mut src: &[u8]) -> Result<(), Errno> {
+        while !src.is_empty() {
+            let n = src.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&src[..n]);
+            src = &src[n..];
+            self.advance(n)?;
+        }
+        Ok(())
+    }
+
+    /// Fin écrite, fichier à sa taille, `fdatasync` : la taille du fichier.
+    fn finish(mut self) -> Result<u64, Errno> {
+        let end = self.off + self.len as u64;
+        if self.len > 0 {
+            let n = if self.direct { self.len.next_multiple_of(BLOCK) } else { self.len };
+            self.buf[self.len..n].fill(0);
+            write_all(self.out, &self.buf[..n], &mut self.off)?;
+        }
+        if self.direct {
+            rustix::fs::ftruncate(fd(self.out), end)?;
+        }
+        rustix::fs::fdatasync(fd(self.out))?;
+        Ok(end)
+    }
+}
+
+/// Sans zstd : les correctifs au bout du principal, qui devient le dump.
+fn append(job: &Job, rbuf: &mut [u8], wbuf: &mut [u8]) -> Result<u64, Errno> {
+    let [(main, main_len), (cow, cow_len)] = job.src;
+    let mut sink = Sink::new(main, wbuf, main_len)?;
+    if !sink.direct {
+        // sans `O_DIRECT` : copie dans le noyau
+        let (mut off_in, mut off_out) = (0u64, main_len);
+        while off_in < cow_len {
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(Errno::CANCELED);
+            }
+            let want = ((cow_len - off_in) as usize).min(job.io);
+            match rustix::fs::copy_file_range(fd(cow), Some(&mut off_in), fd(main), Some(&mut off_out), want) {
+                Ok(0) => return Err(Errno::IO),
+                Ok(_) => {}
+                Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                    read_exact(cow, rbuf, off_in, want)?;
+                    write_all(main, &rbuf[..want], &mut off_out)?;
+                    off_in += want as u64;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        rustix::fs::fdatasync(fd(main))?;
+        return Ok(off_out);
+    }
+    let mut off = 0u64;
+    while off < cow_len {
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err(Errno::CANCELED);
+        }
+        let n = ((cow_len - off) as usize).min(job.io);
+        read_exact(cow, rbuf, off, n)?;
+        sink.put(&rbuf[..n])?;
+        off += n as u64;
+    }
+    sink.finish()
+}
+
+/// Avec zstd : les deux fichiers dans `out`, une trame.
+fn compress(job: &Job, z: &ZParams, rbuf: &mut [u8], wbuf: &mut [u8]) -> Result<u64, Errno> {
+    let cctx = zinit(z, job.ws)?;
+    let mut sink = Sink::new(job.out, wbuf, 0)?;
+    for &(src, len) in &job.src {
+        let mut off = 0u64;
+        while off < len {
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(Errno::CANCELED);
+            }
+            let n = ((len - off) as usize).min(job.io);
+            read_exact(src, rbuf, off, n)?;
+            off += n as u64;
+            let mut input = zs::ZSTD_inBuffer { src: rbuf.as_ptr().cast(), size: n, pos: 0 };
+            while input.pos < n {
+                let spare = sink.spare();
+                let mut output = zs::ZSTD_outBuffer { dst: spare.as_mut_ptr().cast(), size: spare.len(), pos: 0 };
+                // SAFETY: contexte statique valide, tampons dans l'arène.
+                zcheck(unsafe { zs::ZSTD_compressStream2(cctx, &mut output, &mut input, zs::ZSTD_EndDirective::ZSTD_e_continue) })?;
+                sink.advance(output.pos)?;
+            }
+        }
+    }
+    loop {
+        let spare = sink.spare();
+        let mut input = zs::ZSTD_inBuffer { src: core::ptr::null(), size: 0, pos: 0 };
+        let mut output = zs::ZSTD_outBuffer { dst: spare.as_mut_ptr().cast(), size: spare.len(), pos: 0 };
+        // SAFETY: comme plus haut.
+        let rem = zcheck(unsafe { zs::ZSTD_compressStream2(cctx, &mut output, &mut input, zs::ZSTD_EndDirective::ZSTD_e_end) })?;
+        sink.advance(output.pos)?;
+        if rem == 0 {
+            break;
+        }
+    }
+    sink.finish()
+}
+
+fn run(job: &Job) -> Result<u64, Errno> {
+    // SAFETY: deux tampons distincts de l'arène, `io` octets chacun, à ce thread seul tant
+    // qu'il tourne.
+    let (rbuf, wbuf) = unsafe { (core::slice::from_raw_parts_mut(job.read, job.io), core::slice::from_raw_parts_mut(job.write, job.io)) };
+    // La paire vient d'être écrite et `fsync` : son cache de pages (propre) part tout de
+    // suite, et elle est relue en `O_DIRECT` si possible (lectures alignées, `read_exact`).
+    for (raw, _) in job.src {
+        let _ = rustix::fs::fadvise(fd(raw), 0, None, rustix::fs::Advice::DontNeed);
+        set_direct(raw, true);
+    }
+    let n = match &job.zstd {
+        Some(z) => compress(job, z, rbuf, wbuf)?,
+        None => append(job, rbuf, wbuf)?,
+    };
+    for raw in [job.out, job.src[0].0, job.src[1].0] {
+        let _ = rustix::fs::fadvise(fd(raw), 0, None, rustix::fs::Advice::DontNeed);
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_grows_with_memory_then_caps() {
+        let small = Plan::new(0, Some(3));
+        assert_eq!(small.budget, SAVE_MEM_MIN);
+        assert_eq!(small.io, IO_MIN);
+        assert_eq!(small.zstd.unwrap().wlog, WLOG_MIN, "{small:?}");
+        let big = Plan::new(1 << 40, Some(3));
+        assert_eq!(big.budget, SAVE_MEM_MAX);
+        assert_eq!(big.io, IO_MAX);
+        assert_eq!(big.zstd.unwrap().wlog, WLOG_MAX, "{big:?}");
+        assert!(big.arena_len() <= SAVE_MEM_MAX, "{} > plafond", big.arena_len());
+        let mut last = 0;
+        for gib in [0u64, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
+            let p = Plan::new(gib << 20, Some(3));
+            let w = p.zstd.unwrap().wlog;
+            assert!(w >= last, "fenêtre décroissante à {gib} Mio : {p:?}");
+            last = w;
+        }
+        assert_eq!(Plan::new(1 << 30, None).zstd, None);
+    }
+
+    /// Paire écrite dans un dossier temporaire : (principal, correctifs, sortie), contenu
+    /// attendu bout à bout.
+    fn pair(name: &str) -> (std::path::PathBuf, [std::fs::File; 3], Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("radixox-merge-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main: Vec<u8> = (0..3_000_000u32).flat_map(|i| (i % 251).to_le_bytes()).take(5_000_123).collect();
+        let cow: Vec<u8> = (0..700_001u32).map(|i| (i * 7 % 256) as u8).collect();
+        std::fs::write(dir.join("m"), &main).unwrap();
+        std::fs::write(dir.join("c"), &cow).unwrap();
+        let rw = |n: &str| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(n)).unwrap();
+        let files = [rw("m"), rw("c"), rw("o")];
+        (dir, files, [main, cow].concat())
+    }
+
+    fn merge(plan: Plan, files: &[std::fs::File; 3], lens: [u64; 2]) -> u64 {
+        use std::os::fd::AsRawFd;
+        let arena = Arena::new(plan).unwrap();
+        let m = Merge::spawn(&arena, [(files[0].as_raw_fd(), lens[0]), (files[1].as_raw_fd(), lens[1])], files[2].as_raw_fd()).unwrap();
+        thread::join(m.tid());
+        m.result().unwrap()
+    }
+
+    #[test]
+    fn raw_merge_appends_patches_to_main() {
+        let (dir, files, want) = pair("raw");
+        let lens = [5_000_123, 700_001];
+        let n = merge(Plan::new(0, None), &files, lens);
+        assert_eq!(n, want.len() as u64);
+        assert_eq!(std::fs::read(dir.join("m")).unwrap(), want, "principal complété");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zstd_merge_is_one_frame_of_both_files() {
+        let (dir, files, want) = pair("zstd");
+        let lens = [5_000_123, 700_001];
+        let n = merge(Plan::new(256 << 20, Some(3)), &files, lens);
+        let out = std::fs::read(dir.join("o")).unwrap();
+        assert_eq!(out.len() as u64, n);
+        assert!(out.len() < want.len() / 4, "compressé : {} octets", out.len());
+        let mut got = vec![0u8; want.len() + 1];
+        let k = zstd_safe::decompress(&mut got[..], &out).unwrap();
+        assert_eq!(&got[..k], &want[..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

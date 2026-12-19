@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod journal;
 pub mod list;
 pub mod maxmem;
+pub mod merge;
 pub mod persist;
 mod hash;
 pub mod scan;

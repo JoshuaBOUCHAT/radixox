@@ -27,6 +27,7 @@ pub mod fs;
 mod mono;
 pub mod ring;
 pub mod server;
+pub mod thread;
 pub mod tsc;
 pub mod uring;
 
