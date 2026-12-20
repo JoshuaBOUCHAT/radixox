@@ -637,3 +637,62 @@ fn bgsave_keeps_big_container_values_overwritten_during_the_save() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static PORT_CONT: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_CONT_RELOAD: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// Conteneurs modifiés puis supprimés dans le même envoi que le BGSAVE, sous `maxmemory` :
+/// gardés dans la pile et écrits dans le flux des correctifs après leurs morceaux ; le
+/// dump rechargé est T0.
+#[test]
+fn bgsave_keeps_containers_deleted_during_the_save() {
+    use std::collections::BTreeMap;
+    let dir = std::env::temp_dir().join(format!("radixox-bgsave-cont-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    const N: usize = 5_000;
+    let mut hashes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    {
+        let _server = start_with(*PORT_CONT, &dir, &[("RADIXOX_SAVE_ZSTD", "0"), ("RADIXOX_MAXMEMORY", "64mb")]);
+        let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_CONT)).unwrap().get_connection().unwrap();
+        let mut pipe = redis::pipe();
+        for k in 0..N {
+            let key = format!("h:{k:05}");
+            let f: BTreeMap<_, _> = (0..40).map(|i| (format!("f{i:02}"), format!("v{k}-{i}"))).collect();
+            let cmd = pipe.cmd("HSET").arg(&key);
+            for (a, b) in &f {
+                cmd.arg(a).arg(b);
+            }
+            cmd.ignore();
+            hashes.insert(key, f);
+        }
+        pipe.query::<()>(&mut c).unwrap();
+        let mut pipe = redis::pipe();
+        pipe.cmd("BGSAVE").ignore();
+        for k in (0..N).rev() {
+            let key = format!("h:{k:05}");
+            pipe.cmd("HSET").arg(&key).arg("f03").arg("neuf").ignore();
+            pipe.cmd("DEL").arg(&key).ignore();
+            pipe.cmd("SET").arg(&key).arg("après").ignore();
+        }
+        pipe.query::<()>(&mut c).unwrap();
+        let path = dir.join("dump.rxd");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() || info_field(&mut c, "rdb_bgsave_in_progress") != "0" {
+            assert!(Instant::now() < deadline, "save pas finie après 30 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let heavy: u64 = info_field(&mut c, "save_cow_heavy").parse().unwrap();
+        assert!(heavy > 0, "conteneurs gardés par la pile");
+        assert_eq!(info_field(&mut c, "save_cow_big_inline"), "0", "aucun conteneur hors de la pile");
+    }
+    let _server = start_with(*PORT_CONT_RELOAD, &dir, &[]);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_CONT_RELOAD)).unwrap().get_connection().unwrap();
+    let size: usize = redis::cmd("DBSIZE").query(&mut c).unwrap();
+    assert_eq!(size, N);
+    for (k, want) in &hashes {
+        let got: BTreeMap<String, String> = redis::cmd("HGETALL").arg(k).query(&mut c).unwrap();
+        assert!(&got == want, "{k} : vue T0");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

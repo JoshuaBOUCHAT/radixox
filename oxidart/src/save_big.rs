@@ -63,6 +63,9 @@ struct Head {
 const F_EXP: u8 = 1;
 /// Ses valeurs sont des poignées (membres de ZSet, gardés par la save) : rien à rendre.
 const F_HANDLES: u8 = 2;
+/// Sa valeur est un conteneur (idx, cardinal ; gardé par sa propre barrière) : rien à
+/// rendre.
+const F_CONT: u8 = 16;
 /// Réservée par un émetteur ([`Claim`]) : plus rien ne s'y ajoute.
 const F_CLAIMED: u8 = 4;
 /// Écrite : sa place revient quand elle arrive au sommet.
@@ -88,6 +91,9 @@ pub(crate) enum Val {
     /// Poignée d'un membre de ZSet (libération différée jusqu'à la fin de la save) et la
     /// longueur de ses octets utiles.
     Handle { h: u32, len: u32 },
+    /// Conteneur T0 (racine ou en-tête, cardinal T0 des Hash/Set) : sa vue T0 est gardée
+    /// par sa propre barrière, sa libération différée jusqu'à la fin de la save.
+    Cont { idx: u32, card: u32 },
 }
 
 impl Val {
@@ -95,6 +101,8 @@ impl Val {
         match self {
             Val::Bytes(b) => b.len(),
             Val::Handle { len, .. } => *len as usize,
+            // ses octets restent comptés par son type : rien de plus tenu par la pile
+            Val::Cont { .. } => 0,
         }
     }
 }
@@ -298,9 +306,9 @@ impl BigStack {
         unsafe {
             match val {
                 Val::Bytes(b) => ptr::write_unaligned(p.cast::<SharedByte>(), b),
-                Val::Handle { h, len } => {
-                    ptr::write_unaligned(p.cast::<u32>(), h);
-                    ptr::write_unaligned(p.add(4).cast::<u32>(), len);
+                Val::Handle { h: a, len: b } | Val::Cont { idx: a, card: b } => {
+                    ptr::write_unaligned(p.cast::<u32>(), a);
+                    ptr::write_unaligned(p.add(4).cast::<u32>(), b);
                 }
             }
         }
@@ -325,9 +333,6 @@ impl BigStack {
         true
     }
 
-    fn handles(val: &Val) -> bool {
-        matches!(val, Val::Handle { .. })
-    }
 
     /// Empile la valeur `val` de `key` (clé secondaire `sec`) : ajoutée à l'entrée du
     /// sommet si elle a la même clé, le même type et la même échéance (et n'est pas
@@ -387,7 +392,12 @@ impl BigStack {
     }
 
     fn flags(exp: Option<u64>, val: &Val) -> u8 {
-        (if exp.is_some() { F_EXP } else { 0 }) | if Self::handles(val) { F_HANDLES } else { 0 }
+        (if exp.is_some() { F_EXP } else { 0 })
+            | match val {
+                Val::Bytes(_) => 0,
+                Val::Handle { .. } => F_HANDLES,
+                Val::Cont { .. } => F_CONT,
+            }
     }
 
     /// Entrée vide de `key` au sommet (la place est vérifiée).
@@ -459,8 +469,11 @@ impl BigStack {
         let (val, slen) = unsafe {
             let slen = ptr::read_unaligned(p.cast::<u32>()) as usize;
             let q = p.add(4);
+            let (a, b) = (ptr::read_unaligned(q.cast::<u32>()), ptr::read_unaligned(q.add(4).cast::<u32>()));
             let val = if h.flags & F_HANDLES != 0 {
-                Val::Handle { h: ptr::read_unaligned(q.cast::<u32>()), len: ptr::read_unaligned(q.add(4).cast::<u32>()) }
+                Val::Handle { h: a, len: b }
+            } else if h.flags & F_CONT != 0 {
+                Val::Cont { idx: a, card: b }
             } else {
                 Val::Bytes(ptr::read_unaligned(q.cast::<SharedByte>()))
             };
@@ -507,7 +520,7 @@ impl BigStack {
             let mut end = self.blocks[b].used;
             while end > 0 {
                 let h = self.head_at(b, end);
-                if h.flags & F_HANDLES == 0 {
+                if h.flags & (F_HANDLES | F_CONT) == 0 {
                     let mut at = Self::start_of(&h, end) + h.klen as usize + h.skip as usize;
                     for _ in 0..h.count {
                         let p = self.at(b, at);
@@ -563,7 +576,7 @@ mod tests {
     fn bytes(v: Val) -> SharedByte {
         match v {
             Val::Bytes(b) => b,
-            Val::Handle { .. } => panic!("poignée"),
+            _ => panic!("pas une chaîne"),
         }
     }
 

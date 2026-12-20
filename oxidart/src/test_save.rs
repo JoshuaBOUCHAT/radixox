@@ -2059,3 +2059,112 @@ fn list_blocks_with_a_big_value_go_to_the_stack_whole() {
     assert!(st.heavy >= 2, "{st:?}");
     assert_eq!(st.big_inline, 0);
 }
+
+// ─── Conteneurs entiers dans la pile (SAVE_DESIGN.md) ─────────────────────────
+
+/// Un de chaque conteneur (Hash et Set valart, grand ZSet, List sur plusieurs blocs,
+/// bitset), assez gros pour ne pas être en ligne, sous `c:{tag}{i}`.
+fn fill_containers(art: &mut OxidArt, i: usize) {
+    use crate::lcommand::End;
+    let f: Vec<_> = (0..40).map(|j| (sb(&format!("f{j}")), sb(&format!("v{i}-{j}")))).collect();
+    art.cmd_hset(format!("c:h{i}").as_bytes(), &f, None).unwrap();
+    let m: Vec<_> = (0..40).map(|j| sb(&format!("m{i}-{j}"))).collect();
+    art.cmd_sadd(format!("c:s{i}").as_bytes(), &m, Some(art.now + 1_000)).unwrap();
+    let z: Vec<_> = (0..300).map(|j| (j as f64, sb(&format!("zm{i}-{j}")))).collect();
+    art.cmd_zadd(sb(&format!("c:z{i}")), &z, None).unwrap();
+    let l: Vec<_> = (0..200).map(|j| sb(&format!("lv{i}-{j}"))).collect();
+    art.cmd_lpush(format!("c:l{i}").as_bytes(), End::Right, &l, false).unwrap();
+    for j in 0..500u32 {
+        art.cmd_setbit(format!("c:b{i}").as_bytes(), j * 3, true).unwrap();
+    }
+}
+
+/// Conteneurs supprimés pendant la save, après qu'une écriture a vidé un de leurs nœuds :
+/// leurs morceaux partent dans le flux des correctifs **avant** eux (le conteneur, gardé
+/// dans la pile, est écrit ensuite par `save_cow_move`). Le chargeur garde les morceaux
+/// jusqu'à leur clé : dump T0, condensé vérifié.
+#[test]
+fn containers_in_the_stack_written_after_their_parts() {
+    use crate::lcommand::End;
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    const N: usize = 12;
+    for i in 0..N {
+        fill_containers(&mut art, i);
+        art.set(sb(&format!("c:x{i}")), Value::from_str("s"));
+    }
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    cur.hold_tail();
+    let mut cow = Vec::new();
+    let mut piece = [0u8; 4096];
+    let mut pushed = 0;
+    for i in 0..N {
+        // un nœud de chaque conteneur vidé (morceaux), puis le conteneur supprimé
+        art.cmd_hset(format!("c:h{i}").as_bytes(), &[(sb("f1"), sb("neuf"))], None).unwrap();
+        art.cmd_srem(format!("c:s{i}").as_bytes(), &[sb(&format!("m{i}-1"))]).unwrap();
+        art.cmd_zadd(sb(&format!("c:z{i}")), &[(-1.0, sb(&format!("zm{i}-5")))], None).unwrap();
+        art.cmd_lset(format!("c:l{i}").as_bytes(), 3, sb("neuf")).unwrap();
+        art.cmd_setbit(format!("c:b{i}").as_bytes(), 3, false).unwrap();
+        art.save_absorb_parts();
+        for t in ["h", "s", "z", "l", "b"] {
+            art.del(format!("c:{t}{i}").as_bytes());
+        }
+        pushed = pushed.max(art.save_big_pending());
+        // et une nouvelle valeur pour la clé : rien de T0
+        art.cmd_lpush(format!("c:l{i}").as_bytes(), End::Left, &[sb("après")], false).unwrap();
+        loop {
+            let n = art.save_cow_move(&mut piece);
+            cow.extend_from_slice(&piece[..n]);
+            if n < piece.len() {
+                break;
+            }
+        }
+    }
+    assert!(pushed >= 5, "conteneurs gardés dans la pile ({pushed})");
+    assert_eq!(art.save_big_pending(), 0);
+    assert!(art.save.heavy.is_empty(), "plus rien pour la fin du parcours");
+    assert_eq!(art.save.stats.big_inline, 0);
+    let mut main = Vec::new();
+    while !art.save_step(&mut cur, &mut main, 64) {
+        if cur.at_tail() {
+            main.extend_from_slice(&cow);
+            cow.clear();
+            cur.release_tail();
+        }
+    }
+    let digest = cur.digest().value();
+    drop(cur);
+    art.finish_save();
+    out.extend_from_slice(&main);
+    assert_eq!(decoded(&out), expect, "vue T0");
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crate::save::format::footer(crc, digest));
+    let mut back = OxidArt::new();
+    back.set_now(art.now);
+    let st = back.load_file(&out[..]).expect("reload");
+    assert!(st.digest_checked, "condensé vérifié");
+    assert_eq!(expected(&back), expect);
+}
+
+/// Grande plage coupée d'un ZSet pas encore parcouru (ZREMRANGEBYRANK) : ses feuilles,
+/// gros membres compris, sont vidées à la fin de son écriture ; ces gros membres doivent
+/// être repris avant que sa liaison à la clé tombe.
+#[test]
+fn cut_range_big_members_kept_with_their_key() {
+    let mut art = OxidArt::new();
+    let pairs: Vec<_> = (0..2_000)
+        .map(|i| (i as f64, if i % 100 == 7 { big_bytes("cut", i) } else { sb(&format!("member:{i:05}")) }))
+        .collect();
+    art.cmd_zadd(sb("z"), &pairs, None).unwrap();
+    let expect = expected(&art);
+    let mut first = true;
+    let got = save_all(&mut art, || 64, |a| {
+        if first {
+            first = false;
+            a.cmd_zremrange(b"z", radixox_lib::cmd::ZRangeBy::Rank(10, 1_900)).unwrap();
+        }
+    });
+    assert_eq!(got, expect);
+}

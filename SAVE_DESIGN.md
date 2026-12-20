@@ -1188,10 +1188,25 @@ save suit la mémoire utilisée, comme la réserve du GC.
   Sur un stockage cloud normal, le disque suit le débit des correctifs ; l'attente est
   l'exception. Le débordement vole au plus une fenêtre de commandes au pool général,
   il laisse donc la place aux allocations des écritures.
-  - **Reste** : les conteneurs eux-mêmes (supprimés ou écrasés pendant la save) restent
-    dans `heavy` (un `Vec`, une clé allouée par conteneur), sérialisés à la fin par le
-    curseur ; les mettre dans la pile demanderait de les écrire dans le flux des
-    correctifs, morceau par morceau.
+  - **Conteneurs entiers (2026-12-20, suite)** : un conteneur T0 dont le nœud d'oxidart
+    est vidé avant le parcours (`DEL`, écrasement, écriture d'une clé voisine) n'est
+    plus noté dans `heavy` (un `Vec` qui ne descendait qu'à la fin du parcours, ~100 o
+    et une allocation de clé par conteneur, sans borne) : il est **empilé** (clé en
+    ligne, charge `Val::Cont` = idx + cardinal T0, une entrée par conteneur) et **écrit
+    en priorité dans le flux des correctifs**, par tranches de `CTR_STEP_BUDGET`
+    entrées, par le même sérialiseur que le parcours (`ValSer`, `ZSer`, `LSer`, `BSer` :
+    chacun garde son état, un conteneur côté parcours et un côté correctifs avancent
+    ensemble). Fini, ses derniers morceaux sont repris avec sa clé puis sa liaison tombe.
+    `heavy` ne sert plus que de secours (clé plus grande qu'un bloc, tas épuisé :
+    `save_cow_big_inline`), écrit à la fin du parcours comme avant.
+  - **Morceaux avant leur conteneur** : des morceaux d'un conteneur vidés avant que son
+    nœud d'oxidart le soit sont déjà dans le flux des correctifs quand le conteneur y
+    est écrit. Le chargeur (`load_dump`, `parse_dump`) **garde** un morceau dont la clé
+    n'est pas encore chargée et l'applique à l'arrivée de son enregistrement ; un
+    morceau resté sans clé à la fin reste une erreur. Le format ne change pas.
+  - **Correctif (même jour)** : à la fin de l'écriture d'un ZSet, ses plages coupées
+    sont vidées ; leurs gros membres partaient dans la liste des gros membres, reprise
+    après la chute de la liaison : perdus. Tout est repris avant (`absorb_parts`).
 
 Reste : ~~fusion triée~~ (abandonnée, voir la mesure du 2026-12-19 plus haut) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

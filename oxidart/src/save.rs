@@ -11,8 +11,8 @@
 //!   (et sa valeur propre) encore devant le parcours sont écrites tout de suite dans
 //!   les correctifs (`OxidSave::cow`), puis le bit tombe. Les grandes chaînes vont dans
 //!   la pile des grosses valeurs (`OxidSave::big`, clone dans des blocs prêtés, dépilée
-//!   en priorité par [`OxidArt::save_cow_move`]), les conteneurs dans `OxidSave::heavy`
-//!   (idx, sérialisés à la fin) ;
+//!   en priorité par [`OxidArt::save_cow_move`]), les conteneurs aussi (idx, sérialisés
+//!   par tranches dans le flux des correctifs ; `OxidSave::heavy` en secours) ;
 //! - **le parcours** lit l'arbre vivant en ordre lexicographique strict ; il écrit les
 //!   feuilles d'un nœud dont le bit est encore à 1 et baisse le bit quand il a fini
 //!   le nœud ; un nœud à 0 a déjà ses feuilles T0 dans les correctifs (ou n'existait
@@ -669,6 +669,17 @@ impl OxidSave {
             let val = unsafe { core::ptr::read(val) };
             self.stats.heavy += 1;
             self.bind(tag, &val, key, exp);
+            // SAFETY: conteneur : `idx` actif, `cont.card` pour un Hash/Set.
+            let (idx, card) = unsafe { (val.idx, if matches!(tag, Tag::Hash | Tag::Set) { val.cont.card } else { 0 }) };
+            let steals = self.big.steals();
+            let one = core::iter::once((Vec::new(), Val::Cont { idx, card }));
+            if self.big.push_entry(key, ty_of(tag), exp, crate::save_big::slot_len(0), one) {
+                self.stats.big_stolen += self.big.steals() - steals;
+                return;
+            }
+            // pas de place (clé plus grande qu'un bloc, tas épuisé) : écrit à la fin du
+            // parcours, dans le flux principal
+            self.stats.big_inline += 1;
             self.heavy.push(Heavy { key: key.to_vec(), tag, val, exp });
             return;
         }
@@ -698,14 +709,46 @@ impl OxidSave {
 /// lus en place), la fin. Les valeurs sortent de la pile une à une ([`BigStack::next`]).
 pub(crate) struct BigOut {
     claim: Claim,
-    /// Octets à écrire avant la valeur en cours : en-tête, début d'entrée, ou fin.
+    /// Clé complète (termes du condensé d'un conteneur, List).
+    key: Vec<u8>,
+    /// Octets à écrire avant la valeur en cours : en-tête, début d'entrée, fin, ou
+    /// dernière tranche d'un conteneur.
     buf: Vec<u8>,
     buf_off: usize,
     val: Option<Val>,
     val_off: usize,
+    /// Conteneur en cours de sérialisation (sa vue T0, par tranches).
+    ctr: Option<CtrOut>,
+    /// Conteneur écrit : sa liaison (`binds`) à retirer après les derniers morceaux.
+    ctr_done: Option<u64>,
     /// Fin de l'enregistrement mise dans `buf`.
     ended: bool,
     sec: Vec<u8>,
+}
+
+/// Sérialiseur d'un conteneur écrit dans le flux des correctifs (le même que celui du
+/// parcours : chacun garde son état, deux conteneurs avancent indépendamment).
+enum CtrSer {
+    Val(ValSer),
+    ZSet(ZSer),
+    List(crate::list::save::LSer),
+    Bitset(crate::bitset::save::BSer),
+}
+
+struct CtrOut {
+    ser: CtrSer,
+    /// Préfixe des termes de ses entrées (sauf List : son sérialiseur compte les siens).
+    prefix: Option<(crc32fast::Hasher, Ent)>,
+    /// Sa liaison dans `binds` (rien pour une List).
+    bind: Option<u64>,
+}
+
+/// Entrées d'un conteneur sérialisées par appel (le reste au suivant).
+const CTR_STEP_BUDGET: u32 = 256;
+
+/// Type d'enregistrement d'un conteneur entier (sa valeur dans la pile : `Val::Cont`).
+fn is_container_ty(ty: u8) -> bool {
+    matches!(ty, format::T_HASH | format::T_SET | format::T_ZSET | format::T_LIST | format::T_BITSET)
 }
 
 /// Octets d'une valeur de la pile.
@@ -715,6 +758,47 @@ fn val_bytes(v: &Val) -> &[u8] {
         // SAFETY: poignée gardée jusqu'à la fin de la save ; relue à chaque appel (le GC
         // peut déplacer son objet entre deux).
         Val::Handle { h, .. } => crate::zset::large::member(*h),
+        Val::Cont { .. } => unreachable!("conteneur : sérialisé, pas copié"),
+    }
+}
+
+impl CtrOut {
+    /// Début du conteneur `idx` de `key` : son sérialiseur, son terme de tête.
+    fn begin(ty: u8, idx: u32, card: u32, key: &[u8], exp: Option<u64>, d: &mut Digest) -> Self {
+        let pre = digest::prefix(key, ty, exp);
+        match ty {
+            format::T_HASH | format::T_SET => {
+                let set = ty == format::T_SET;
+                let mut ser = ValSer::default();
+                valart().ser_begin(idx, set, &mut ser);
+                d.add(digest::head_term(key, ty, exp, card as u64));
+                CtrOut { ser: CtrSer::Val(ser), prefix: Some((pre, if set { Ent::Set } else { Ent::Hash })), bind: Some(bind_key(NS_VAL, idx)) }
+            }
+            format::T_ZSET => {
+                d.add(digest::presence_term(key, ty, exp));
+                CtrOut { ser: CtrSer::ZSet(crate::zset::save::ser_begin(idx)), prefix: Some((pre, Ent::ZSet)), bind: Some(bind_key(NS_ZSET, idx)) }
+            }
+            format::T_BITSET => {
+                d.add(digest::presence_term(key, ty, exp));
+                CtrOut { ser: CtrSer::Bitset(crate::bitset::save::ser_begin(idx)), prefix: Some((pre, Ent::Bitset)), bind: Some(bind_key(NS_BITSET, idx)) }
+            }
+            _ => CtrOut { ser: CtrSer::List(crate::list::save::ser_begin(idx, key, exp)), prefix: None, bind: None },
+        }
+    }
+
+    /// Une tranche dans `out` (vide) : vrai quand le conteneur est fini (fin écrite).
+    fn step(&mut self, out: &mut Vec<u8>, d: &mut Digest) -> bool {
+        let mut budget = CTR_STEP_BUDGET;
+        let done = match &mut self.ser {
+            CtrSer::Val(s) => valart().ser_step(s, out, &mut budget),
+            CtrSer::ZSet(s) => s.step(out, &mut budget),
+            CtrSer::List(s) => s.step(out, &mut budget, d),
+            CtrSer::Bitset(s) => s.step(out, &mut budget),
+        };
+        if let Some((p, ent)) = &self.prefix {
+            digest_entries(d, p, out, *ent);
+        }
+        done
     }
 }
 
@@ -724,6 +808,8 @@ impl BigOut {
         let ttl = claim.exp.map(|e| e.saturating_sub(t0));
         match claim.ty {
             format::T_STRING => put_head(&mut buf, claim.ty, 0, key, ttl),
+            // conteneur entier : son sérialiseur écrit le reste, fin comprise
+            ty if is_container_ty(ty) => put_head(&mut buf, ty, 0, key, ttl),
             format::T_LIST_PART => {
                 // clé = numéro du bloc ; l'enregistrement n'a pas de clé
                 put_head(&mut buf, claim.ty, 0, b"", None);
@@ -735,7 +821,7 @@ impl BigOut {
                 put_varint(&mut buf, claim.count as u64);
             }
         }
-        BigOut { claim, buf, buf_off: 0, val: None, val_off: 0, ended: false, sec: Vec::new() }
+        BigOut { claim, key: key.to_vec(), buf, buf_off: 0, val: None, val_off: 0, ctr: None, ctr_done: None, ended: false, sec: Vec::new() }
     }
 
     /// Octets de la valeur en cours pas encore partis.
@@ -760,8 +846,9 @@ impl BigOut {
         put_varint(&mut self.buf, len as u64);
     }
 
-    /// Copie la suite dans `dst` : octets copiés.
-    fn move_to(&mut self, stack: &mut BigStack, dst: &mut [u8]) -> usize {
+    /// Copie la suite dans `dst` : octets copiés. Les termes du condensé d'un conteneur
+    /// vont dans `d`.
+    fn move_to(&mut self, stack: &mut BigStack, dst: &mut [u8], d: &mut Digest) -> usize {
         let mut n = 0;
         loop {
             if self.buf_off < self.buf.len() {
@@ -785,8 +872,18 @@ impl BigOut {
                 self.val = None;
             } else if self.ended {
                 return n;
+            } else if let Some(c) = &mut self.ctr {
+                self.buf.clear();
+                self.buf_off = 0;
+                if c.step(&mut self.buf, d) {
+                    self.ctr_done = c.bind;
+                    self.ctr = None;
+                }
             } else {
                 match stack.next(&self.claim, &mut self.sec) {
+                    Some(Val::Cont { idx, card }) => {
+                        self.ctr = Some(CtrOut::begin(self.claim.ty, idx, card, &self.key, self.claim.exp, d));
+                    }
                     Some(v) => {
                         self.put_prefix(v.len());
                         self.val = Some(v);
@@ -795,23 +892,13 @@ impl BigOut {
                     None => {
                         self.buf.clear();
                         self.buf_off = 0;
-                        if self.claim.ty != format::T_STRING {
+                        if self.claim.ty != format::T_STRING && !is_container_ty(self.claim.ty) {
                             self.buf.push(0);
                         }
                         self.ended = true;
                     }
                 }
             }
-        }
-    }
-
-    /// Tout le reste dans `out` (par morceaux de [`CowBuf::CHUNK`]).
-    fn drain_into(&mut self, stack: &mut BigStack, out: &mut Vec<u8>) {
-        while !self.done() {
-            let at = out.len();
-            out.resize(at + CowBuf::CHUNK, 0);
-            let n = self.move_to(stack, &mut out[at..]);
-            out.truncate(at + n);
         }
     }
 }
@@ -829,28 +916,29 @@ impl OxidSave {
     /// octets copiés ; finie, sa place est rendue à la pile.
     fn move_big(&mut self, dst: &mut [u8]) -> usize {
         let Some(o) = &mut self.big_out else { return 0 };
-        let n = o.move_to(&mut self.big, dst);
+        let n = o.move_to(&mut self.big, dst, &mut self.cow_digest);
         self.stats.cow_bytes += n as u64;
         if o.done() {
             let o = self.big_out.take().expect("entrée en cours");
+            if let Some(b) = o.ctr_done {
+                // conteneur écrit : ses derniers morceaux (plages coupées d'un ZSet) repris
+                // avec sa clé, puis plus rien pour lui
+                self.absorb_parts();
+                self.binds.remove(&b);
+            }
             self.big.release(o.claim);
         }
         n
     }
 
-    /// Toute la pile (l'entrée en cours d'abord) dans `out`.
+    /// Toute la pile (l'entrée en cours d'abord) dans `out`, par morceaux de
+    /// [`CowBuf::CHUNK`].
     fn drain_big(&mut self, out: &mut Vec<u8>) {
-        loop {
-            if let Some(o) = &mut self.big_out {
-                let before = out.len();
-                o.drain_into(&mut self.big, out);
-                self.stats.cow_bytes += (out.len() - before) as u64;
-                let o = self.big_out.take().expect("entrée en cours");
-                self.big.release(o.claim);
-            }
-            if !self.start_big() {
-                return;
-            }
+        while self.big_out.is_some() || self.start_big() {
+            let at = out.len();
+            out.resize(at + CowBuf::CHUNK, 0);
+            let n = self.move_big(&mut out[at..]);
+            out.truncate(at + n);
         }
     }
 
@@ -1713,7 +1801,8 @@ impl OxidArt {
                     self.save.binds.remove(&bind_key(NS_VAL, cur.ser.root()));
                 }
                 Container::ZSet => {
-                    self.save.absorb_zset_parts();
+                    // morceaux et gros membres des plages coupées, avec la clé
+                    self.save.absorb_parts();
                     let idx = cur.zser.as_ref().expect("ZSet en cours").idx();
                     self.save.binds.remove(&bind_key(NS_ZSET, idx));
                 }
@@ -2229,6 +2318,30 @@ pub fn check_footer(file: &[u8]) -> Result<&[u8], DumpError> {
     Ok(body)
 }
 
+/// Entrées d'un morceau de conteneur ajoutées à la valeur de sa clé.
+fn merge_part(into: &mut crate::value::Value, value: crate::value::Value) -> Result<(), crate::load::LoadError> {
+    match (into, value) {
+        (crate::value::Value::Hash(a), crate::value::Value::Hash(b)) => a.extend(b),
+        (crate::value::Value::Set(a), crate::value::Value::Set(b)) => a.extend(b),
+        (crate::value::Value::Bitset(a), crate::value::Value::Bitset(b)) => {
+            a.extend(b);
+            a.sort_unstable();
+            if a.windows(2).any(|w| w[0] == w[1]) {
+                return Err(DumpError("morceau de bitset : offset en double").into());
+            }
+        }
+        (crate::value::Value::ZSet(a), crate::value::Value::ZSet(b)) => {
+            for (s, m) in b.iter() {
+                if !matches!(a.add(s, m), Some(crate::zset::Added::New)) {
+                    return Err(DumpError("morceau de ZSet : membre en double").into());
+                }
+            }
+        }
+        _ => return Err(DumpError("morceau d'un autre type").into()),
+    }
+    Ok(())
+}
+
 /// Décode un dump complet (en-tête, section ZSet/List, enregistrements).
 ///
 /// Sert aux tests et aux outils ; le reload du serveur passe par
@@ -2245,6 +2358,8 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
         // v9 : List à trous et morceaux des blocs vidés
         let mut holed: Vec<(usize, Vec<crate::load::ListHole>)> = Vec::new();
         let mut list_parts = alloc::collections::BTreeMap::new();
+        // morceaux arrivés avant l'enregistrement de leur conteneur
+        let mut early: alloc::collections::BTreeMap<Vec<u8>, Vec<crate::value::Value>> = alloc::collections::BTreeMap::new();
         while !rd.done {
             while let Some(head) = rd.next_head()? {
                 let value = rd.value(head.ty)?;
@@ -2262,34 +2377,28 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
                     let index = index.get_or_insert_with(|| {
                         entries.iter().enumerate().map(|(i, e)| (e.key.clone(), i)).collect()
                     });
-                    let at = *index.get(rd.key()).ok_or(DumpError("morceau de conteneur sans sa clé"))?;
-                    match (&mut entries[at].value, value) {
-                        (crate::value::Value::Hash(a), crate::value::Value::Hash(b)) => a.extend(b),
-                        (crate::value::Value::Set(a), crate::value::Value::Set(b)) => a.extend(b),
-                        (crate::value::Value::Bitset(a), crate::value::Value::Bitset(b)) => {
-                            a.extend(b);
-                            a.sort_unstable();
-                            if a.windows(2).any(|w| w[0] == w[1]) {
-                                return Err(DumpError("morceau de bitset : offset en double").into());
-                            }
-                        }
-                        (crate::value::Value::ZSet(a), crate::value::Value::ZSet(b)) => {
-                            for (s, m) in b.iter() {
-                                if !matches!(a.add(s, m), Some(crate::zset::Added::New)) {
-                                    return Err(DumpError("morceau de ZSet : membre en double").into());
-                                }
-                            }
-                        }
-                        _ => return Err(DumpError("morceau d'un autre type").into()),
+                    match index.get(rd.key()) {
+                        Some(&at) => merge_part(&mut entries[at].value, value)?,
+                        // conteneur écrit par la pile des grosses valeurs, après ses morceaux
+                        None => early.entry(rd.key().to_vec()).or_insert_with(Vec::new).push(value),
                     }
                     continue;
                 }
                 if let Some(index) = &mut index {
                     index.insert(rd.key().to_vec(), entries.len());
                 }
+                let mut value = value;
+                if let Some(parts) = early.remove(rd.key()) {
+                    for p in parts {
+                        merge_part(&mut value, p)?;
+                    }
+                }
                 entries.push(DumpEntry { key: rd.key().to_vec(), ttl: head.ttl, value });
             }
             main.get_or_insert(entries.len());
+        }
+        if !early.is_empty() {
+            return Err(DumpError("morceau de conteneur sans sa clé").into());
         }
         for (at, holes) in holed {
             let crate::value::Value::List(vals) = &mut entries[at].value else { unreachable!("trous d'une List") };

@@ -885,6 +885,8 @@ impl OxidArt {
         // v9 : List à trous (clé, trous) et morceaux des blocs vidés, assemblés à la fin
         let mut holed: Vec<(Vec<u8>, Vec<ListHole>)> = Vec::new();
         let mut list_parts: BTreeMap<u32, VecDeque<SharedByte>> = BTreeMap::new();
+        // morceaux arrivés avant l'enregistrement de leur conteneur (pile des grosses valeurs)
+        let mut early: BTreeMap<Vec<u8>, Vec<(u8, Value)>> = BTreeMap::new();
 
         let mut kept: Vec<u8> = Vec::new();
         let mut stack = vec![Open { end: 0, val: None, childs_start: 0 }];
@@ -995,8 +997,15 @@ impl OxidArt {
                 continue;
             }
             if is_part(head.ty) {
-                // v6 : entrées T0 d'un Hash/Set dont la clé est déjà chargée
-                self.load_part(&mut rd, head.ty)?;
+                // v6 : entrées T0 d'un conteneur. Sa clé est d'habitude déjà chargée ; un
+                // conteneur écrit par la pile des grosses valeurs peut venir après ses
+                // morceaux : gardés jusqu'à son enregistrement.
+                let v = rd.value(head.ty)?;
+                if self.part_ready(rd.key(), head.ty) {
+                    self.apply_part(rd.key(), v)?;
+                } else {
+                    early.entry(rd.key().to_vec()).or_default().push((head.ty, v));
+                }
                 continue;
             }
             let val = rd.raw_value(head.ty)?;
@@ -1007,6 +1016,20 @@ impl OxidArt {
                 return Err(DumpError("clé en double").into());
             }
             stats.keys += 1;
+            if !early.is_empty()
+                && let Some(parts) = early.remove(rd.key())
+            {
+                let key = rd.key().to_vec();
+                for (ty, v) in parts {
+                    if !self.part_ready(&key, ty) {
+                        return Err(DumpError("morceau d'un autre type").into());
+                    }
+                    self.apply_part(&key, v)?;
+                }
+            }
+        }
+        if !early.is_empty() {
+            return Err(DumpError("morceau de conteneur sans sa clé").into());
         }
         // v9 : trous remplis dans l'ordre T0 (les morceaux restants sont ceux de List
         // expirées, à T0 ou depuis)
@@ -1039,18 +1062,21 @@ impl OxidArt {
     /// Morceau d'un Hash/Set (correctifs v6) : ses entrées vont dans le conteneur de la
     /// clé, chargé avant (enregistrement de tête dans la section principale ou plus haut
     /// dans les correctifs).
-    fn load_part<R: Source>(&mut self, rd: &mut DumpReader<R>, ty: u8) -> Result<(), LoadError> {
-        let key = rd.key().to_vec();
+    /// La clé du morceau de type `ty` est chargée, avec un conteneur de ce type.
+    fn part_ready(&mut self, key: &[u8], ty: u8) -> bool {
         let want = match ty {
             format::T_HASH_PART => [Tag::Hash, Tag::HashSmall],
             format::T_SET_PART => [Tag::Set, Tag::SetSmall],
             format::T_BITSET_PART => [Tag::Bitset, Tag::Bitset],
             _ => [Tag::ZSet, Tag::ZSet],
         };
-        if !self.get_ref(&key).is_some_and(|v| want.contains(&v.tag)) {
-            return Err(DumpError("morceau de conteneur sans sa clé").into());
-        }
-        match rd.value(ty)? {
+        self.get_ref(key).is_some_and(|v| want.contains(&v.tag))
+    }
+
+    /// Entrées d'un morceau (`part_ready`) ajoutées au conteneur de `key`.
+    fn apply_part(&mut self, key: &[u8], v: Value) -> Result<(), LoadError> {
+        let key = key.to_vec();
+        match v {
             Value::Hash(pairs) => {
                 if !pairs.is_empty() {
                     self.cmd_hset(&key, &pairs, None).map_err(|_| DumpError("morceau de Hash : type"))?;
