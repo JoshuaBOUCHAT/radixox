@@ -1276,6 +1276,70 @@ Garnet déborde sur disque au lieu d'évincer. Aucun ne réunit borne stricte au
 limite, trous, réserves, évictions, passes, toutes les 50 ms) pour comparer `main` et le
 GC évinceur sur les mêmes courbes.
 
+**Fait le 2026-12-20 (première version, par défaut ; `RADIXOX_BLOCK_EVICT=0` pour revenir
+à l'éviction par clés).** L'utilisateur a voulu voir d'abord si l'éviction par blocs
+suffisait, ou s'il fallait aussi un GC anticipé. Les curseurs `VALUE` / `VALUE_TTL` (étape 2)
+ne sont pas faits : les blocs désignés sont ceux des curseurs `MAIN` et `SURVIVOR`, qui
+mélangent valeurs, chemins et membres. Seules les chaînes du pool y sont évincées, le reste
+est déplacé.
+- **Pool** : `values`, un bit par bloc de valeurs ; `born`, le rang d'ouverture du bloc ;
+  `Mark::Evict(n)` désigne au plus `n` blocs de valeurs fermés, par tranche de vivants
+  (8 tranches), puis **les plus anciens d'abord** (Segcache). L'ordre par vivants seuls
+  redésignait tout de suite un bloc de survivants plein de valeurs chaudes épargnées : en
+  LRU, 412 clés chaudes sur 1 000 survivaient (`lru_keeps_hot_keys`). Les vivants
+  déplacés sont estimés à `EVICT_KEEP` (½) pour rester dans le budget du GC. Une passe
+  d'éviction ne suspend pas le GC, même si elle rend peu.
+- **Passe** (`GcPass::new_evict`, `OxidArt::gc_visit_evict`) : dans chaque nœud, les
+  chaînes des blocs marqués que la politique désigne (`Heat::cold`, TTL seulement sous
+  `volatile-*`) passent par `evict_entries` : `DEL` au journal, barrière de save,
+  normalisation. Le reste du nœud est ensuite déplacé ; valart, listes et ZSet sont déplacés
+  comme d'habitude. Une passe s'arrête d'évincer quand elle atteint son budget d'octets
+  (valeur + 64 o par clé) : sans ça, un rendement sous-estimé vidait la base. Au-delà
+  du budget de recopie (réserve du GC), elle évince aussi les chaudes. Pendant une save,
+  seulement les nœuds réglés et les valeurs que la save ne tient pas.
+- **Dimensionnement et avance** : on désigne (déficit sous la cible + réserve prête de
+  256 Kio + avance) / rendement (moyenne glissante, départ 0,3). **L'avance est
+  nécessaire** : une passe parcourt tout l'arbre (15 à 35 ms à 1 M de clés), et les
+  écritures consomment pendant ce temps à peu près ce qu'elle rend ; sans avance, chaque
+  écrivain attend la fin d'une passe. Avance = débit d'allocation des écritures
+  (`pool::written_bytes`, sans les recopies du GC, relevé toutes les 100 ms) × durée d'une
+  passe × 2, au plus 1/32 de la limite (à 1/8, sur-éviction de 25 % sous écritures). La
+  passe démarre d'autant sous la cible. Un débit estimé par « blocs rendus / intervalle
+  entre deux passes » mesurait la vitesse de l'éviction elle-même (4,4 Go/s sans aucune
+  écriture) : abandonné.
+- **Admission** : une écriture qui ne tient pas attend une passe (au plus `MEM_WAIT_MAX`)
+  au lieu d'évincer des clés. C'est aussi le cas quand elle attend des trous que le GC
+  ordinaire rendrait : ce GC n'est lancé que toutes les 100 ms et sa place est prise par
+  les passes d'éviction (p99.9 bloqué à ~90 ms avant ce correctif).
+- **Repli par clés** (`evict_round`) : `volatile-ttl` (l'échéance la plus proche d'abord,
+  les blocs ne sont pas triés par échéance) ; une passe qui n'a rien pu marquer ou rien
+  évincé (conteneurs, grandes chaînes, pas de TTL sous `volatile-*`) jusqu'au `Timer::Gc`
+  suivant (100 ms) ; compactage des nœuds en cours ; accept (`min_clients`).
+- `INFO` : `block_evict`, `evict_passes`, `evict_blocks_marked`, `evict_blocks_freed`,
+  `evict_yield`, `evict_rate_bytes`, `evict_pass_us`, `evict_lead_bytes`.
+
+**Mesuré** (`scripts/stress_evict.sh` : `allkeys-lru`, 1:1 SET:GET de 100 o, Zipf 0,99
+sur 4 × la capacité, 40 clients en pipeline 32, 12 s ; sans `maxmemory` : 3,7 M ops/s,
+p99 0,57 ms) :
+
+| Mio | save | ops/s avant → après | p99 (ms) | p99.9 (ms) | `-OOM` | infractions |
+|---|---|---|---|---|---|---|
+| 64 | non | 204 k → 2,24 M | 95,7 → 6,6 | 96,8 → 7,7 | 4 541 → 0 | 0 |
+| 64 | oui | 183 k → 1,82 M | 97,3 → 7,5 | 98,3 → 25 | 4 121 → 0 | 0 |
+| 128 | non | 83 k → 1,97 M | 102 → 15,5 | 401 → 18,8 | 2 359 → 0 | 0 |
+| 128 | oui | 107 k → 1,44 M | 99 → 17 | 204 → 79 | 2 454 → 0 | 0 |
+
+Rendement mesuré 0,7 à 1 (désignés ≈ rendus) : dans les blocs les moins vivants, presque
+tout est évinçable. Avant, l'éviction par clés laissait des trous que seul le GC rendait
+(passe de 4 ms toutes les 100 ms) : les écrivains attendaient. Il reste des attentes de
+l'ordre de la ms (p99), le temps d'un parcours entier de l'arbre par passe.
+
+**Reste** : curseurs `VALUE` / `VALUE_TTL` au parsing (étape 2) ; le parcours entier par
+passe (désigner plus de blocs par passe sur les grandes bases, à mesurer à 15 M de clés) ;
+tranches d'échéance pour `volatile-ttl` ; passes enchaînées tant que des écrivains
+attendent (proposition sans réponse ci-dessus) ; mesurer avec des valeurs de 1 Ko et à
+1 Gio.
+
 ### 10.3 Déclenchement
 
 - **Deux niveaux** : l'éviction de fond démarre à `maxmemory − réserve − marge` ; la

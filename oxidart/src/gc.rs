@@ -63,7 +63,34 @@ impl GcVisitor for Relocate {
 pub struct GcPass {
     phase: Phase,
     at: u32,
+    /// Éviction par blocs (MEMORY_ARCH.md §10.7) : `None` pour une passe ordinaire.
+    evict: Option<EvictMode>,
+    /// Octets recopiés depuis le début de la passe.
+    moved: usize,
+    /// Clés évincées depuis le dernier [`Self::take_evicted`].
+    evicted: usize,
+    /// Octets évincés depuis le début de la passe (estimation, [`EVICT_KEY_COST`]).
+    evicted_bytes: usize,
 }
+
+/// Ce qu'une passe d'éviction par blocs évince dans les blocs marqués (`Mark::Evict`) : les
+/// chaînes froides selon `heat` (à TTL seulement si `volatile`) ; le reste est déplacé. Au
+/// delà de `keep_budget` octets recopiés, toutes les chaînes des blocs marqués sont
+/// évincées, chaudes comprises : la réserve du GC ne tiendrait pas plus.
+#[derive(Clone, Copy, Debug)]
+pub struct EvictMode {
+    pub volatile: bool,
+    pub heat: crate::Heat,
+    pub keep_budget: usize,
+    /// Octets à évincer au plus (valeur + [`EVICT_KEY_COST`] par clé) : au-delà, la passe
+    /// ne fait plus que déplacer. Sans ça, un rendement sous-estimé désigne trop de blocs
+    /// et la base se vide bien sous la cible.
+    pub evict_budget: usize,
+}
+
+/// Coût estimé d'une clé évincée en plus de sa valeur (nœud, chemin), pour
+/// [`EvictMode::evict_budget`].
+pub const EVICT_KEY_COST: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -84,7 +111,21 @@ impl Default for GcPass {
 
 impl GcPass {
     pub fn new() -> Self {
-        Self { phase: Phase::Oxidart, at: 0 }
+        Self { phase: Phase::Oxidart, at: 0, evict: None, moved: 0, evicted: 0, evicted_bytes: 0 }
+    }
+
+    /// Passe d'éviction par blocs, sur les blocs marqués par `Mark::Evict`.
+    pub fn new_evict(mode: EvictMode) -> Self {
+        Self { evict: Some(mode), ..Self::new() }
+    }
+
+    pub fn is_evict(&self) -> bool {
+        self.evict.is_some()
+    }
+
+    /// Clés évincées depuis le dernier appel.
+    pub fn take_evicted(&mut self) -> usize {
+        core::mem::take(&mut self.evicted)
     }
 
     /// Une tranche : s'arrête au premier plafond atteint, `max_slots` slots visités,
@@ -93,6 +134,19 @@ impl GcPass {
     /// bloc d'un Hash en plus) ; 10 000 slots froids ont pris 1,8 ms (YCSB 1M). Vrai quand
     /// la passe est finie.
     pub fn step(&mut self, art: &mut OxidArt, max_slots: u32, max_bytes: usize, max_time: core::time::Duration) -> bool {
+        self.step_evict(art, max_slots, max_bytes, max_time, &mut |_| {})
+    }
+
+    /// [`Self::step`], et sur une passe d'éviction chaque clé évincée est rendue à `on_key`
+    /// avant d'être retirée (journal : `DEL`).
+    pub fn step_evict(
+        &mut self,
+        art: &mut OxidArt,
+        max_slots: u32,
+        max_bytes: usize,
+        max_time: core::time::Duration,
+        on_key: &mut dyn FnMut(&[u8]),
+    ) -> bool {
         /// Slots par appel aux énumérateurs : octets et temps vérifiés entre deux (64 slots
         /// froids ≈ 10 µs).
         const CHUNK: u32 = 64;
@@ -104,19 +158,24 @@ impl GcPass {
         let copy_shared = !art.save_busy();
         let mut v = Relocate { moved: 0, copy_shared };
         let mut slots = 0;
+        let mut done = false;
         while slots < max_slots && v.moved < max_bytes && (slots == 0 || t0.elapsed() < max_time) {
             let n = CHUNK.min(max_slots - slots);
             slots += n;
-            let next = match self.phase {
-                Phase::Oxidart => art.gc_visit(self.at, n, &mut v),
+            let next = match (self.phase, self.evict) {
+                (Phase::Oxidart, Some(mode)) => {
+                    let forced = self.moved + v.moved >= mode.keep_budget;
+                    art.gc_visit_evict(self.at, n, &mut v, mode, forced, on_key, &mut self.evicted, &mut self.evicted_bytes)
+                }
+                (Phase::Oxidart, None) => art.gc_visit(self.at, n, &mut v),
                 // Testé à chaque tranche, pas seulement à l'entrée : une save peut démarrer
                 // entre deux tranches, et l'image d'un nœud valart copie ses `SharedByte`
                 // bit à bit. Valart sauté jusqu'à la passe suivante.
-                Phase::Valart if valart().is_saving() => None,
-                Phase::Valart => art.gc_visit_valart(self.at, n, &mut v),
-                Phase::Lists => art.gc_visit_lists(self.at, n, &mut |sb| v.bytes(sb)),
-                Phase::ZSets => art.gc_visit_zsets(self.at, n, &mut v),
-                Phase::Handled => radixox_lib::handle::gc_step(self.at, max_bytes, &mut v.moved),
+                (Phase::Valart, _) if valart().is_saving() => None,
+                (Phase::Valart, _) => art.gc_visit_valart(self.at, n, &mut v),
+                (Phase::Lists, _) => art.gc_visit_lists(self.at, n, &mut |sb| v.bytes(sb)),
+                (Phase::ZSets, _) => art.gc_visit_zsets(self.at, n, &mut v),
+                (Phase::Handled, _) => radixox_lib::handle::gc_step(self.at, max_bytes, &mut v.moved),
             };
             if let Some(at) = next {
                 self.at = at;
@@ -128,10 +187,14 @@ impl GcPass {
                 Phase::Valart => Phase::Lists,
                 Phase::Lists => Phase::ZSets,
                 Phase::ZSets => Phase::Handled,
-                Phase::Handled => return true,
+                Phase::Handled => {
+                    done = true;
+                    break;
+                }
             };
         }
-        false
+        self.moved += v.moved;
+        done
     }
 }
 
@@ -203,6 +266,66 @@ impl OxidArt {
             node.for_each_path_mut(|p| v.path(p));
             at = i + 1;
         }
+        Some(at)
+    }
+
+    /// [`Self::gc_visit`] d'une passe d'éviction par blocs (MEMORY_ARCH.md §10.7) : dans
+    /// chaque nœud, les chaînes des blocs marqués que `mode` désigne (toutes si `forced`)
+    /// sont évincées par le chemin normal (`evict_entries` : clé au journal, barrière de
+    /// save, normalisation), puis ce qui reste du nœud est déplacé. Une normalisation qui
+    /// remonte une entrée dans un slot déjà parcouru la laisse dans son bloc, qui reste
+    /// marqué : reprise à la passe suivante. Pendant une save, comme l'évicteur par clés,
+    /// seulement les nœuds réglés et les valeurs que la save ne tient pas.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gc_visit_evict(
+        &mut self,
+        from: u32,
+        budget: u32,
+        v: &mut impl GcVisitor,
+        mode: EvictMode,
+        forced: bool,
+        on_key: &mut dyn FnMut(&[u8]),
+        evicted: &mut usize,
+        evicted_bytes: &mut usize,
+    ) -> Option<u32> {
+        let can_evict = !self.window.is_open();
+        let saving = self.is_saving();
+        let EvictMode { volatile, heat, evict_budget, .. } = mode;
+        let spent = core::cell::Cell::new(*evicted_bytes);
+        let pick = |ttl: Option<u64>, tag: Tag, val: &ValUnion| {
+            // SAFETY: `tag` est le tag actif de `val`.
+            let sb = unsafe { &*val.bytes };
+            let ok = tag == Tag::Bytes
+                && spent.get() < evict_budget
+                && (!volatile || ttl.is_some())
+                && radixox_lib::pool::is_marked(sb.as_slice().as_ptr() as usize)
+                && (!saving || unsafe { crate::save::written_in_patches(tag, val) })
+                && (forced || heat.cold(tag, val));
+            if ok {
+                spent.set(spent.get() + sb.len() + EVICT_KEY_COST);
+            }
+            ok
+        };
+        let mut at = from;
+        for _ in 0..budget {
+            let i = self.map.next_occupied(at)?;
+            at = i + 1;
+            if can_evict && spent.get() < evict_budget && self.save_settled(i) {
+                *evicted += self.evict_entries(i, &pick, &mut |k: &[u8]| on_key(k));
+            }
+            // le nœud a pu disparaître (normalisation) : le reste du slot, s'il est occupé
+            if self.map.next_occupied(i) != Some(i) {
+                continue;
+            }
+            // SAFETY: comme `gc_visit`.
+            let node = unsafe { self.map.get_unchecked_mut(i) };
+            if let Some((ptr, size)) = node.page_mut() {
+                v.page(ptr, size);
+            }
+            node.for_each_val_mut(|tag, val| visit_val(tag, val, v));
+            node.for_each_path_mut(|p| v.path(p));
+        }
+        *evicted_bytes = spent.get();
         Some(at)
     }
 

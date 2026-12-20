@@ -544,6 +544,24 @@ const MAXMEM_AGAIN: Duration = Duration::from_millis(1);
 /// Nœuds visités et clés évincées au plus par tranche (de l'ordre de 50 µs).
 const MAXMEM_SCAN: u32 = 1024;
 const MAXMEM_KEYS: usize = 256;
+/// Éviction par blocs : rendement de départ (blocs rendus nets par bloc désigné,
+/// MEMORY_ARCH.md §10.7, « 10 blocs désignés → ~3 rendus »)…
+const EVICT_YIELD_INIT: f64 = 0.3;
+/// … plancher (une passe qui ne rend rien ne fait pas désigner tout le pool)…
+const EVICT_YIELD_MIN: f64 = 0.05;
+/// … poids de la dernière passe dans la moyenne glissante.
+const EVICT_YIELD_WEIGHT: f64 = 0.25;
+/// Réserve prête : blocs libres visés en plus de la cible (décision du 2026-12-18 : 4 blocs).
+const EVICT_READY: u64 = 4 * radixox_lib::pool::BLOCK as u64;
+/// Blocs désignés au plus par passe.
+const EVICT_MAX_BLOCKS: u32 = 1024;
+/// Avance de l'éviction par blocs : ce que les écritures consomment pendant
+/// `EVICT_LEAD` passes (débit × durée d'une passe). La passe démarre d'autant sous la cible
+/// et désigne d'autant plus de blocs : sinon les écrivains attendent la fin de chaque passe.
+const EVICT_LEAD: f64 = 2.0;
+/// L'avance ne retire pas plus que `limite / EVICT_LEAD_MAX_DIV` aux données.
+const EVICT_LEAD_MAX_DIV: u64 = 32;
+
 /// Au repos : rien reçu depuis 10 ms.
 const GC_IDLE_AFTER: Duration = Duration::from_millis(10);
 /// Une tranche s'arrête au premier plafond atteint : slots visités ou octets recopiés.
@@ -605,12 +623,33 @@ struct Gc {
     max_slice_us: u64,
     /// Début de la passe en cours et compteurs à ce moment (journal).
     started: Option<(Instant, radixox_lib::pool::GcStats)>,
+    /// Éviction par blocs sous `maxmemory` (`RADIXOX_BLOCK_EVICT`, MEMORY_ARCH.md §10.7).
+    block_evict: bool,
+    /// Blocs rendus nets / blocs désignés, moyenne glissante des passes d'éviction.
+    evict_yield: f64,
+    /// Blocs désignés par la passe d'éviction en cours.
+    evict_marked: usize,
+    /// Clés évincées par la passe d'éviction en cours.
+    evict_pass_keys: u64,
+    evict_passes: u64,
+    evict_marked_total: u64,
+    evict_freed_total: u64,
+    /// Dernière passe d'éviction sans bloc de valeurs à marquer, ou sans clé à évincer :
+    /// l'éviction par clés reprend jusqu'à la suivante.
+    evict_fruitless: bool,
+    /// Débit d'allocation des écritures (o/s, moyenne glissante, `pool::written_bytes`
+    /// relevé à chaque `Timer::Gc`).
+    evict_rate: f64,
+    /// Durée d'une passe d'éviction (s, moyenne glissante).
+    evict_dur: f64,
+    /// Dernier relevé de `pool::written_bytes` et son instant.
+    written_at: Option<(u64, Instant)>,
 }
 
 impl Gc {
     fn from_env() -> Self {
         let on = |name: &str, default: bool| radixox_lib::sys::env(name).map_or(default, |v| v != "0");
-        Self { pass: None, enabled: on("RADIXOX_GC", true), log: on("RADIXOX_GC_LOG", false), max_slice_us: 0, started: None, compact: None, compact_more: None, compact_list_moved: 0, compact_list_released: 0, compact_val_moved: 0, compact_val_released: 0, compact_ztree_moved: 0, compact_ztree_released: 0, compact_zindex_moved: 0, compact_zindex_released: 0, more_fruitless: [0; 4], compact_passes: 0, compact_moved: 0, compact_released: 0, compact_max_slice_us: 0, compact_total_us: 0, trimmed_bytes: 0 }
+        Self { pass: None, enabled: on("RADIXOX_GC", true), log: on("RADIXOX_GC_LOG", false), max_slice_us: 0, started: None, compact: None, compact_more: None, compact_list_moved: 0, compact_list_released: 0, compact_val_moved: 0, compact_val_released: 0, compact_ztree_moved: 0, compact_ztree_released: 0, compact_zindex_moved: 0, compact_zindex_released: 0, more_fruitless: [0; 4], compact_passes: 0, compact_moved: 0, compact_released: 0, compact_max_slice_us: 0, compact_total_us: 0, trimmed_bytes: 0, block_evict: on("RADIXOX_BLOCK_EVICT", true), evict_yield: EVICT_YIELD_INIT, evict_marked: 0, evict_pass_keys: 0, evict_passes: 0, evict_marked_total: 0, evict_freed_total: 0, evict_fruitless: false, evict_rate: 0.0, evict_dur: 0.0, written_at: None }
     }
 }
 
@@ -1486,6 +1525,9 @@ impl Core {
                     self.accept_wait();
                 }
                 Timer::Gc => {
+                    // nouvel essai de l'éviction par blocs après une passe sans blocs
+                    self.gc.evict_fruitless = false;
+                    self.sample_write_rate();
                     self.out_check();
                     self.maxmem_step();
                     self.gc_trigger();
@@ -2638,9 +2680,18 @@ impl Core {
         if self.cfg.maxmemory_policy == Policy::NoEviction {
             return;
         }
-        let target = limit - limit / MAXMEM_TARGET_DIV;
+        let mut target = limit - limit / MAXMEM_TARGET_DIV;
+        if self.block_evict_on() {
+            target = target.saturating_sub(self.evict_lead(limit));
+        }
         if self.live_estimate() <= target {
             return;
+        }
+        if self.block_evict_on() {
+            // une passe en cours (éviction ou GC) : sa fin relance l'éviction
+            if self.gc.pass.is_some() || self.evict_trigger() {
+                return;
+            }
         }
         let journal = self.journal.as_mut().filter(|_| self.follow.is_none());
         let st = evict_round(&mut self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, MAXMEM_KEYS);
@@ -2650,6 +2701,82 @@ impl Core {
             self.maxmem_armed = true;
             self.timers.push(Reverse((self.now + MAXMEM_AGAIN, Timer::MaxMem)));
         }
+    }
+
+    /// Éviction par blocs en service : `maxmemory` avec une politique d'éviction (sauf
+    /// `volatile-ttl`), admission stricte, GC actif, et la dernière passe a trouvé de quoi
+    /// évincer.
+    pub(super) fn block_evict_on(&self) -> bool {
+        self.gc.block_evict
+            && self.gc.enabled
+            && !self.gc.evict_fruitless
+            && self.cfg.maxmemory > 0
+            && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction
+            // l'échéance la plus proche d'abord : par clés (les blocs ne sont pas triés par
+            // échéance, tranches d'échéance en v2)
+            && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::VolatileTtl
+            && crate::exec::strict()
+    }
+
+    /// Lance une passe d'éviction par blocs (MEMORY_ARCH.md §10.7) si rien ne tourne : de
+    /// quoi ramener les données sous la cible plus la réserve prête, divisé par le
+    /// rendement des passes précédentes. Vrai si une passe d'éviction tourne.
+    pub(super) fn evict_trigger(&mut self) -> bool {
+        use radixox_lib::pool;
+        if let Some(p) = &self.gc.pass {
+            return p.is_evict();
+        }
+        if !self.block_evict_on() || self.gc.compact.is_some() || self.gc.compact_more.is_some() {
+            return false;
+        }
+        let Some(limit) = self.oom_limit() else { return false };
+        let lead = self.evict_lead(limit);
+        let target = (limit - limit / MAXMEM_TARGET_DIV).saturating_sub(lead);
+        let deficit = self.live_estimate().saturating_sub(target) + EVICT_READY + lead;
+        let blocks = (deficit as f64 / (pool::BLOCK as f64 * self.gc.evict_yield)) as u32 + 1;
+        let n = pool::gc_begin(pool::Mark::Evict(blocks.clamp(1, EVICT_MAX_BLOCKS)), Instant::now());
+        if n == 0 {
+            self.gc.evict_fruitless = true;
+            return false;
+        }
+        use crate::exec::maxmem::Policy;
+        let heat = match self.cfg.maxmemory_policy {
+            Policy::AllKeysLru | Policy::VolatileLru => oxidart::Heat::Lru,
+            Policy::AllKeysLfu | Policy::VolatileLfu => oxidart::Heat::Lfu,
+            _ => oxidart::Heat::None,
+        };
+        let mode = oxidart::gc::EvictMode {
+            volatile: self.cfg.maxmemory_policy.volatile(),
+            heat,
+            keep_budget: pool::gc_budget() as usize,
+            evict_budget: deficit as usize,
+        };
+        self.gc.pass = Some(oxidart::gc::GcPass::new_evict(mode));
+        self.gc.started = Some((Instant::now(), pool::gc_stats().unwrap_or_default()));
+        self.gc.evict_marked = n;
+        if self.gc.log {
+            radixox_lib::rx_eprintln!("[evict] passe : {n} blocs désignés (rendement {:.2})", self.gc.evict_yield);
+        }
+        true
+    }
+
+    /// Relève le débit d'allocation des écritures (avance de l'éviction par blocs).
+    fn sample_write_rate(&mut self) {
+        let (w, t) = (radixox_lib::pool::written_bytes(), Instant::now());
+        if let Some((w0, t0)) = self.gc.written_at {
+            let dt = t.saturating_duration_since(t0).as_secs_f64();
+            if dt > 0.0 {
+                let rate = w.saturating_sub(w0) as f64 / dt;
+                self.gc.evict_rate += (rate - self.gc.evict_rate) * EVICT_YIELD_WEIGHT;
+            }
+        }
+        self.gc.written_at = Some((w, t));
+    }
+
+    /// Avance de l'éviction par blocs ([`EVICT_LEAD`]) : ce que les écritures consomment
+    /// pendant la durée de `EVICT_LEAD` passes.
+    fn evict_lead(&self, limit: u64) -> u64 {
+        ((self.gc.evict_rate * self.gc.evict_dur * EVICT_LEAD) as u64).min(limit / EVICT_LEAD_MAX_DIV)
     }
 
     /// `n` octets libres sous `maxmemory`, en plus de ce qui est utilisé (toujours vrai sans
@@ -2711,6 +2838,20 @@ impl Core {
             cow.pool_bytes,
             self.last_save_mem.0,
             self.last_save_mem.1,
+        );
+        // avant la ligne vide de fin de section
+        out.truncate(out.len() - 2);
+        let _ = write!(
+            out,
+            "block_evict:{}\r\nevict_passes:{}\r\nevict_blocks_marked:{}\r\nevict_blocks_freed:{}\r\nevict_yield:{:.2}\r\nevict_rate_bytes:{}\r\nevict_pass_us:{}\r\nevict_lead_bytes:{}\r\n\r\n",
+            self.block_evict_on() as u8,
+            self.gc.evict_passes,
+            self.gc.evict_marked_total,
+            self.gc.evict_freed_total,
+            self.gc.evict_yield,
+            self.gc.evict_rate as u64,
+            (self.gc.evict_dur * 1e6) as u64,
+            self.oom_limit().map_or(0, |l| self.evict_lead(l)),
         );
     }
 
@@ -3814,13 +3955,55 @@ impl Core {
         use radixox_lib::pool;
         let Some(pass) = self.gc.pass.as_mut() else { return false };
         let t0 = Instant::now();
-        let done = pass.step(&mut self.art, GC_SLICE_SLOTS, GC_SLICE_BYTES, GC_SLICE_TIME);
+        let done = if pass.is_evict() {
+            let now = self.art.now;
+            let mut journal = self.journal.as_mut().filter(|_| self.follow.is_none());
+            let mut del = Vec::new();
+            let mut on_key = |k: &[u8]| {
+                if let Some(j) = journal.as_deref_mut() {
+                    del.clear();
+                    del.extend_from_slice(b"*2\r\n$3\r\nDEL\r\n");
+                    radixox_lib::shared_frame::encode_bulk(&mut del, k);
+                    j.push(now, &del);
+                }
+            };
+            let done = pass.step_evict(&mut self.art, GC_SLICE_SLOTS, GC_SLICE_BYTES, GC_SLICE_TIME, &mut on_key);
+            let n = pass.take_evicted() as u64;
+            self.evicted_keys += n;
+            self.gc.evict_pass_keys += n;
+            done
+        } else {
+            pass.step(&mut self.art, GC_SLICE_SLOTS, GC_SLICE_BYTES, GC_SLICE_TIME)
+        };
         self.gc.max_slice_us = self.gc.max_slice_us.max(t0.elapsed().as_micros() as u64);
         if !done {
             return true;
         }
-        self.gc.pass = None;
+        let evict = self.gc.pass.take().is_some_and(|p| p.is_evict());
         let r = pool::gc_end_pass(Instant::now());
+        if evict {
+            let marked = core::mem::take(&mut self.gc.evict_marked);
+            // rien d'évinçable dans les blocs de valeurs (conteneurs, grandes chaînes, pas de
+            // TTL sous `volatile-*`) : l'éviction par clés reprend jusqu'au prochain `Timer::Gc`
+            if core::mem::take(&mut self.gc.evict_pass_keys) == 0 {
+                self.gc.evict_fruitless = true;
+            }
+            let freed = r.map_or(0, |r| r.freed_bytes / pool::BLOCK as u64);
+            let y = (freed as f64 / marked.max(1) as f64).max(EVICT_YIELD_MIN);
+            self.gc.evict_yield += (y - self.gc.evict_yield) * EVICT_YIELD_WEIGHT;
+            let dur = self.gc.started.map_or(0.0, |(t, _)| Instant::now().saturating_duration_since(t).as_secs_f64());
+            self.gc.evict_dur += (dur - self.gc.evict_dur) * EVICT_YIELD_WEIGHT;
+            self.gc.evict_passes += 1;
+            self.gc.evict_marked_total += marked as u64;
+            self.gc.evict_freed_total += freed;
+            if self.gc.log {
+                radixox_lib::rx_eprintln!("[evict] fin : {freed}/{marked} blocs rendus, {} ms", r.map_or(0, |r| r.ms));
+            }
+            self.gc.started = None;
+            // la suivante tout de suite si la cible n'est pas atteinte
+            self.maxmem_step();
+            return true;
+        }
         if self.gc.log
             && let (Some(r), Some((_, s0)), Some(s1)) = (r, self.gc.started.take(), pool::gc_stats())
         {

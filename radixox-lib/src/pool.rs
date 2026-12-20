@@ -195,7 +195,20 @@ pub enum Mark {
     Pages,
     /// Tous les blocs non vides, curseurs fermés, sans limite de réserve (tests).
     All,
+    /// Éviction par blocs (MEMORY_ARCH.md §10.7) : au plus `n` blocs de valeurs, les moins
+    /// vivants d'abord ; la passe évince les chaînes froides qu'ils tiennent et déplace le
+    /// reste. Les vivants à déplacer sont estimés à [`EVICT_KEEP`] des vivants marqués.
+    Evict(u32),
 }
+
+/// Part des vivants d'un bloc désigné que l'éviction par blocs compte déplacer (valeurs
+/// chaudes, objets jamais évincés) : borne le marquage dans le budget du GC. La passe
+/// évince tout ce qui peut l'être une fois ce budget recopié (`GcPass`).
+pub const EVICT_KEEP: f64 = 0.5;
+
+/// Tranches de vivants de l'ordre de désignation de l'éviction par blocs : dans une
+/// tranche, les blocs les plus anciens d'abord.
+const EVICT_LIVE_BUCKETS: u64 = 8;
 
 /// Fin d'une passe, pour le journal.
 #[derive(Clone, Copy, Debug)]
@@ -220,13 +233,21 @@ pub struct Pool {
     /// Fin de remplissage d'un bloc à poignée, en granules, tenue à la fermeture du curseur ;
     /// sur un bloc sans poignée : indice + 1 dans `nurseries` tant qu'il y est ouvert, sinon 0.
     fill: *mut u16,
-    maps: [(*mut u8, usize); 6],
+    /// Bloc d'un curseur de valeurs (`MAIN`, `SURVIVOR`) : candidat de l'éviction par blocs
+    /// (MEMORY_ARCH.md §10.7).
+    values: *mut u64,
+    /// Rang d'ouverture d'un bloc de valeurs (`opened` à sa prise) : l'éviction par blocs
+    /// prend les plus anciens d'abord, à vivants comparables.
+    born: *mut u32,
+    /// Blocs de valeurs ouverts depuis le démarrage.
+    opened: u32,
+    maps: [(*mut u8, usize); 8],
     /// Registre des pages (MEMORY_ARCH.md §10.4) : pages de données comptées (prises neuves
     /// ou rendues, jusqu'à leur rendu), et tables par bloc.
     charged_pages: u64,
     /// Blocs rendus un par un dans des pages comptées (somme des `gone`) : hors registre.
     gone_blocks: u64,
-    meta_pages: [crate::pages::Tranches; 5],
+    meta_pages: [crate::pages::Tranches; 7],
     pages: Vec<PageState>,
     next_page: u32,
     /// Pages actives trouées (1 à 31 blocs libres), une liste chaînée par nombre de blocs
@@ -259,6 +280,12 @@ pub struct Pool {
     pressed: bool,
     /// Pages vidées par la passe en cours (mode pages).
     evacuating: Vec<u32>,
+    /// La passe en cours est une éviction par blocs : sa fin ne suspend pas le GC, même
+    /// si elle rend peu (elle est déclenchée par la limite, pas par la fragmentation).
+    evict_pass: bool,
+    /// Octets alloués depuis le démarrage, survivants du GC compris (débit des écritures,
+    /// [`written_bytes`]).
+    allocated: u64,
     /// Fenêtres des classes, `nursery_window` blocs chacune : la classe `n` occupe
     /// `[n * nursery_window, (n + 1) * nursery_window)`.
     nurseries: Vec<Nursery>,
@@ -296,8 +323,8 @@ impl Pool {
         let virt = nb_pages as usize * PAGE;
         let nb_blocks = nb_pages as usize * BLOCKS_PER_PAGE as usize;
         let bits_len = nb_blocks.div_ceil(64) * 8;
-        let lens = [virt + PAGE, nb_blocks * 2, bits_len, bits_len, bits_len, nb_blocks * 2];
-        let mut maps = [(null_mut(), 0); 6];
+        let lens = [virt + PAGE, nb_blocks * 2, bits_len, bits_len, bits_len, nb_blocks * 2, bits_len, nb_blocks * 4];
+        let mut maps = [(null_mut(), 0); 8];
         for (i, &len) in lens.iter().enumerate() {
             let Some(p) = map(len) else {
                 for &(p, len) in &maps[..i] {
@@ -323,6 +350,9 @@ impl Pool {
             marked: maps[3].0 as *mut u64,
             handled: maps[4].0 as *mut u64,
             fill: maps[5].0 as *mut u16,
+            values: maps[6].0 as *mut u64,
+            born: maps[7].0 as *mut u32,
+            opened: 0,
             meta_pages: core::array::from_fn(|i| crate::pages::Tranches::new(maps[i + 1].0 as usize, crate::pages::PAGE)),
             maps,
             charged_pages: 0,
@@ -343,6 +373,8 @@ impl Pool {
             sync_faults: 0,
             range_full: 0,
             marked_list: Vec::new(),
+            evict_pass: false,
+            allocated: 0,
             gc: GcStats::default(),
             pass_started: None,
             freed_in_pass: 0,
@@ -442,7 +474,7 @@ impl Pool {
     fn meta_resident(&self) -> u64 {
         let blocks = self.next_page as usize * BLOCKS_PER_PAGE as usize;
         let (u16s, bits) = (blocks * 2, blocks.div_ceil(64) * 8);
-        let used = [u16s, bits, bits, bits, u16s];
+        let used = [u16s, bits, bits, bits, u16s, bits, u16s * 2];
         self.maps[1..].iter().zip(used).map(|(&(p, len), n)| crate::resident::region(p as usize, n, len)).sum()
     }
 
@@ -470,6 +502,13 @@ impl Pool {
     #[inline]
     fn live(&mut self, b: u32) -> &mut u16 {
         unsafe { &mut *self.live.add(b as usize) }
+    }
+
+    /// `b` devient un bloc de valeurs, le plus jeune.
+    fn note_value_block(&mut self, b: u32) {
+        set_bit(self.values, b, true);
+        unsafe { *self.born.add(b as usize) = self.opened };
+        self.opened = self.opened.wrapping_add(1);
     }
 
     #[inline]
@@ -686,6 +725,7 @@ impl Pool {
             let b = c.block;
             *self.live(b) += (size / 2) as u16;
             self.live_bytes += size as u64;
+            self.allocated += size as u64;
             return p as *mut u8;
         }
         self.alloc_bump_slow(k, size)
@@ -699,6 +739,9 @@ impl Pool {
         self.cursors[k] = Cursor { block: b, top: a, end: a + BLOCK };
         if k >= HANDLED {
             set_bit(self.handled, b, true);
+        }
+        if k <= SURVIVOR {
+            self.note_value_block(b);
         }
         self.alloc_in(k, size)
     }
@@ -742,6 +785,9 @@ impl Pool {
                 };
                 self.windows[k].block[i] = b;
                 self.windows[k].rest[i] = (BLOCK / 2) as u16;
+                if k <= SURVIVOR {
+                    self.note_value_block(b);
+                }
                 i
             }
         };
@@ -750,6 +796,7 @@ impl Pool {
         self.windows[k].rest[i] -= g;
         *self.live(b) += g;
         self.live_bytes += size as u64;
+        self.allocated += size as u64;
         if (self.windows[k].rest[i] as usize) * 2 < MEDIUM {
             self.close_case(k, i);
         }
@@ -955,7 +1002,7 @@ impl Pool {
     fn charge_meta(&mut self) {
         let blocks = self.next_page as usize * BLOCKS_PER_PAGE as usize;
         let (u16s, bits) = (blocks * 2, blocks.div_ceil(64) * 8);
-        for (t, n) in self.meta_pages.iter().zip([u16s, bits, bits, bits, u16s]) {
+        for (t, n) in self.meta_pages.iter().zip([u16s, bits, bits, bits, u16s, bits, u16s * 2]) {
             t.ensure(n);
         }
     }
@@ -988,6 +1035,7 @@ impl Pool {
             self.freed_in_pass += 1;
         }
         set_bit(self.handled, b, false);
+        set_bit(self.values, b, false);
         unsafe { *self.fill.add(b as usize) = 0 };
         self.held_blocks -= 1;
         let p = b / BLOCKS_PER_PAGE;
@@ -1162,6 +1210,11 @@ impl Pool {
                     groups.extend(blocks.filter(|&b| live_of(self, b) < limit).map(|b| (live_of(self, b), vec![b])));
                 }
                 Mark::All => groups.extend(blocks.map(|b| (live_of(self, b), vec![b]))),
+                Mark::Evict(_) => {
+                    let values = self.values;
+                    groups.extend(blocks.filter(|&b| bit(values, b)).map(|b| (live_of(self, b), vec![b])));
+                }
+
                 Mark::Pages => {
                     // une page avec un bloc ouvert ne peut pas se vider
                     if (p * BLOCKS_PER_PAGE..(p + 1) * BLOCKS_PER_PAGE).any(|b| self.is_open(b)) {
@@ -1174,8 +1227,20 @@ impl Pool {
                 }
             }
         }
-        groups.sort_unstable_by_key(|g| g.0);
-        for (live, bs) in groups {
+        if let Mark::Evict(_) = mark {
+            // par tranche de vivants, puis les plus anciens d'abord (Segcache) : une valeur
+            // chaude épargnée et déplacée attend un tour de la mémoire avant d'être revue
+            let age = |b: u32| self.opened.wrapping_sub(unsafe { *self.born.add(b as usize) });
+            groups.sort_unstable_by_key(|g| (g.0 * EVICT_LIVE_BUCKETS / BLOCK as u64, core::cmp::Reverse(age(g.1[0]))));
+        } else {
+            groups.sort_unstable_by_key(|g| g.0);
+        }
+        let (max_groups, keep) = match mark {
+            Mark::Evict(n) => (n as usize, EVICT_KEEP),
+            _ => (usize::MAX, 1.0),
+        };
+        for (live, bs) in groups.into_iter().take(max_groups) {
+            let live = (live as f64 * keep) as u64;
             if sum + live > budget {
                 break;
             }
@@ -1195,10 +1260,14 @@ impl Pool {
                 self.marked_list.push((b, 0));
             }
         }
+        let evict = matches!(mark, Mark::Evict(_));
         if self.marked_list.is_empty() {
-            self.suspended_until = Some(now + WEAK_PAUSE);
+            if !evict {
+                self.suspended_until = Some(now + WEAK_PAUSE);
+            }
             return 0;
         }
+        self.evict_pass = evict;
         self.gc.running = true;
         self.pressed = false;
         self.freed_in_pass = 0;
@@ -1225,7 +1294,8 @@ impl Pool {
         });
         self.end_evacuation();
         let freed = self.freed_in_pass * BLOCK as u64;
-        if freed < WEAK_PASS {
+        let evict = core::mem::take(&mut self.evict_pass);
+        if freed < WEAK_PASS && !evict {
             self.suspended_until = Some(now + WEAK_PAUSE);
         }
         let ms = self.pass_started.take().map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64);
@@ -1606,6 +1676,23 @@ pub fn gc_can_recover(need: u64) -> bool {
 pub fn gc_recoverable_bytes() -> u64 {
     let f = fragment_free_bytes();
     if f >= WEAK_PASS { f } else { 0 }
+}
+
+/// Octets qu'une passe peut recopier (réserve du GC moins les pages prêtées) : budget des
+/// valeurs gardées d'une éviction par blocs. 0 sans pool.
+pub fn gc_budget() -> u64 {
+    global().map_or(0, |p| p.gc_budget())
+}
+
+/// Octets alloués par le programme depuis le démarrage, sans les recopies du GC : le
+/// débit des écritures, dont l'éviction par blocs tient son avance. 0 sans pool.
+pub fn written_bytes() -> u64 {
+    global().map_or(0, |p| p.allocated.saturating_sub(p.gc.evacuated_bytes))
+}
+
+/// Une passe du GC est en cours (marquage fait, fin non vue).
+pub fn gc_running() -> bool {
+    global().is_some_and(|p| p.gc.running)
 }
 
 /// Pages vides gardées pour les évacuations du GC ([`Pool::reserve`]) : résidentes, jamais

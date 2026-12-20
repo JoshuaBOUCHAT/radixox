@@ -113,6 +113,11 @@ struct MemBudget {
     /// Correctifs de la save en cours que le disque rendra (`BgSave::draining`).
     save_draining: u64,
     now: Instant,
+    /// Éviction par blocs en service (`Core::block_evict_on`) : une écriture qui ne tient
+    /// pas attend une passe au lieu d'évincer des clés (MEMORY_ARCH.md §10.7).
+    block_evict: bool,
+    /// Une écriture attend : passe d'éviction à lancer après la fenêtre.
+    want_evict: bool,
 }
 
 impl MemBudget {
@@ -176,10 +181,12 @@ impl Core {
     pub(super) fn exec_window(&mut self, picked: &[Slot], width: usize) -> usize {
         let mut plans: Fixed<Plan> = Fixed::new();
         let mut outcome = Outcome::new();
+        let want_evict;
         {
             let gate = self.window_gate();
             let save_draining = self.bgsave.as_ref().map_or(0, |b| b.draining(&self.art));
-            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, save_draining, now: self.now });
+            let block_evict = self.block_evict_on();
+            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, save_draining, now: self.now, block_evict, want_evict: false });
             let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, .. } =
                 self;
             // Les frames ne bougent plus une fois découpées : l'AMAC garde des pointeurs
@@ -202,6 +209,10 @@ impl Core {
                 mem,
             };
             exec.run(&mut frames, &gate, &mut outcome);
+            want_evict = exec.mem.as_ref().is_some_and(|m| m.want_evict);
+        }
+        if want_evict {
+            self.evict_trigger();
         }
         if outcome.mem_wait {
             self.arm_mem_wait();
@@ -841,6 +852,9 @@ impl Exec<'_> {
             // de même pour les correctifs de la save que le disque va rendre (évincer
             // viderait des nœuds : plus de correctifs encore)
             o.mem_wait_since.get_or_insert(mem.now);
+            // éviction par blocs : la passe d'éviction occupe la place du GC ordinaire et
+            // reprend aussi les trous (blocs les moins vivants d'abord)
+            mem.want_evict |= mem.block_evict;
             return Admit::Wait;
         }
         // Plancher : données vivantes estimées (comme `live_estimate`) au-dessus de ¾ de la
@@ -855,7 +869,16 @@ impl Exec<'_> {
         // pendant le parcours d'une save, une écriture qui attend déjà n'évince plus à chaque
         // réveil (une tranche de 64 clés par milliseconde : la base se vidait)
         let walk_wait = self.art.save_walking() && self.outs[slot as usize].mem_wait_since.is_some();
-        if !fits && !walk_wait && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
+        if !fits && mem.block_evict && over_floor(self.art) {
+            // éviction par blocs : une passe rend des blocs entiers, l'écriture l'attend
+            // (au plus `MEM_WAIT_MAX`) au lieu d'évincer des clés qui ne laissent que des trous
+            mem.want_evict = true;
+            let o = &mut self.outs[slot as usize];
+            if o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX) {
+                o.mem_wait_since.get_or_insert(mem.now);
+                return Admit::Wait;
+            }
+        } else if !fits && !walk_wait && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && over_floor(self.art) {
             // Une petite tranche tout de suite, puis la même vérification stricte : ce
             // qu'elle libère dans des blocs entamés ne compte qu'après le GC.
             let journal = self.journal.as_mut().filter(|_| !gate.read_only);
