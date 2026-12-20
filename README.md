@@ -596,6 +596,7 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_CLIENT_OUTPUT_LIMIT_MB` | `1024` | disconnect a client with more pending output |
 | `RADIXOX_INPUT_BUDGET_MB` / `RADIXOX_OUTPUT_BUDGET_MB` | `1024` (10 % of `maxmemory` each when set) | global buffer budgets, enforced with backpressure |
 | `RADIXOX_GC` | `1` | compaction of the memory pool and node slab |
+| `RADIXOX_RECYCLE_CAP` | `4096` | freed value slots kept per size class for reuse without splitting (anti-churn); `0` disables |
 
 The remaining tuning knobs (`RADIXOX_AMAC`, `RADIXOX_PREFETCH`, `RADIXOX_BATCH_CMDS`,
 `RADIXOX_RING_BUFS`, `RADIXOX_SCAN_*`, `RADIXOX_AOF_*`, `RADIXOX_REPL_*_LAG_MB`, …) are

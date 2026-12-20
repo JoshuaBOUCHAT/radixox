@@ -653,7 +653,7 @@ struct Gc {
 impl Gc {
     fn from_env() -> Self {
         let on = |name: &str, default: bool| radixox_lib::sys::env(name).map_or(default, |v| v != "0");
-        Self { pass: None, enabled: on("RADIXOX_GC", true), log: on("RADIXOX_GC_LOG", false), max_slice_us: 0, started: None, compact: None, compact_more: None, compact_list_moved: 0, compact_list_released: 0, compact_val_moved: 0, compact_val_released: 0, compact_ztree_moved: 0, compact_ztree_released: 0, compact_zindex_moved: 0, compact_zindex_released: 0, more_fruitless: [0; 4], compact_passes: 0, compact_moved: 0, compact_released: 0, compact_max_slice_us: 0, compact_total_us: 0, trimmed_bytes: 0, block_evict: on("RADIXOX_BLOCK_EVICT", true), evict_yield: EVICT_YIELD_INIT, evict_marked: 0, evict_pass_keys: 0, cpu_us: 0, evict_passes: 0, evict_marked_total: 0, evict_freed_total: 0, evict_fruitless: false, evict_rate: 0.0, evict_dur: 0.0, written_at: None }
+        Self { pass: None, enabled: on("RADIXOX_GC", true), log: on("RADIXOX_GC_LOG", false), max_slice_us: 0, started: None, compact: None, compact_more: None, compact_list_moved: 0, compact_list_released: 0, compact_val_moved: 0, compact_val_released: 0, compact_ztree_moved: 0, compact_ztree_released: 0, compact_zindex_moved: 0, compact_zindex_released: 0, more_fruitless: [0; 4], compact_passes: 0, compact_moved: 0, compact_released: 0, compact_max_slice_us: 0, compact_total_us: 0, trimmed_bytes: 0, block_evict: on("RADIXOX_BLOCK_EVICT", false), evict_yield: EVICT_YIELD_INIT, evict_marked: 0, evict_pass_keys: 0, cpu_us: 0, evict_passes: 0, evict_marked_total: 0, evict_freed_total: 0, evict_fruitless: false, evict_rate: 0.0, evict_dur: 0.0, written_at: None }
     }
 }
 
@@ -1538,6 +1538,7 @@ impl Core {
                     // nouvel essai de l'éviction par blocs après une passe sans blocs
                     self.gc.evict_fruitless = false;
                     self.sample_write_rate();
+                    radixox_lib::pool::recycle_sweep();
                     self.out_check();
                     self.maxmem_step();
                     self.gc_trigger();
@@ -3897,7 +3898,7 @@ impl Core {
 
     /// Timer : démarre une passe si le pool la demande (fragmentation, réserve), sinon un
     /// compactage de la slab des nœuds si ses trous dépassent le seuil.
-    fn gc_trigger(&mut self) {
+    pub(super) fn gc_trigger(&mut self) {
         use radixox_lib::pool;
         // Rognage de la fin des HiSlab : rien ne bouge, indépendant du GC ; pas pendant
         // un compactage (sa fin rend elle-même la fin de sa slab).
@@ -4047,6 +4048,11 @@ impl Core {
                 r.unmarked,
                 r.ms
             );
+        }
+        // réemploi : des écritures attendent le GC, la passe suivante tout de suite
+        if self.mem_wait_armed && !self.block_evict_on() && radixox_lib::pool::recycle_on() {
+            radixox_lib::pool::gc_press();
+            self.gc_trigger();
         }
         true
     }

@@ -233,6 +233,12 @@ impl Core {
         if want_evict {
             self.evict_trigger();
         }
+        // réemploi : une écriture attend le GC (trous hors de la table), la passe tout de
+        // suite plutôt qu'au relevé suivant
+        if outcome.mem_wait && !self.block_evict_on() && radixox_lib::pool::recycle_on() && self.gc.pass.is_none() {
+            radixox_lib::pool::gc_press();
+            self.gc_trigger();
+        }
         if outcome.mem_wait {
             self.arm_mem_wait();
         }
@@ -848,7 +854,13 @@ impl Exec<'_> {
         let Some(mem) = &mut self.mem else {
             return Admit::Yes;
         };
-        let cost = write_cost(cmd, raw_len) + zset_store_cost(self.art, cmd);
+        // la valeur d'un SET est déjà allouée (au découpage) : déjà au registre, ou servie par
+        // la table de réemploi sans page ; le coût ne la compte pas une seconde fois
+        let vslot = match cmd {
+            Cmd::Set { val, .. } => val.pool_slot().map_or(0, |(_, s)| s),
+            _ => 0,
+        };
+        let cost = (write_cost(cmd, raw_len) + zset_store_cost(self.art, cmd)).saturating_sub(vslot as u64).max(WRITE_COST_MIN);
         let need = |mem: &MemBudget| (radixox_lib::pages::charged() + mem.admitted + cost).saturating_sub(mem.limit + mem.reusable);
         if need(mem) > 0 {
             // admission sur le registre brut (garantie stricte, MEMORY_ARCH.md §10.6) : les
@@ -856,6 +868,31 @@ impl Exec<'_> {
             radixox_lib::pool::release_for(need(mem));
         }
         let mut fits = need(mem) == 0;
+        // Réemploi (MEMORY_ARCH.md §10.8) : évincer par clés (au hasard de la politique)
+        // remplit la table de réemploi, dont l'admission compte les octets ; l'écriture est
+        // admise tout de suite au lieu d'attendre le GC. [`EVICT_FIRST_ROUNDS`] tranches au
+        // plus ; rien d'évinçable : l'écriture attend le GC (lancé après la fenêtre).
+        if !fits
+            && !mem.block_evict
+            && radixox_lib::pool::recycle_on()
+            && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction
+            && !self.art.save_walking()
+        {
+            for _ in 0..EVICT_FIRST_ROUNDS {
+                let j = self.journal.as_mut().filter(|_| !gate.read_only);
+                let st = evict_round(self.art, j, self.cfg.maxmemory_policy, EVICT_FIRST_SCAN, EVICT_FIRST_KEYS);
+                *self.evicted_keys += st.evicted as u64;
+                mem.reusable = admission_reusable();
+                radixox_lib::pool::release_for(need(mem));
+                if need(mem) == 0 {
+                    fits = true;
+                    break;
+                }
+                if st.evicted == 0 && st.lap_done {
+                    break;
+                }
+            }
+        }
         // Pendant une save aussi : sans images, une clé écrasée ou évincée rend sa mémoire
         // tout de suite (ses octets T0 partent dans les correctifs, vidés sur disque). Du
         // temps des images COW, ni attente ni éviction ne rendaient rien (écritures à 200 ms
@@ -937,7 +974,7 @@ impl Exec<'_> {
 /// (rendues avant toute charge au-delà du plafond) et pages vides de la réserve du GC
 /// (déjà retirées de la limite, `Core::oom_limit`).
 pub(super) fn admission_reusable() -> u64 {
-    radixox_lib::large::dirty_bytes() + radixox_lib::pool::reserve_held_bytes()
+    radixox_lib::large::dirty_bytes() + radixox_lib::pool::reserve_held_bytes() + radixox_lib::pool::recyclable_bytes()
 }
 
 /// Issue de l'admission `maxmemory` d'une écriture.
@@ -951,6 +988,15 @@ enum Admit {
 /// Plancher de l'éviction à l'admission : rien n'est évincé sous `limite / EVICT_FLOOR_DIV`
 /// de données vivantes (garde-fou ; l'attente du GC évite déjà de vider la base).
 const EVICT_FLOOR_DIV: u64 = 4;
+
+/// Éviction à l'admission avec réemploi : tranches de [`EVICT_FIRST_KEYS`] clés, au plus
+/// [`EVICT_FIRST_ROUNDS`] par écriture.
+const EVICT_FIRST_ROUNDS: usize = 8;
+const EVICT_FIRST_KEYS: usize = 32;
+/// Nœuds visités par tranche.
+const EVICT_FIRST_SCAN: u32 = 64;
+/// Coût d'admission minimal d'une écriture (nœud, chemin de clé).
+const WRITE_COST_MIN: u64 = 128;
 
 /// Attente du GC au plus, puis `-OOM` (MEMORY_ARCH.md §10.6).
 pub(super) const MEM_WAIT_MAX: Duration = Duration::from_millis(200);

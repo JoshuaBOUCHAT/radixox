@@ -1276,8 +1276,8 @@ Garnet déborde sur disque au lieu d'évincer. Aucun ne réunit borne stricte au
 limite, trous, réserves, évictions, passes, toutes les 50 ms) pour comparer `main` et le
 GC évinceur sur les mêmes courbes.
 
-**Fait le 2026-12-20 (première version, par défaut ; `RADIXOX_BLOCK_EVICT=0` pour revenir
-à l'éviction par clés).** L'utilisateur a voulu voir d'abord si l'éviction par blocs
+**Fait le 2026-12-20 (première version ; plus le défaut depuis le 2026-12-21, remplacée par
+le réemploi sans découpe du §10.8, `RADIXOX_BLOCK_EVICT=1` pour la retrouver).** L'utilisateur a voulu voir d'abord si l'éviction par blocs
 suffisait, ou s'il fallait aussi un GC anticipé. Les curseurs `VALUE` / `VALUE_TTL` (étape 2)
 ne sont pas faits : les blocs désignés sont ceux des curseurs `MAIN` et `SURVIVOR`, qui
 mélangent valeurs, chemins et membres. Seules les chaînes du pool y sont évincées, le reste
@@ -1385,6 +1385,75 @@ passe (désigner plus de blocs par passe sur les grandes bases, à mesurer à 15
 tranches d'échéance pour `volatile-ttl` ; passes enchaînées tant que des écrivains
 attendent (proposition sans réponse ci-dessus) ; mesurer avec des valeurs de 1 Ko et à
 1 Gio.
+
+### 10.8 Réemploi des emplacements, sans découpe (fait le 2026-12-21)
+
+**Le problème : un effet de cliquet sous churn.** Avec des tailles variables, un écrasement
+tombe rarement dans la même taille. Un emplacement libéré ne pouvait resservir qu'à une
+valeur plus petite ; la découpe laissait un reste (~66 o dans le banc mélangé, tailles
+espacées de 67 o) que personne ne demande ; rien ne faisait regrandir un emplacement. Les
+emplacements rapetissaient donc sans fin, les trous grossissaient, et seul le GC les
+reprenait en recopiant les voisins (~1 Go recopié par run de 8 s). L'éviction par blocs
+(§10.7) ne faisait que déplacer ce coût : passes de 55 ms enchaînées, p99.9 de 20 ms.
+
+**Mécanisme** (`radixox-lib/src/pool.rs`, `shared_byte.rs`) :
+- **Table de réemploi** : les emplacements libérés d'un bloc fermé, tenu et non marqué y
+  sont rangés par classe TLSF : exacte par 2 o sous 64 o, puis 8 sous-classes par
+  puissance de 2 (12,5 %) ; 120 classes, masque `u128` des classes non vides. Entrée de
+  16 o (décalage, granules, génération du bloc) ; anneau par classe, au plus 4 096
+  entrées (`RADIXOX_RECYCLE_CAP`, 0 coupe le réemploi). La table est rangée par profondeur
+  dans une `mmap` de 7,5 Mio virtuels, comptée au registre au fil de l'écriture : ~1 Mio
+  sous churn.
+- **Validation paresseuse** : `block_gen` (un `u32` par bloc) avance à chaque rendu de bloc ;
+  une entrée dont le bloc a changé de génération ou est marqué par le GC est jetée
+  (balayage au relevé, au `Timer::Gc` et au début d'une passe).
+- **Une valeur prend un emplacement entier**, sans découpe, dans sa classe ou au plus
+  `KEEP_CLASS_SPAN = 2` classes au-dessus (`Pool::alloc_value`), sinon le bump. Les
+  allocations qui ne savent pas noter leur emplacement (chemins de clé…) gardent la
+  découpe (`alloc_short`), le reste retournant à la table.
+- **La taille de l'emplacement voyage avec la valeur, sans octet de plus** : si
+  l'emplacement est plus grand que `slot(len)`, le mot de longueur vaut `CLASSED (0x4000) |
+  len` et la taille de l'emplacement (`u16`) suit les données, dans la marge (≥ 2 o).
+  Longueur 0 jamais marquée (le mot `0x4000` seul est la longueur nue 16 Kio). À la
+  libération, l'emplacement **retourne entier dans sa classe d'origine** : jamais
+  rétrogradé, au pire occupé un temps par une valeur un peu plus petite. Le GC recopie à
+  la taille exacte et efface la marque.
+- **Écrasement sur place** (`overwrite_from`) : gardé si la nouvelle taille tient dans
+  l'emplacement à moins de 2 classes (une valeur peut regrandir jusqu'à sa capacité) ;
+  sinon nouvel objet et retour de l'emplacement entier. Sans cette borne, une valeur de
+  16 Kio réécrite en 8 o gardait 16 Kio (560 000 clés au lieu de 946 000).
+- **Admission `maxmemory`** : les octets de la table comptent comme réutilisables ;
+  l'emplacement déjà alloué de la valeur d'un `SET` (au découpage) est déduit du coût
+  (plancher 128 o) ; si l'écriture ne tient pas, éviction par clés à l'admission (au
+  hasard de la politique, au plus 8 tranches de 32 clés) avant d'attendre, et une passe du
+  GC est lancée tout de suite si des écritures attendent.
+
+**Mesures** (1 Gio, 95 % de 8 à 1 013 o et 5 % de 1,1 à 16 Kio, Zipf 0,99, GET:SET 1:1,
+40 connexions, pipeline 32, 8 s) :
+
+| | ops/s | p99 | p99.9 | p99.99 | Clés | Succès GET | RSS |
+|---|---|---|---|---|---|---|---|
+| Éviction par blocs (§10.7) | 0,96 M | 9,6 ms | 20 ms | – | 753 000 | – | – |
+| Table avec découpe | 1,48 M | 2,4 ms | 3,4 ms | 4,5 ms | 671 000 | 79,2 % | 990 Mo |
+| **Sans découpe (défaut)** | **1,55 M** | **2,2 ms** | **3,0 ms** | **3,9 ms** | **946 000** | **80,9 %** | 945 Mo |
+| Valkey 9.2.1, 850 Mio | 1,28 M | 3,4 ms | 5,3 ms | 7 ms | 873 000 | 80,9 % | 934 Mo |
+
+Sans découpe, l'écart tenu/vivant tombe de 113 à 12 Mo et les emplacements jetés (classe
+pleine) de 3,4 M à quelques centaines. **Sans `maxmemory`**, même charge sur ~1 Go
+vivant : sans réemploi, pool tenu 1,98 Go et RSS 3,6 Go ; avec, 1,05 Go et 1,2 Go, et
+1,94 M ops/s, p99.9 1,3 ms (contre 1,88 M, 2,1 ms). Le réemploi sert donc partout.
+
+**Essayé et écarté** (mêmes conditions) : éviction exacte par « dette » de classe (les
+tailles que le bump a dû servir ; 77,6 % de succès, p99.99 8,7 ms) ; deux passes qui
+n'évincent que pour des classes vides puis non pleines (biais vers les grosses valeurs) ;
+restes jetés au lieu de rangés (422 000 clés) ; table comptée vivante pour que le GC ne
+voie pas ses emplacements (sans effet) ; plafond de 256 entrées par classe (784 000 clés).
+À nombre de clés égal, le taux de succès est celui de Valkey : l'algorithme d'éviction
+n'était pas en cause, seulement la densité.
+
+**Reste** : le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ; mesurer
+à 256 et 512 Mio ; blocs par classe de taille pour les petites valeurs (supprime la
+perte interne de l'arrondi, à mesurer sur un banc de petites valeurs).
 
 ### 10.3 Déclenchement
 

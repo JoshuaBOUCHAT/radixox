@@ -30,6 +30,11 @@ impl SharedByte {
     const SHORT_HEADER: usize = 4;
     const LONG_HEADER: usize = 6;
     const EXTERNAL: u16 = 0x8000;
+    /// Forme courte dans un emplacement plus grand que sa longueur (réemploi sans découpe,
+    /// MEMORY_ARCH.md §10.8) : mot de longueur `CLASSED | len` (`len < CLASSED`, donc le mot
+    /// dépasse `CLASSED`, ce qu'une longueur nue de 16 Kio n'atteint pas) ; la taille de
+    /// l'emplacement (`u16`) suit les données, à `en-tête + slot(len)`.
+    const CLASSED: u16 = 0x4000;
     /// G : au-delà, toute valeur est externe.
     pub const POOL_MAX_LEN: usize = 16 * 1024;
     /// 2³¹ − 1 : `len_hi` porte 16 bits, `len_lo` 15.
@@ -59,13 +64,19 @@ impl SharedByte {
     unsafe fn alloc(len: usize, external: bool) -> Self {
         assert!(len <= Self::MAX_LEN);
         unsafe {
-            let short = if external || len > Self::POOL_MAX_LEN {
-                core::ptr::null_mut()
+            let (short, got) = if external || len > Self::POOL_MAX_LEN {
+                (core::ptr::null_mut(), 0)
             } else {
-                crate::pool::short_alloc(Self::slot(len))
+                crate::pool::short_alloc_value(Self::slot(len), Self::classable(len))
             };
             let data = if !short.is_null() {
-                (short as *mut u16).write(len as u16);
+                let exact = Self::slot(len);
+                if got > exact {
+                    (short as *mut u16).write(Self::CLASSED | len as u16);
+                    (short.add(exact) as *mut u16).write_unaligned(got as u16);
+                } else {
+                    (short as *mut u16).write(len as u16);
+                }
                 short.add(Self::SHORT_HEADER)
             } else {
                 // Forme longue : demandée, trop grande, ou pool plein (repli).
@@ -125,15 +136,27 @@ impl SharedByte {
         if self.rc() != 1 || self.is_external() || src.len() > Self::POOL_MAX_LEN {
             return false;
         }
-        let (old, new) = (Self::slot(self.len()), Self::slot(src.len()));
+        let (old, new) = (self.slot_size(), Self::slot(src.len()));
         if new > old {
+            return false;
+        }
+        let keep = crate::pool::recycle_on();
+        if keep && !crate::pool::keep_class_fits(new, old) {
+            // trop d'écart : nouvelle valeur ailleurs, l'emplacement retourne entier à sa classe
             return false;
         }
         unsafe {
             core::ptr::copy(src.as_ptr(), self.ptr.as_ptr(), src.len());
-            (self.ptr.as_ptr() as *mut u16).sub(2).write(src.len() as u16);
-            if new < old {
-                crate::pool::short_shrink(self.ptr.as_ptr().sub(Self::SHORT_HEADER), old, new);
+            let base = self.ptr.as_ptr().sub(Self::SHORT_HEADER);
+            if new < old && keep && Self::classable(src.len()) {
+                // l'emplacement garde sa taille (sa classe) : pas de reste
+                (base as *mut u16).write(Self::CLASSED | src.len() as u16);
+                (base.add(new) as *mut u16).write_unaligned(old as u16);
+            } else {
+                (base as *mut u16).write(src.len() as u16);
+                if new < old {
+                    crate::pool::short_shrink(base, old, new);
+                }
             }
         }
         true
@@ -172,6 +195,8 @@ impl SharedByte {
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(base, new, size);
+                // recopié à sa taille exacte : plus de marque d'emplacement plus grand
+                (new as *mut u16).write(self.len() as u16);
                 let moved = Self { ptr: NonNull::new_unchecked(new.add(Self::SHORT_HEADER)) };
                 // L'octet rc recopié peut valoir n > 1, ou désigner une case de la table de
                 // débordement : la copie n'a qu'un détenteur, l'arbre. `lfu` suit.
@@ -197,7 +222,7 @@ impl SharedByte {
     /// (forme longue, ou forme courte dans la libc). Vérificateur du GC.
     pub fn pool_slot(&self) -> Option<(usize, usize)> {
         (crate::pool::ENABLED && !self.is_external())
-            .then(|| (self.header_ptr() as usize, Self::slot(self.len())))
+            .then(|| (self.header_ptr() as usize, self.slot_size()))
     }
 
     #[inline]
@@ -214,10 +239,30 @@ impl SharedByte {
     pub fn len(&self) -> usize {
         let lo = self.len_lo();
         if lo & Self::EXTERNAL == 0 {
-            lo as usize
+            if lo > Self::CLASSED { (lo & !Self::CLASSED) as usize } else { lo as usize }
         } else {
             let hi = unsafe { (self.ptr.as_ptr() as *const u16).sub(3).read() };
             ((hi as usize) << 15) | (lo & 0x7FFF) as usize
+        }
+    }
+
+    /// Longueur marquable `CLASSED | len` : non nulle (le mot `CLASSED` seul est la
+    /// longueur nue 16 Kio) et sous `CLASSED`.
+    #[inline]
+    fn classable(len: usize) -> bool {
+        len != 0 && len < Self::CLASSED as usize
+    }
+
+    /// Taille de l'emplacement d'une forme courte : la sienne, ou celle notée après les
+    /// données s'il est plus grand (réemploi sans découpe).
+    #[inline]
+    fn slot_size(&self) -> usize {
+        let lo = self.len_lo();
+        let exact = Self::slot(self.len());
+        if lo & Self::EXTERNAL == 0 && lo > Self::CLASSED {
+            unsafe { (self.header_ptr().add(exact) as *const u16).read_unaligned() as usize }
+        } else {
+            exact
         }
     }
 
@@ -337,7 +382,7 @@ impl SharedByte {
                 let size = Self::LONG_HEADER + self.len();
                 external::free(self.ptr.as_ptr().sub(Self::LONG_HEADER), size);
             } else {
-                crate::pool::short_free(self.ptr.as_ptr().sub(Self::SHORT_HEADER), Self::slot(self.len()));
+                crate::pool::short_free(self.ptr.as_ptr().sub(Self::SHORT_HEADER), self.slot_size());
             }
         }
     }
@@ -552,6 +597,35 @@ mod tests {
     #[allow(unused_imports)]
     use crate::prelude::*;
     use super::*;
+
+    /// Réemploi sans découpe (MEMORY_ARCH.md §10.8) : une valeur un peu plus petite reprend
+    /// l'emplacement entier d'une valeur libérée, le marque, et le rend entier.
+    #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
+    #[test]
+    fn freed_slot_is_reused_whole_and_keeps_its_class() {
+        // assez de valeurs pour fermer leur premier bloc (seuls les blocs fermés alimentent
+        // la table) ; 3000 et 2900 o : même classe de réemploi
+        let vals: Vec<SharedByte> = (0..512).map(|i| SharedByte::from_slice(vec![i as u8; 3000])).collect();
+        let (addr, slot) = vals[0].pool_slot().unwrap();
+        assert_eq!(slot, SharedByte::slot(3000));
+        let mut vals = vals.into_iter();
+        drop(vals.next());
+        let small = SharedByte::from_slice([7u8; 2900]);
+        assert_eq!(small.pool_slot(), Some((addr, slot)), "emplacement repris entier");
+        assert_eq!(small.len(), 2900);
+        assert!(small.iter().all(|&b| b == 7));
+        // écrasé sur place plus court (même classe) : il garde l'emplacement
+        let mut small = small;
+        assert!(small.overwrite_from(&[9u8; 2800]));
+        assert_eq!((small.len(), small.pool_slot()), (2800, Some((addr, slot))));
+        // libéré : l'emplacement entier retourne à la table, une valeur de 3000 o le reprend
+        drop(small);
+        let again = SharedByte::from_slice([1u8; 3000]);
+        assert_eq!(again.pool_slot(), Some((addr, slot)));
+        assert_eq!(again.len(), 3000);
+        // longueur nulle : jamais marquée (le mot `CLASSED` seul serait la longueur 16 Kio)
+        assert_eq!(SharedByte::from_slice([]).len(), 0);
+    }
 
     #[test]
     fn to_uppercase_shared_releases_old_rc() {

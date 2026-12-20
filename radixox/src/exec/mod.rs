@@ -735,6 +735,13 @@ pub fn info_memory(out: &mut String, gc_enabled: bool, gc_running: bool, gc_max_
             st.sync_faults,
             st.range_full,
         );
+        let r = radixox_lib::pool::recycle_stats().unwrap_or_default();
+        let _ = write!(
+            out,
+            "recycle_hits:{}\r\nrecycle_misses:{}\r\nrecycle_pushed:{}\r\nrecycle_full:{}\r\nrecycle_stale:{}\r\n\
+             recycle_lost_bytes:{}\r\nrecycle_entries:{}\r\nrecycle_bytes:{}\r\n",
+            r.hits, r.misses, r.pushed, r.full, r.stale, r.lost_bytes, r.entries, r.bytes,
+        );
         let g = radixox_lib::pool::gc_stats().unwrap_or_default();
         let _ = write!(
             out,

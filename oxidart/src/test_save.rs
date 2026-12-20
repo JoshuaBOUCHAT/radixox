@@ -1038,18 +1038,26 @@ fn overwrite_in_place_strings() {
         let (p, _) = str_ptr(&mut art, k);
         art.set(sb(k), Value::String(sb(&"b".repeat(100))));
         assert_eq!(str_ptr(&mut art, k), (p, b"b".repeat(100)), "{k} : même taille, en place");
-        art.set(sb(k), Value::String(sb(&"c".repeat(40))));
-        assert_eq!(str_ptr(&mut art, k), (p, b"c".repeat(40)), "{k} : plus court, en place");
-        // 4 + 39 et 4 + 40 octets : même nombre de granules (2 o).
-        art.set(sb(k), Value::String(sb(&"d".repeat(39))));
-        assert_eq!(str_ptr(&mut art, k), (p, b"d".repeat(39)), "{k} : même nombre de granules");
-        // La capacité est celle de la valeur courante (39 → 44 o) : 41 octets réallouent.
-        art.set(sb(k), Value::String(sb(&"d".repeat(41))));
+        // Plus court, à moins de 2 classes de réemploi : en place, l'emplacement garde sa
+        // taille (104 o, MEMORY_ARCH.md §10.8)…
+        art.set(sb(k), Value::String(sb(&"c".repeat(90))));
+        assert_eq!(str_ptr(&mut art, k), (p, b"c".repeat(90)), "{k} : plus court, en place");
+        // … donc la valeur peut y regrandir jusqu'à sa capacité.
+        art.set(sb(k), Value::String(sb(&"d".repeat(100))));
+        assert_eq!(str_ptr(&mut art, k), (p, b"d".repeat(100)), "{k} : regrandit dans son emplacement");
+        // 4 + 101 → 106 o : au-delà de l'emplacement, nouvel objet.
+        art.set(sb(k), Value::String(sb(&"d".repeat(101))));
         let (p2, _) = str_ptr(&mut art, k);
         assert_ne!(p2, p, "{k} : un granule de plus");
         let p = p2;
-        art.set(sb(k), Value::String(sb(&"d".repeat(41))));
+        art.set(sb(k), Value::String(sb(&"d".repeat(101))));
         assert_eq!(str_ptr(&mut art, k).0, p);
+        // Beaucoup plus court (plus de 2 classes) : nouvel objet, l'emplacement retourne
+        // entier à sa classe au lieu d'être rétrogradé.
+        art.set(sb(k), Value::String(sb(&"c".repeat(40))));
+        let (q, v) = str_ptr(&mut art, k);
+        assert!(q != p && v == b"c".repeat(40), "{k} : beaucoup plus court, nouvel objet");
+        let p = q;
         art.set(sb(k), Value::String(sb(&"e".repeat(200))));
         let (q, v) = str_ptr(&mut art, k);
         assert!(q != p && v == b"e".repeat(200), "{k} : plus long, nouvel objet");

@@ -120,6 +120,68 @@ struct Window {
 
 const NO_WINDOW: Window = Window { block: [NONE; WINDOW], rest: [0; WINDOW] };
 
+// ─── Réemploi des emplacements libérés (anti-churn, MEMORY_ARCH.md §10.8) ─────────
+
+/// Classes de taille du réemploi, à deux niveaux comme TLSF : sous [`RECYCLE_EXACT`]
+/// octets, une classe par granule (2 o) ; au-delà, la puissance de 2 puis
+/// [`RECYCLE_SUB_BITS`] bits de plus, soit au plus 12,5 % d'écart dans une classe.
+const RECYCLE_SUB_BITS: u32 = 3;
+const RECYCLE_EXACT: usize = 64;
+const RECYCLE_EXACT_CLASSES: usize = RECYCLE_EXACT / 2;
+/// Plus grand emplacement d'un bloc : `BLOCK` (bit de poids fort 16).
+const RECYCLE_CLASSES: usize =
+    RECYCLE_EXACT_CLASSES + ((BLOCK_SHIFT as usize + 1 - RECYCLE_EXACT.trailing_zeros() as usize) << RECYCLE_SUB_BITS);
+const _: () = assert!(RECYCLE_CLASSES <= 128, "masque u128");
+/// Entrées au plus par classe (table virtuelle : `RECYCLE_CLASSES × RECYCLE_CAP_MAX`
+/// entrées de [`RECYCLE_ENTRY`] octets, 7,5 Mio) ; le plafond servi se règle par
+/// `RADIXOX_RECYCLE_CAP` (0 : pas de réemploi). Rangées par profondeur
+/// (`i × RECYCLE_CLASSES + c`) : la table n'est écrite, donc comptée au registre, que
+/// jusqu'à la profondeur atteinte (~1 Mio mesuré sous churn, §10.8).
+const RECYCLE_CAP_MAX: usize = 4096;
+const RECYCLE_CAP: usize = RECYCLE_CAP_MAX;
+/// Entrées regardées par classe (les plus récentes) avant la suivante.
+const RECYCLE_SCAN: usize = 16;
+/// Plus petit emplacement réemployable : en-tête court (4 o) + 1 octet, arrondi.
+const RECYCLE_MIN: usize = 6;
+/// Valeur (`SharedByte`) : classes au-dessus de la sienne où elle peut prendre un
+/// emplacement entier, sans découpe (12,5 % d'écart par classe, donc ≤ ~37 % de perte
+/// interne au pire, rendue au retour de l'emplacement dans sa classe).
+const KEEP_CLASS_SPAN: usize = 2;
+/// Entrée : `décalage << 16 | granules` (`u64`), puis la génération du bloc (`u32`).
+const RECYCLE_ENTRY: usize = 16;
+const RECYCLE_BYTES: usize = RECYCLE_CLASSES * RECYCLE_CAP_MAX * RECYCLE_ENTRY;
+
+/// Classe de réemploi d'un emplacement de `size` octets (pair, ≤ [`BLOCK`]).
+#[inline]
+fn recycle_class(size: usize) -> usize {
+    if size < RECYCLE_EXACT {
+        return size / 2;
+    }
+    let fl = usize::BITS - 1 - size.leading_zeros();
+    let sl = (size >> (fl - RECYCLE_SUB_BITS)) & ((1 << RECYCLE_SUB_BITS) - 1);
+    RECYCLE_EXACT_CLASSES + (((fl - RECYCLE_EXACT.trailing_zeros()) as usize) << RECYCLE_SUB_BITS) + sl
+}
+
+/// Compteurs du réemploi (`INFO`).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RecycleStats {
+    /// Allocations servies par la table.
+    pub hits: u64,
+    /// Allocations servies par le bump alors que la table était active.
+    pub misses: u64,
+    /// Emplacements mis dans la table (libérations et restes).
+    pub pushed: u64,
+    /// Emplacements laissés en trou, classe pleine.
+    pub full: u64,
+    /// Entrées périmées jetées (bloc rendu ou marqué entre-temps).
+    pub stale: u64,
+    /// Octets des restes trop petits pour la table, perdus en trous.
+    pub lost_bytes: u64,
+    /// Entrées et octets en attente (périmées comprises jusqu'au balayage).
+    pub entries: u64,
+    pub bytes: u64,
+}
+
 /// Classes de la nurserie (pages des nœuds sans en-tête, MEMORY_ARCH.md §17.2 ter).
 const NURSERY_SIZES: [usize; 5] = [16, 32, 64, 96, 128];
 
@@ -241,13 +303,13 @@ pub struct Pool {
     born: *mut u32,
     /// Blocs de valeurs ouverts depuis le démarrage.
     opened: u32,
-    maps: [(*mut u8, usize); 8],
+    maps: [(*mut u8, usize); 10],
     /// Registre des pages (MEMORY_ARCH.md §10.4) : pages de données comptées (prises neuves
     /// ou rendues, jusqu'à leur rendu), et tables par bloc.
     charged_pages: u64,
     /// Blocs rendus un par un dans des pages comptées (somme des `gone`) : hors registre.
     gone_blocks: u64,
-    meta_pages: [crate::pages::Tranches; 7],
+    meta_pages: [crate::pages::Tranches; 9],
     pages: Vec<PageState>,
     next_page: u32,
     /// Pages actives trouées (1 à 31 blocs libres), une liste chaînée par nombre de blocs
@@ -298,6 +360,21 @@ pub struct Pool {
     nursery_on: bool,
     /// [`no_huge_pages`] : rendre des blocs un par un libère vraiment.
     no_thp: bool,
+    /// Génération d'un bloc, `u32` par bloc : +1 à chaque rendu. Une entrée de la table de
+    /// réemploi n'est valable que si la génération de son bloc n'a pas changé.
+    block_gen: *mut u32,
+    /// Table de réemploi ([`RECYCLE_ENTRY`], par profondeur).
+    recycle: *mut u8,
+    recycle_len: [u16; RECYCLE_CLASSES],
+    /// Anneau par classe : position physique de l'entrée la plus ancienne. Une classe
+    /// pleine jette la plus ancienne pour garder la nouvelle (les restes inutiles vieillissent
+    /// et sortent au lieu de boucher la classe).
+    recycle_start: [u16; RECYCLE_CLASSES],
+    /// Bit `c` : la classe `c` a au moins une entrée.
+    recycle_mask: u128,
+    /// Entrées au plus par classe (0 : pas de réemploi).
+    recycle_cap: usize,
+    recycle_stats: RecycleStats,
 }
 
 /// `mmap` anonyme `MAP_NORESERVE` : rien n'est engagé avant d'être touché.
@@ -323,8 +400,8 @@ impl Pool {
         let virt = nb_pages as usize * PAGE;
         let nb_blocks = nb_pages as usize * BLOCKS_PER_PAGE as usize;
         let bits_len = nb_blocks.div_ceil(64) * 8;
-        let lens = [virt + PAGE, nb_blocks * 2, bits_len, bits_len, bits_len, nb_blocks * 2, bits_len, nb_blocks * 4];
-        let mut maps = [(null_mut(), 0); 8];
+        let lens = [virt + PAGE, nb_blocks * 2, bits_len, bits_len, bits_len, nb_blocks * 2, bits_len, nb_blocks * 4, nb_blocks * 4, RECYCLE_BYTES];
+        let mut maps = [(null_mut(), 0); 10];
         for (i, &len) in lens.iter().enumerate() {
             let Some(p) = map(len) else {
                 for &(p, len) in &maps[..i] {
@@ -387,6 +464,13 @@ impl Pool {
             nursery_victim: [0; NURSERY_SIZES.len()],
             nursery_on: true,
             no_thp: false,
+            block_gen: maps[8].0 as *mut u32,
+            recycle: maps[9].0,
+            recycle_len: [0; RECYCLE_CLASSES],
+            recycle_start: [0; RECYCLE_CLASSES],
+            recycle_mask: 0,
+            recycle_cap: RECYCLE_CAP,
+            recycle_stats: RecycleStats::default(),
         })
     }
 
@@ -474,7 +558,7 @@ impl Pool {
     fn meta_resident(&self) -> u64 {
         let blocks = self.next_page as usize * BLOCKS_PER_PAGE as usize;
         let (u16s, bits) = (blocks * 2, blocks.div_ceil(64) * 8);
-        let used = [u16s, bits, bits, bits, u16s, bits, u16s * 2];
+        let used = [u16s, bits, bits, bits, u16s, bits, u16s * 2, u16s * 2, RECYCLE_BYTES];
         self.maps[1..].iter().zip(used).map(|(&(p, len), n)| crate::resident::region(p as usize, n, len)).sum()
     }
 
@@ -845,6 +929,13 @@ impl Pool {
     /// `ptr` vient de [`Pool::alloc`] de ce pool avec la même `size`, pas encore rendu.
     #[inline]
     pub unsafe fn free(&mut self, ptr: *mut u8, size: usize) {
+        unsafe { self.free_kept(ptr, size) };
+    }
+
+    /// [`free`](Self::free) ; vrai si l'emplacement reste un trou d'un bloc fermé, tenu et
+    /// non marqué (réemployable).
+    #[inline]
+    unsafe fn free_kept(&mut self, ptr: *mut u8, size: usize) -> bool {
         let addr = ptr as usize;
         let b = ((addr - self.base) >> BLOCK_SHIFT) as u32;
         let g = (size / 2) as u16;
@@ -855,8 +946,254 @@ impl Pool {
         self.live_bytes -= size as u64;
         if self.is_open(b) {
             self.rewind(b, addr, size, now_empty);
+            false
         } else if now_empty {
             self.release_block(b);
+            false
+        } else {
+            !bit(self.marked, b)
+        }
+    }
+
+    /// Forme courte libérée (`short_free`) : rendue, puis gardée entière dans la table de
+    /// réemploi si son bloc reste tenu.
+    #[inline]
+    pub unsafe fn free_short(&mut self, ptr: *mut u8, size: usize) {
+        if unsafe { self.free_kept(ptr, size) } && self.recycle_cap > 0 {
+            self.recycle_push(ptr as usize, size);
+        }
+    }
+
+    /// Écrasement plus court (`short_shrink`) : la fin rendue va à la table de réemploi.
+    #[inline]
+    pub unsafe fn shrink_short(&mut self, ptr: *mut u8, old: usize, new: usize) {
+        unsafe { self.shrink(ptr, old, new) };
+        let b = ((ptr as usize - self.base) >> BLOCK_SHIFT) as u32;
+        if self.recycle_cap > 0 && old - new >= RECYCLE_MIN && !self.is_open(b) && !bit(self.marked, b) {
+            self.recycle_push(ptr as usize + new, old - new);
+        }
+    }
+
+    /// Emplacement d'une forme courte hors valeurs (chemins de clé…) : la table de
+    /// réemploi d'abord, par découpe (la taille exacte est rendue), sinon le bump.
+    #[inline]
+    pub fn alloc_short(&mut self, size: usize) -> *mut u8 {
+        if self.recycle_mask != 0 {
+            if let Some(p) = self.recycle_take(size) {
+                return p;
+            }
+            self.recycle_stats.misses += 1;
+        }
+        self.alloc(size)
+    }
+
+    #[inline]
+    fn recycle_entry(&self, c: usize, i: usize) -> (*mut u64, *mut u32) {
+        let k = (self.recycle_start[c] as usize + i) % self.recycle_cap * RECYCLE_CLASSES + c;
+        unsafe {
+            let e = self.recycle.add(k * RECYCLE_ENTRY);
+            (e as *mut u64, e.add(8) as *mut u32)
+        }
+    }
+
+    /// Range un trou de `size` octets à `addr` (bloc fermé, tenu, non marqué).
+    fn recycle_push(&mut self, addr: usize, size: usize) {
+        if size < RECYCLE_MIN {
+            self.recycle_stats.lost_bytes += size as u64;
+            return;
+        }
+        let c = recycle_class(size);
+        if self.recycle_len[c] as usize >= self.recycle_cap {
+            // la plus ancienne redevient un simple trou
+            let old = self.recycle_size_at(c, 0);
+            self.recycle_start[c] = ((self.recycle_start[c] as usize + 1) % self.recycle_cap) as u16;
+            self.recycle_len[c] -= 1;
+            self.recycle_stats.entries -= 1;
+            self.recycle_stats.bytes -= old as u64;
+            self.recycle_stats.full += 1;
+        }
+        let n = self.recycle_len[c] as usize;
+        let off = addr - self.base;
+        let b = (off >> BLOCK_SHIFT) as u32;
+        let phys = (self.recycle_start[c] as usize + n) % self.recycle_cap;
+        self.meta_pages[8].ensure((phys + 1) * RECYCLE_CLASSES * RECYCLE_ENTRY);
+        let (e, g) = self.recycle_entry(c, n);
+        unsafe {
+            *e = ((off as u64) << 16) | (size / 2) as u64;
+            *g = *self.block_gen.add(b as usize);
+        }
+        self.recycle_len[c] = n as u16 + 1;
+        self.recycle_mask |= 1 << c;
+        self.recycle_stats.pushed += 1;
+        self.recycle_stats.entries += 1;
+        self.recycle_stats.bytes += size as u64;
+    }
+
+    /// Entrée `i` de la classe `c` : (adresse, taille) si son bloc est toujours le même
+    /// et pas marqué.
+    #[inline]
+    fn recycle_valid(&self, c: usize, i: usize) -> Option<(usize, usize)> {
+        let (e, g) = self.recycle_entry(c, i);
+        let (e, g) = unsafe { (*e, *g) };
+        let off = (e >> 16) as usize;
+        let b = (off >> BLOCK_SHIFT) as u32;
+        (unsafe { *self.block_gen.add(b as usize) } == g && !bit(self.marked, b)).then_some((self.base + off, (e & 0xFFFF) as usize * 2))
+    }
+
+    /// Retire l'entrée `i` de la classe `c` (la dernière prend sa place).
+    fn recycle_remove(&mut self, c: usize, i: usize, size: usize) {
+        let last = self.recycle_len[c] as usize - 1;
+        if i != last {
+            let (e, g) = self.recycle_entry(c, i);
+            let (le, lg) = self.recycle_entry(c, last);
+            unsafe {
+                *e = *le;
+                *g = *lg;
+            }
+        }
+        self.recycle_len[c] = last as u16;
+        if last == 0 {
+            self.recycle_mask &= !(1 << c);
+        }
+        self.recycle_stats.entries -= 1;
+        self.recycle_stats.bytes -= size as u64;
+    }
+
+    /// Retire une entrée périmée (bloc rendu ou marqué depuis).
+    fn recycle_drop_stale(&mut self, c: usize, i: usize) {
+        let size = self.recycle_size_at(c, i);
+        self.recycle_remove(c, i, size);
+        self.recycle_stats.stale += 1;
+    }
+
+    fn recycle_size_at(&self, c: usize, i: usize) -> usize {
+        let (e, _) = self.recycle_entry(c, i);
+        (unsafe { *e } & 0xFFFF) as usize * 2
+    }
+
+    /// Meilleur trou pour `size` : dans sa classe (les [`RECYCLE_SCAN`] dernières entrées),
+    /// sinon la première classe non vide au-dessus (toute entrée y convient). Le reste
+    /// retourne à la table.
+    fn recycle_take(&mut self, size: usize) -> Option<*mut u8> {
+        let c = recycle_class(size);
+        let mut best: Option<(usize, usize, usize)> = None; // (i, addr, taille)
+        if self.recycle_mask & (1 << c) != 0 {
+            let mut i = self.recycle_len[c] as usize;
+            let stop = i.saturating_sub(RECYCLE_SCAN);
+            while i > stop {
+                i -= 1;
+                match self.recycle_valid(c, i) {
+                    None => {
+                        self.recycle_drop_stale(c, i);
+                        best = best.map(|(j, a, s)| if j == self.recycle_len[c] as usize { (i, a, s) } else { (j, a, s) });
+                    }
+                    Some((a, s)) if s >= size && best.is_none_or(|(_, _, bs)| s < bs) => best = Some((i, a, s)),
+                    Some(_) => {}
+                }
+            }
+            if let Some((i, a, s)) = best {
+                self.recycle_remove(c, i, s);
+                return Some(self.recycle_use(a, s, size));
+            }
+        }
+        let mut mask = self.recycle_mask & !((2u128 << c) - 1);
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            while self.recycle_len[j] > 0 {
+                let i = self.recycle_len[j] as usize - 1;
+                match self.recycle_valid(j, i) {
+                    Some((a, s)) => {
+                        self.recycle_remove(j, i, s);
+                        return Some(self.recycle_use(a, s, size));
+                    }
+                    None => self.recycle_drop_stale(j, i),
+                }
+            }
+            mask &= !(1 << j);
+        }
+        None
+    }
+
+    /// Emplacement d'une valeur (`SharedByte`), `(ptr, taille de l'emplacement)` : un
+    /// emplacement entier de la table, sans découpe, dans sa classe ou au plus
+    /// [`KEEP_CLASS_SPAN`] au-dessus (il retournera entier à sa classe : jamais rétrogradé,
+    /// MEMORY_ARCH.md §10.8), sinon le bump. `classable` : la valeur sait noter un
+    /// emplacement plus grand que sa taille ; sinon taille exacte, par découpe.
+    #[inline]
+    pub fn alloc_value(&mut self, size: usize, classable: bool) -> (*mut u8, usize) {
+        if !classable {
+            return (self.alloc_short(size), size);
+        }
+        if self.recycle_mask != 0 {
+            if let Some(r) = self.recycle_take_whole(size) {
+                return r;
+            }
+            self.recycle_stats.misses += 1;
+        }
+        (self.alloc(size), size)
+    }
+
+    /// Un emplacement entier ≥ `size` : sa classe (les plus récentes), puis jusqu'à
+    /// [`KEEP_CLASS_SPAN`] classes au-dessus.
+    fn recycle_take_whole(&mut self, size: usize) -> Option<(*mut u8, usize)> {
+        let c = recycle_class(size);
+        let hi = (c + KEEP_CLASS_SPAN).min(RECYCLE_CLASSES - 1);
+        for j in c..=hi {
+            if self.recycle_mask & (1 << j) == 0 {
+                continue;
+            }
+            let mut i = self.recycle_len[j] as usize;
+            let stop = i.saturating_sub(RECYCLE_SCAN);
+            while i > stop {
+                i -= 1;
+                // une entrée périmée retirée a pu ramener la dernière ici : déjà vue
+                if i >= self.recycle_len[j] as usize {
+                    continue;
+                }
+                match self.recycle_valid(j, i) {
+                    None => self.recycle_drop_stale(j, i),
+                    Some((a, s)) if s >= size => {
+                        self.recycle_remove(j, i, s);
+                        let b = ((a - self.base) >> BLOCK_SHIFT) as u32;
+                        *self.live(b) += (s / 2) as u16;
+                        self.live_bytes += s as u64;
+                        self.allocated += s as u64;
+                        self.recycle_stats.hits += 1;
+                        return Some((a as *mut u8, s));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// Occupe `size` octets du trou (`addr`, `hole`) ; le reste retourne à la table.
+    fn recycle_use(&mut self, addr: usize, hole: usize, size: usize) -> *mut u8 {
+        let b = ((addr - self.base) >> BLOCK_SHIFT) as u32;
+        *self.live(b) += (size / 2) as u16;
+        self.live_bytes += size as u64;
+        self.allocated += size as u64;
+        self.recycle_stats.hits += 1;
+        if hole > size {
+            self.recycle_push(addr + size, hole - size);
+        }
+        addr as *mut u8
+    }
+
+    /// Retire les entrées périmées (balayage, au relevé et avant une passe du GC).
+    pub fn recycle_sweep(&mut self) {
+        let mut mask = self.recycle_mask;
+        while mask != 0 {
+            let c = mask.trailing_zeros() as usize;
+            mask &= !(1 << c);
+            let mut i = self.recycle_len[c] as usize;
+            while i > 0 {
+                i -= 1;
+                if self.recycle_valid(c, i).is_none() {
+                    self.recycle_drop_stale(c, i);
+                }
+            }
         }
     }
 
@@ -1002,7 +1339,7 @@ impl Pool {
     fn charge_meta(&mut self) {
         let blocks = self.next_page as usize * BLOCKS_PER_PAGE as usize;
         let (u16s, bits) = (blocks * 2, blocks.div_ceil(64) * 8);
-        for (t, n) in self.meta_pages.iter().zip([u16s, bits, bits, bits, u16s, bits, u16s * 2]) {
+        for (t, n) in self.meta_pages.iter().zip([u16s, bits, bits, bits, u16s, bits, u16s * 2, u16s * 2]) {
             t.ensure(n);
         }
     }
@@ -1036,7 +1373,11 @@ impl Pool {
         }
         set_bit(self.handled, b, false);
         set_bit(self.values, b, false);
-        unsafe { *self.fill.add(b as usize) = 0 };
+        unsafe {
+            *self.fill.add(b as usize) = 0;
+            let g = self.block_gen.add(b as usize);
+            *g = (*g).wrapping_add(1);
+        }
         self.held_blocks -= 1;
         let p = b / BLOCKS_PER_PAGE;
         let n = self.free_count(p);
@@ -1261,6 +1602,7 @@ impl Pool {
             }
         }
         let evict = matches!(mark, Mark::Evict(_));
+        self.recycle_sweep();
         if self.marked_list.is_empty() {
             if !evict {
                 self.suspended_until = Some(now + WEAK_PAUSE);
@@ -1386,6 +1728,7 @@ pub(crate) fn init() -> Option<&'static mut Pool> {
             return None;
         };
         pool.nursery_on = env("RADIXOX_NURSERY", 1) != 0;
+        pool.recycle_cap = env("RADIXOX_RECYCLE_CAP", RECYCLE_CAP).min(RECYCLE_CAP_MAX);
         if NO_THP {
             pool.set_no_thp();
         }
@@ -1444,27 +1787,57 @@ pub unsafe fn shrink(ptr: *mut u8, old: usize, new: usize) {
 #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
 #[inline]
 pub unsafe fn short_alloc(size: usize) -> *mut u8 {
-    unsafe { alloc(size) }
+    match global() {
+        Some(p) => p.alloc_short(size),
+        None => init().map_or(null_mut(), |p| p.alloc_short(size)),
+    }
+}
+
+/// Emplacement d'une valeur (`SharedByte`) : `(ptr, taille de l'emplacement)`, plus grand
+/// que `size` en réemploi sans découpe (`classable` : la longueur laisse le bit de marque).
+///
+/// # Safety
+/// Comme [`short_alloc`] ; libérer avec la taille rendue.
+#[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
+#[inline]
+pub unsafe fn short_alloc_value(size: usize, classable: bool) -> (*mut u8, usize) {
+    match global() {
+        Some(p) => p.alloc_value(size, classable),
+        None => init().map_or((null_mut(), 0), |p| p.alloc_value(size, classable)),
+    }
 }
 /// # Safety
 /// `base` vient de [`short_alloc`] avec cette `size`, pas encore rendu.
 #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
 #[inline]
 pub unsafe fn short_free(base: *mut u8, size: usize) {
-    unsafe { free(base, size) }
+    match global() {
+        Some(p) => unsafe { p.free_short(base, size) },
+        None => unreachable!("free hors pool"),
+    }
 }
 /// # Safety
 /// Voir [`Pool::shrink`] ; `base` vient de [`short_alloc`].
 #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
 #[inline]
 pub unsafe fn short_shrink(base: *mut u8, old: usize, new: usize) {
-    unsafe { shrink(base, old, new) }
+    match global() {
+        Some(p) => unsafe { p.shrink_short(base, old, new) },
+        None => unreachable!("shrink hors pool"),
+    }
 }
 // malloc de la libc : alignement ≥ 16 garanti.
 #[cfg(any(radixox_nopool, radixox_sysalloc))]
 #[inline]
 pub unsafe fn short_alloc(size: usize) -> *mut u8 {
     unsafe { crate::raw_alloc::malloc(size) }
+}
+/// # Safety
+/// Comme [`short_alloc`].
+#[cfg(any(radixox_nopool, radixox_sysalloc))]
+#[inline]
+pub unsafe fn short_alloc_value(size: usize, _classable: bool) -> (*mut u8, usize) {
+    (unsafe { short_alloc(size) }, size)
 }
 #[cfg(any(radixox_nopool, radixox_sysalloc))]
 #[inline]
@@ -1807,6 +2180,36 @@ pub fn verify_census(slots: &[(usize, usize)]) -> Result<u64, String> {
         }
     }
     Ok(total)
+}
+
+/// Compteurs du réemploi (`INFO`) ; `None` sans pool.
+pub fn recycle_stats() -> Option<RecycleStats> {
+    global().map(|p| p.recycle_stats)
+}
+
+/// Octets en attente dans la table de réemploi, après balayage des entrées périmées :
+/// l'admission `maxmemory` les compte comme réutilisables (une écriture servie par la
+/// table ne prend pas de page).
+pub fn recyclable_bytes() -> u64 {
+    global().map_or(0, |p| p.recycle_stats.bytes)
+}
+
+/// Un emplacement de `slot` octets peut garder une valeur de `need` octets écrite sur
+/// place (au plus [`KEEP_CLASS_SPAN`] classes d'écart, comme [`Pool::alloc_value`]).
+pub fn keep_class_fits(need: usize, slot: usize) -> bool {
+    need <= slot && recycle_class(slot) <= recycle_class(need) + KEEP_CLASS_SPAN
+}
+
+/// La table de réemploi sert (`RADIXOX_RECYCLE_CAP` > 0).
+pub fn recycle_on() -> bool {
+    global().is_some_and(|p| p.recycle_cap > 0)
+}
+
+/// Balaye la table de réemploi (relevé périodique).
+pub fn recycle_sweep() {
+    if let Some(p) = global() {
+        p.recycle_sweep();
+    }
 }
 
 /// Octets vivants du pool global (0 sans pool).
