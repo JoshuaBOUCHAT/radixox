@@ -118,6 +118,20 @@ struct MemBudget {
     block_evict: bool,
     /// Une écriture attend : passe d'éviction à lancer après la fenêtre.
     want_evict: bool,
+    /// Attentes finies dans la fenêtre (admises ou refusées) : nombre, somme et pire (µs).
+    waits: (u64, u64, u64),
+}
+
+impl MemBudget {
+    /// L'écriture de `since` n'attend plus.
+    fn wait_done(&mut self, since: Option<Instant>) {
+        if let Some(t) = since {
+            let us = self.now.saturating_duration_since(t).as_micros() as u64;
+            self.waits.0 += 1;
+            self.waits.1 += us;
+            self.waits.2 = self.waits.2.max(us);
+        }
+    }
 }
 
 impl MemBudget {
@@ -186,7 +200,7 @@ impl Core {
             let gate = self.window_gate();
             let save_draining = self.bgsave.as_ref().map_or(0, |b| b.draining(&self.art));
             let block_evict = self.block_evict_on();
-            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, save_draining, now: self.now, block_evict, want_evict: false });
+            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, save_draining, now: self.now, block_evict, want_evict: false, waits: (0, 0, 0) });
             let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, .. } =
                 self;
             // Les frames ne bougent plus une fois découpées : l'AMAC garde des pointeurs
@@ -210,6 +224,11 @@ impl Core {
             };
             exec.run(&mut frames, &gate, &mut outcome);
             want_evict = exec.mem.as_ref().is_some_and(|m| m.want_evict);
+            if let Some(m) = &exec.mem {
+                self.mem_waits.0 += m.waits.0;
+                self.mem_waits.1 += m.waits.1;
+                self.mem_waits.2 = self.mem_waits.2.max(m.waits.2);
+            }
         }
         if want_evict {
             self.evict_trigger();
@@ -843,7 +862,7 @@ impl Exec<'_> {
         // puis -OOM, débit ÷ 4 à 1 Gio).
         let o = &mut self.outs[slot as usize];
         if fits {
-            o.mem_wait_since = None;
+            mem.wait_done(o.mem_wait_since.take());
         } else if (radixox_lib::pool::gc_can_recover(need(mem)) || need(mem) <= mem.save_draining)
             && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX)
         {
@@ -898,7 +917,7 @@ impl Exec<'_> {
             o.mem_wait_since.get_or_insert(mem.now);
             return Admit::Wait;
         }
-        o.mem_wait_since = None;
+        mem.wait_done(o.mem_wait_since.take());
         if fits {
             mem.admitted += cost;
             Admit::Yes

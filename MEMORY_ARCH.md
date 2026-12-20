@@ -1334,6 +1334,52 @@ tout est évinçable. Avant, l'éviction par clés laissait des trous que seul l
 (passe de 4 ms toutes les 100 ms) : les écrivains attendaient. Il reste des attentes de
 l'ordre de la ms (p99), le temps d'un parcours entier de l'arbre par passe.
 
+**Pics de latence : mesures et essais du 2026-12-20 (soir).** `INFO` gagne `mem_waits`,
+`mem_wait_us_total`, `mem_wait_us_max` (écritures qui ont attendu la place) et `gc_cpu_us`.
+Charge de référence ci-dessus, plus des tailles mélangées (95 % de 8 o à 1 Kio, 5 % de 1 à
+16 Kio).
+- **Plafond du banc en tailles mélangées** : sans `maxmemory`, 0,96 M ops/s, p99 4,8 ms,
+  p99.9 7,8 ms. À 128 Mio on y est (0,88 M, p99.9 11 ms). À 64 Mio, le débit est le même,
+  mais la queue est à ~95 ms : quelques écritures attendent ~100 ms
+  (`mem_wait_us_max`).
+- **Le GC n'est pas limité par le CPU.** Des mini-tranches de 20 µs intercalées entre les
+  fenêtres, avec une part visée de 0 %, 35 % ou 70 %, ne changent rien : le GC prend ~2,8 s
+  sur 8 s dans les trois cas. Essai retiré.
+- **Tailles mélangées : le manque vient des trous, pas des vivants.** Trace au moment de
+  l'attente : registre 51 Mio pour une limite de 46,7, dont 13 à 15 Mio de trous dans les
+  blocs, ~30 Mio vivants. En 1:1 Zipf, chaque `SET` écrase une clé chaude avec une
+  nouvelle taille et laisse un trou de l'ancienne. Le compactage marche (passe de ~100
+  blocs : ~4 Mo recopiés, ~6,4 Mio rendus, 2 ms), mais c'est le coût d'un allocateur bump
+  sous écrasements : chaque octet de trou se paye en recopie des vivants voisins.
+- **Un contrôleur unique sur la marge de l'admission** (limite − utilisé, trous compris),
+  qui choisit compactage ou éviction, améliore les valeurs de 100 o (p99 7 → 4 ms), mais
+  casse `lru_keeps_hot_keys` (318 à 709 clés chaudes sur 1 000). Les passes d'éviction
+  tournent presque sans arrêt (elles évincent pour des trous et des structures qu'aucune
+  éviction ne rend), et chaque valeur est revue avant d'avoir pu être relue : le CLOCK
+  suppose qu'une valeur n'est revue qu'après un tour de la mémoire. Les variantes
+  (compactage sur la marge, éviction sur les vivants ; éviction du manque sous la cible)
+  cassent soit le LRU, soit les tailles mélangées (20 k ops/s, p99 3 s). Retiré.
+- Aussi essayés puis retirés, sans effet mesuré : priorité aux écrivains qui attendent (pas
+  de famine des grosses écritures), part déplacée mesurée au lieu de ½, plafond de recopie
+  au lieu du mode forcé.
+- **Gardé** : le recalcul de `out_over` (budget de sortie dépassé) au plus toutes les 1 ms
+  tant qu'il est levé. Avant, il ne l'était qu'au relevé de 100 ms, et les connexions avec
+  une réponse en attente restaient arrêtées jusque-là. Le test « bloc marqué ? » se fait
+  sur l'adresse seule (`SharedByte::gc_addr`), sans lire l'en-tête.
+
+**À décider** : la queue des tailles mélangées sous une petite limite vient des trous des
+écrasements. Trois pistes, toutes des changements d'architecture :
+1. réécrire sur place (un `SET` dont la valeur tient dans l'emplacement de l'ancienne,
+   `rc == 1`), ce qui supprime le trou à la source ;
+2. des classes de taille réutilisées pour les valeurs moyennes (fenêtre Best-Fit), comme
+   jemalloc ;
+3. une marge de trous assumée (cible plus basse quand les écrasements sont nombreux) : de
+   la RAM contre de la latence.
+
+Pour le LRU sous éviction par blocs : la survie d'une valeur chaude dépend du délai entre
+deux visites. Il faudrait une notion de temps (époque de passe dans l'octet de chaleur)
+plutôt que « lue depuis la dernière visite ».
+
 **Reste** : curseurs `VALUE` / `VALUE_TTL` au parsing (étape 2) ; le parcours entier par
 passe (désigner plus de blocs par passe sur les grandes bases, à mesurer à 15 M de clés) ;
 tranches d'échéance pour `volatile-ttl` ; passes enchaînées tant que des écrivains

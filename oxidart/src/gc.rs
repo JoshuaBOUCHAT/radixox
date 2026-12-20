@@ -295,10 +295,11 @@ impl OxidArt {
         let pick = |ttl: Option<u64>, tag: Tag, val: &ValUnion| {
             // SAFETY: `tag` est le tag actif de `val`.
             let sb = unsafe { &*val.bytes };
+            // l'adresse d'abord : lire l'en-tête serait un défaut de cache par clé visitée
             let ok = tag == Tag::Bytes
+                && radixox_lib::pool::is_marked(sb.gc_addr())
                 && spent.get() < evict_budget
                 && (!volatile || ttl.is_some())
-                && radixox_lib::pool::is_marked(sb.as_slice().as_ptr() as usize)
                 && (!saving || unsafe { crate::save::written_in_patches(tag, val) })
                 && (forced || heat.cold(tag, val));
             if ok {

@@ -553,6 +553,8 @@ const EVICT_YIELD_MIN: f64 = 0.05;
 const EVICT_YIELD_WEIGHT: f64 = 0.25;
 /// Réserve prête : blocs libres visés en plus de la cible (décision du 2026-12-18 : 4 blocs).
 const EVICT_READY: u64 = 4 * radixox_lib::pool::BLOCK as u64;
+/// Recalcul de `out_over` tant que le budget de sortie est dépassé.
+const OUT_OVER_REFRESH: Duration = Duration::from_millis(1);
 /// Blocs désignés au plus par passe.
 const EVICT_MAX_BLOCKS: u32 = 1024;
 /// Avance de l'éviction par blocs : ce que les écritures consomment pendant
@@ -631,6 +633,8 @@ struct Gc {
     evict_marked: usize,
     /// Clés évincées par la passe d'éviction en cours.
     evict_pass_keys: u64,
+    /// Temps passé dans les tranches du GC (µs, cumul).
+    cpu_us: u64,
     evict_passes: u64,
     evict_marked_total: u64,
     evict_freed_total: u64,
@@ -649,7 +653,7 @@ struct Gc {
 impl Gc {
     fn from_env() -> Self {
         let on = |name: &str, default: bool| radixox_lib::sys::env(name).map_or(default, |v| v != "0");
-        Self { pass: None, enabled: on("RADIXOX_GC", true), log: on("RADIXOX_GC_LOG", false), max_slice_us: 0, started: None, compact: None, compact_more: None, compact_list_moved: 0, compact_list_released: 0, compact_val_moved: 0, compact_val_released: 0, compact_ztree_moved: 0, compact_ztree_released: 0, compact_zindex_moved: 0, compact_zindex_released: 0, more_fruitless: [0; 4], compact_passes: 0, compact_moved: 0, compact_released: 0, compact_max_slice_us: 0, compact_total_us: 0, trimmed_bytes: 0, block_evict: on("RADIXOX_BLOCK_EVICT", true), evict_yield: EVICT_YIELD_INIT, evict_marked: 0, evict_pass_keys: 0, evict_passes: 0, evict_marked_total: 0, evict_freed_total: 0, evict_fruitless: false, evict_rate: 0.0, evict_dur: 0.0, written_at: None }
+        Self { pass: None, enabled: on("RADIXOX_GC", true), log: on("RADIXOX_GC_LOG", false), max_slice_us: 0, started: None, compact: None, compact_more: None, compact_list_moved: 0, compact_list_released: 0, compact_val_moved: 0, compact_val_released: 0, compact_ztree_moved: 0, compact_ztree_released: 0, compact_zindex_moved: 0, compact_zindex_released: 0, more_fruitless: [0; 4], compact_passes: 0, compact_moved: 0, compact_released: 0, compact_max_slice_us: 0, compact_total_us: 0, trimmed_bytes: 0, block_evict: on("RADIXOX_BLOCK_EVICT", true), evict_yield: EVICT_YIELD_INIT, evict_marked: 0, evict_pass_keys: 0, cpu_us: 0, evict_passes: 0, evict_marked_total: 0, evict_freed_total: 0, evict_fruitless: false, evict_rate: 0.0, evict_dur: 0.0, written_at: None }
     }
 }
 
@@ -985,10 +989,14 @@ pub struct Core {
     /// Sortie en attente de toutes les connexions au-delà de `output_budget`, au dernier
     /// relevé (`out_check`) : celles qui en ont encore ne sont plus tirées.
     out_over: bool,
+    /// Dernier recalcul de `out_over` hors du relevé ([`Self::out_over_refresh`]).
+    out_over_at: Instant,
     /// Écritures refusées en `-OOM` (`maxmemory`), depuis le démarrage.
     oom_rejected: u64,
     /// Clés évincées (`evicted_keys`), depuis le démarrage.
     evicted_keys: u64,
+    /// Écritures qui ont attendu la place sous `maxmemory` : nombre, somme et pire (µs).
+    mem_waits: (u64, u64, u64),
     /// Une tranche d'éviction de fond est programmée.
     maxmem_armed: bool,
     mem_wait_armed: bool,
@@ -1125,8 +1133,10 @@ impl Core {
             dirty: Vec::new(),
             closing: Vec::new(),
             out_over: false,
+            out_over_at: now,
             oom_rejected: 0,
             evicted_keys: 0,
+            mem_waits: (0, 0, 0),
             maxmem_armed: false,
             mem_wait_armed: false,
             out_stats: OutStats::default(),
@@ -2464,6 +2474,7 @@ impl Core {
     /// boucle envoie les réponses prêtes puis rappelle (§2.3).
     pub fn run_batch(&mut self) -> bool {
         self.turn += 1;
+        self.out_over_refresh();
         let n = self.ready.len();
         if n == 0 {
             return false;
@@ -2843,7 +2854,11 @@ impl Core {
         out.truncate(out.len() - 2);
         let _ = write!(
             out,
-            "block_evict:{}\r\nevict_passes:{}\r\nevict_blocks_marked:{}\r\nevict_blocks_freed:{}\r\nevict_yield:{:.2}\r\nevict_rate_bytes:{}\r\nevict_pass_us:{}\r\nevict_lead_bytes:{}\r\n\r\n",
+            "mem_waits:{}\r\nmem_wait_us_total:{}\r\nmem_wait_us_max:{}\r\ngc_cpu_us:{}\r\nblock_evict:{}\r\nevict_passes:{}\r\nevict_blocks_marked:{}\r\nevict_blocks_freed:{}\r\nevict_yield:{:.2}\r\nevict_rate_bytes:{}\r\nevict_pass_us:{}\r\nevict_lead_bytes:{}\r\n\r\n",
+            self.mem_waits.0,
+            self.mem_waits.1,
+            self.mem_waits.2,
+            self.gc.cpu_us,
             self.block_evict_on() as u8,
             self.gc.evict_passes,
             self.gc.evict_marked_total,
@@ -3039,6 +3054,18 @@ impl Core {
             self.out_reserved -= o.out_res;
             o.out_res = 0;
         }
+    }
+
+    /// Budget de sortie dépassé : recalculé au plus toutes les [`OUT_OVER_REFRESH`] tant
+    /// qu'il l'est, pas seulement au relevé (100 ms). Sinon les connexions qui ont une
+    /// réponse en attente restaient arrêtées jusqu'au relevé suivant, envois finis ou non.
+    fn out_over_refresh(&mut self) {
+        if !self.out_over || self.now.saturating_duration_since(self.out_over_at) < OUT_OVER_REFRESH {
+            return;
+        }
+        self.out_over_at = self.now;
+        let total: usize = self.outs.iter().filter(|o| o.mode != Mode::Free).map(|o| o.pending_out_real()).sum();
+        self.out_over = total > self.cfg.output_budget;
     }
 
     /// Relevé des tampons de toutes les connexions (minuteur du GC, 100 ms ; ~10 µs pour
@@ -3975,7 +4002,9 @@ impl Core {
         } else {
             pass.step(&mut self.art, GC_SLICE_SLOTS, GC_SLICE_BYTES, GC_SLICE_TIME)
         };
-        self.gc.max_slice_us = self.gc.max_slice_us.max(t0.elapsed().as_micros() as u64);
+        let us = t0.elapsed().as_micros() as u64;
+        self.gc.max_slice_us = self.gc.max_slice_us.max(us);
+        self.gc.cpu_us += us;
         if !done {
             return true;
         }

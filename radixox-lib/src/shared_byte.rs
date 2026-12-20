@@ -227,6 +227,13 @@ impl SharedByte {
         crate::prefetch::prefetch_l1(self.header_ptr());
     }
 
+    /// Adresse de l'objet dans le pool, sans le lire (pas de défaut de cache) : pour tester
+    /// son bloc (`pool::is_marked`). Une forme longue est hors de la plage du pool.
+    #[inline]
+    pub fn gc_addr(&self) -> usize {
+        self.header_ptr() as usize
+    }
+
     /// Début de l'en-tête (des deux formes, la ligne de cache de `len_lo` et `rc`).
     #[inline]
     fn header_ptr(&self) -> *const u8 {
