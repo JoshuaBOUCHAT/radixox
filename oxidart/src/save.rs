@@ -9,8 +9,10 @@
 //! « présent à T0, pas encore réglé ». Aucune image n'est gardée :
 //! - **première modification d'un nœud intact** (`before_write`) : ses feuilles T0
 //!   (et sa valeur propre) encore devant le parcours sont écrites tout de suite dans
-//!   les correctifs (`OxidSave::cow`), puis le bit tombe. Les grandes chaînes et les
-//!   conteneurs vont dans `OxidSave::heavy` (clone ou idx, sérialisés à la fin) ;
+//!   les correctifs (`OxidSave::cow`), puis le bit tombe. Les grandes chaînes vont dans
+//!   la pile des grosses valeurs (`OxidSave::big`, clone dans des blocs prêtés, dépilée
+//!   en priorité par [`OxidArt::save_cow_move`]), les conteneurs dans `OxidSave::heavy`
+//!   (idx, sérialisés à la fin) ;
 //! - **le parcours** lit l'arbre vivant en ordre lexicographique strict ; il écrit les
 //!   feuilles d'un nœud dont le bit est encore à 1 et baisse le bit quand il a fini
 //!   le nœud ; un nœud à 0 a déjà ses feuilles T0 dans les correctifs (ou n'existait
@@ -49,6 +51,7 @@ use core::mem::ManuallyDrop;
 use radixox_lib::save_barrier::BitSet;
 
 use crate::node::{EntryRef, Node};
+use crate::save_big::{BigStack, Popped};
 use crate::value::{Tag, ValUnion};
 
 /// Chaîne écrite telle quelle dans les correctifs au vidage d'un nœud : au-delà, elle
@@ -202,6 +205,11 @@ pub(crate) struct OxidSave {
     /// Condensé des correctifs de `cow`.
     pub(crate) cow_digest: Digest,
     pub(crate) heavy: Vec<Heavy>,
+    /// Grandes chaînes gardées (clones), dépilées vers les correctifs en priorité.
+    pub(crate) big: BigStack,
+    /// Grande chaîne dépilée en cours d'écriture dans le flux des correctifs : finie
+    /// avant tout autre octet de ce flux.
+    pub(crate) big_out: Option<BigOut>,
     /// Sous-arbres détachés pas encore parcourus, triés par chemin décroissant (le
     /// prochain à la fin).
     pub(crate) detached: Vec<DetachedRoot>,
@@ -236,6 +244,8 @@ pub struct SaveCow {
     pub heavy: u64,
     /// Octets des grandes chaînes gardées.
     pub heavy_bytes: u64,
+    /// Grandes chaînes recopiées faute de place dans la pile des grosses valeurs.
+    pub big_inline: u64,
     /// Sous-arbres détachés notés pour être parcourus à leur place.
     pub detached: u64,
     /// Alloué (net) par les vidages : tas et pool.
@@ -256,6 +266,8 @@ impl OxidSave {
         self.cow = CowBuf::default();
         self.cow_digest = Digest::default();
         self.heavy = Vec::new();
+        self.big.clear();
+        self.big_out = None;
         self.detached = Vec::new();
         self.walking = Vec::new();
         self.binds = Default::default();
@@ -557,21 +569,37 @@ impl OxidSave {
         }
         // SAFETY: `tag` est le tag actif de `val`.
         if !unsafe { written_in_patches(tag, val) } {
-            let val = match tag {
+            if tag == Tag::Bytes {
                 // SAFETY: tag Bytes.
-                Tag::Bytes => {
-                    let b = unsafe { (*val.bytes).clone() };
-                    self.stats.heavy_bytes += b.len() as u64;
-                    ValUnion { bytes: ManuallyDrop::new(b) }
+                let b = unsafe { (*val.bytes).clone() };
+                let len = b.len() as u64;
+                match self.big.push(key, format::T_STRING, exp, &[], b) {
+                    Ok(()) => {
+                        self.stats.heavy += 1;
+                        self.stats.heavy_bytes += len;
+                        return;
+                    }
+                    // pile pleine, aucun bloc prêté : recopiée comme une petite
+                    Err(b) => {
+                        drop(b);
+                        self.stats.big_inline += 1;
+                        self.put_patch(key, tag, val, exp);
+                        return;
+                    }
                 }
-                // SAFETY: conteneur : idx (et cardinal) copiés bit à bit, sans ressource possédée.
-                _ => unsafe { core::ptr::read(val) },
-            };
+            }
+            // SAFETY: conteneur : idx (et cardinal) copiés bit à bit, sans ressource possédée.
+            let val = unsafe { core::ptr::read(val) };
             self.stats.heavy += 1;
             self.bind(tag, &val, key, exp);
             self.heavy.push(Heavy { key: key.to_vec(), tag, val, exp });
             return;
         }
+        self.put_patch(key, tag, val, exp);
+    }
+
+    /// Écrit `key` → `val` (en ligne, ou grande chaîne recopiée) dans les correctifs.
+    fn put_patch(&mut self, key: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>) {
         let t = self.cow.tail();
         let before = t.len();
         put_head(t, ty_of(tag), 0, key, exp.map(|e| e - self.t0));
@@ -588,6 +616,68 @@ impl OxidSave {
     }
 }
 
+/// Grande chaîne dépilée, en cours d'écriture dans le flux des correctifs : en-tête
+/// (clé complète, longueur), puis ses octets.
+pub(crate) struct BigOut {
+    head: Vec<u8>,
+    val: SharedByte,
+    /// Octets déjà partis (en-tête puis valeur).
+    off: usize,
+}
+
+impl BigOut {
+    fn total(&self) -> usize {
+        self.head.len() + self.val.len()
+    }
+
+    fn left(&self) -> usize {
+        self.total() - self.off
+    }
+
+    fn done(&self) -> bool {
+        self.off == self.total()
+    }
+
+    /// Copie la suite dans `dst` : octets copiés.
+    fn move_to(&mut self, dst: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < dst.len() && !self.done() {
+            let (src, at) = if self.off < self.head.len() { (&self.head[..], self.off) } else { (&self.val[..], self.off - self.head.len()) };
+            let k = (src.len() - at).min(dst.len() - n);
+            dst[n..n + k].copy_from_slice(&src[at..at + k]);
+            n += k;
+            self.off += k;
+        }
+        n
+    }
+
+    fn drain_into(mut self, out: &mut Vec<u8>) {
+        let at = out.len();
+        out.resize(at + self.left(), 0);
+        self.move_to(&mut out[at..]);
+    }
+}
+
+impl OxidSave {
+    /// Dépile la grosse valeur suivante dans `big_out` : `false` s'il n'y en a plus.
+    fn start_big(&mut self) -> bool {
+        let (mut key, mut sec) = (Vec::new(), Vec::new());
+        let Some(Popped { ty, exp, val }) = self.big.pop(&mut key, &mut sec) else { return false };
+        debug_assert!(sec.is_empty() && ty == format::T_STRING, "v1 : chaînes seules");
+        let mut head = Vec::with_capacity(key.len() + 24);
+        put_head(&mut head, ty, 0, &key, exp.map(|e| e - self.t0));
+        put_varint(&mut head, val.len() as u64);
+        let v = ValUnion { bytes: ManuallyDrop::new(val) };
+        // SAFETY: tag Bytes, valeur active.
+        unsafe { inline_terms(&mut self.cow_digest, &key, Tag::Bytes, &v, exp) };
+        let val = ManuallyDrop::into_inner(unsafe { v.bytes });
+        self.stats.leaves += 1;
+        self.stats.cow_bytes += (head.len() + val.len()) as u64;
+        self.big_out = Some(BigOut { head, val, off: 0 });
+        true
+    }
+}
+
 impl OxidArt {
     /// Octets de correctifs en mémoire (save en cours).
     pub fn save_cow_len(&self) -> usize {
@@ -598,8 +688,68 @@ impl OxidArt {
     /// des correctifs) : ils seront à réinjecter dans le flux à [`SaveCursor::at_tail`],
     /// avant ceux restés en mémoire. Leur condensé reste compté. Rend les octets déplacés ;
     /// vidé, le tampon des correctifs est rendu.
+    ///
+    /// Ordre : la grande chaîne en cours (un enregistrement ne se coupe pas), les
+    /// correctifs ordinaires (chemin chaud), puis la pile des grosses valeurs.
     pub fn save_cow_move(&mut self, dst: &mut [u8]) -> usize {
-        self.save.cow.move_to(dst)
+        let mut n = 0;
+        loop {
+            if let Some(o) = &mut self.save.big_out {
+                n += o.move_to(&mut dst[n..]);
+                if !o.done() {
+                    return n;
+                }
+                self.save.big_out = None;
+            }
+            n += self.save.cow.move_to(&mut dst[n..]);
+            if n == dst.len() || !self.save.start_big() {
+                return n;
+            }
+        }
+    }
+
+    /// Grosses valeurs pas encore écrites (pile, et celle en cours) : la save les dépile
+    /// avant de reprendre son parcours.
+    pub fn save_big_pending(&self) -> usize {
+        self.save.big.len() + self.save.big_out.is_some() as usize
+    }
+
+    /// Octets tenus en vie par les grosses valeurs pas encore écrites.
+    pub fn save_big_held(&self) -> u64 {
+        self.save.big.held() + self.save.big_out.as_ref().map_or(0, |o| o.left() as u64)
+    }
+
+    /// La pile des grosses valeurs voudrait un bloc de plus.
+    pub fn save_big_wants_block(&self) -> bool {
+        self.save.active && self.save.big.wants_block()
+    }
+
+    /// Prête un bloc de [`save_big_block_len`](Self::save_big_block_len) octets à la pile
+    /// des grosses valeurs de la save en cours.
+    ///
+    /// # Safety
+    /// `ptr` vaut pour ce nombre d'octets, à la pile seule jusqu'à ce qu'elle le rende
+    /// ([`save_big_take_empty`](Self::save_big_take_empty)) ou que la save finisse
+    /// ([`end_save`](Self::end_save), [`finish_save`](Self::finish_save) : tous oubliés).
+    pub unsafe fn save_big_lend(&mut self, ptr: core::ptr::NonNull<u8>) {
+        debug_assert!(self.save.active);
+        // SAFETY: contrat de l'appelant.
+        unsafe { self.save.big.lend(ptr) };
+    }
+
+    /// Un bloc vide en trop, rendu au prêteur.
+    pub fn save_big_take_empty(&mut self) -> Option<core::ptr::NonNull<u8>> {
+        self.save.big.take_empty()
+    }
+
+    /// Blocs prêtés à la pile des grosses valeurs.
+    pub fn save_big_blocks(&self) -> usize {
+        self.save.big.blocks()
+    }
+
+    /// Taille d'un bloc prêté.
+    pub const fn save_big_block_len() -> usize {
+        crate::save_big::BLOCK
     }
 
     /// Chemin complet (clé) du nœud `idx` par ses `parent_idx`. `false` s'il n'est pas
@@ -1373,6 +1523,18 @@ impl OxidArt {
                     self.save.walk_done = true;
                     cur.phase = Phase::Heavy;
                 }
+                Phase::Heavy if self.save.big.len() > 0 => {
+                    // non dépilées par l'appelant : écrites ici, dans la sortie du curseur
+                    let mut sec = Vec::new();
+                    let p = self.save.big.pop(&mut cur.path, &mut sec).expect("grosse valeur");
+                    debug_assert!(sec.is_empty() && p.ty == format::T_STRING);
+                    let v = ValUnion { bytes: ManuallyDrop::new(p.val) };
+                    prefetch_value(Tag::Bytes, &v);
+                    sub(&mut budget, 1);
+                    cur.record(Tag::Bytes, &v, p.exp, true, self.save.t0);
+                    // SAFETY: le clone dépilé, rendu ici (le curseur a pris le sien).
+                    drop(ManuallyDrop::into_inner(unsafe { v.bytes }));
+                }
                 Phase::Heavy => match self.save.heavy.pop() {
                     Some(h) => {
                         cur.path.clear();
@@ -1392,6 +1554,10 @@ impl OxidArt {
                 }
                 Phase::Tail => {
                     self.save.absorb_parts();
+                    // la grande chaîne commencée dans le flux des correctifs d'abord
+                    if let Some(o) = self.save.big_out.take() {
+                        o.drain_into(out);
+                    }
                     self.save.cow.drain_into(out);
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
                     out.push(format::T_END);

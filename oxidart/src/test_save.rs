@@ -637,13 +637,18 @@ fn overwritten_before_walk_go_to_patches() {
     let expect = expected(&art);
     let mut out = Vec::new();
     let mut cur = art.save_start(&mut out);
+    let block = vec![0u8; OxidArt::save_big_block_len()].into_boxed_slice();
+    // SAFETY: gardé jusqu'à la fin de la save (`finish_save` l'oublie).
+    unsafe { art.save_big_lend(core::ptr::NonNull::new(block.as_ptr().cast_mut()).unwrap()) };
     for i in 0..2000 {
         art.set(sb(&format!("k:{i:04}")), Value::from_str("w"));
     }
     art.set(sb("k:big"), Value::from_str("petit"));
     let st = art.save.stats;
     assert!(st.leaves >= 2000, "clés T0 dans les correctifs : {}", st.leaves);
-    assert_eq!(st.heavy, 1, "grande chaîne gardée pour la fin");
+    assert_eq!(st.heavy, 1, "grande chaîne gardée dans la pile des grosses valeurs");
+    assert_eq!(art.save_big_pending(), 1);
+    assert_eq!(art.save_big_held(), big.len() as u64);
     assert!(st.captures > 0 && st.captures < 2000, "un vidage par nœud : {}", st.captures);
     while !art.save_step(&mut cur, &mut out, 64) {}
     drop(cur);
@@ -653,6 +658,79 @@ fn overwritten_before_walk_go_to_patches() {
     let (back, stats) = reload(&out, 1);
     assert_eq!(stats.keys as usize, expect.len());
     assert_eq!(expected(&back), expect, "rechargé = T0");
+}
+
+/// Sans bloc prêté, une grande chaîne écrasée pendant la save est recopiée dans les
+/// correctifs comme une petite.
+#[test]
+fn big_value_without_block_is_copied_into_patches() {
+    let mut art = OxidArt::new();
+    let big = "y".repeat(crate::save::COW_INLINE_MAX * 3);
+    art.set(sb("big"), Value::String(sb(&big)));
+    art.set(sb("small"), Value::from_str("s"));
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    art.set(sb("big"), Value::from_str("neuf"));
+    assert_eq!((art.save.stats.heavy, art.save.stats.big_inline), (0, 1));
+    assert_eq!(art.save_big_pending(), 0);
+    assert!(art.save_cow_len() > big.len());
+    while !art.save_step(&mut cur, &mut out, 64) {}
+    drop(cur);
+    art.finish_save();
+    assert_eq!(decoded(&out), expect);
+}
+
+/// Grosses valeurs dépilées par `save_cow_move` (comme le BGSAVE) en petits morceaux,
+/// pendant que des correctifs ordinaires arrivent : le flux des correctifs est
+/// réinjecté à la fin (`hold_tail`), le dump est T0.
+#[test]
+fn big_values_drained_by_cow_move_in_pieces() {
+    let mut art = OxidArt::new();
+    for i in 0..200 {
+        art.set(sb(&format!("b:{i:03}")), Value::String(sb(&format!("{i}").repeat(10_000))));
+        art.set(sb(&format!("s:{i:03}")), Value::from_str("v"));
+    }
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    cur.hold_tail();
+    let blocks: Vec<Box<[u8]>> = (0..2).map(|_| vec![0u8; OxidArt::save_big_block_len()].into_boxed_slice()).collect();
+    for b in &blocks {
+        // SAFETY: gardés jusqu'à la fin de la save.
+        unsafe { art.save_big_lend(core::ptr::NonNull::new(b.as_ptr().cast_mut()).unwrap()) };
+    }
+    let mut cow = Vec::new();
+    let mut piece = [0u8; 4096];
+    let mut i = 0;
+    loop {
+        if i < 200 {
+            art.set(sb(&format!("b:{i:03}")), Value::from_str("w"));
+            art.set(sb(&format!("s:{i:03}")), Value::from_str("w"));
+            i += 1;
+        }
+        let n = art.save_cow_move(&mut piece);
+        cow.extend_from_slice(&piece[..n]);
+        if n == 0 && i == 200 && art.save_big_pending() == 0 {
+            break;
+        }
+    }
+    assert_eq!(art.save.stats.big_inline, 0);
+    assert_eq!(art.save_big_held(), 0);
+    let mut main = Vec::new();
+    while !art.save_step(&mut cur, &mut main, 64) {
+        if cur.at_tail() {
+            // section principale finie : les correctifs déjà sortis vont derrière
+            main.extend_from_slice(&cow);
+            cow.clear();
+            cur.release_tail();
+        }
+    }
+    drop(cur);
+    art.finish_save();
+    out.extend_from_slice(&main);
+    assert_eq!(decoded(&out), expect, "vue T0");
+    drop(blocks);
 }
 
 /// Éviction `maxmemory` et évicteur TTL pendant une save : seuls les nœuds déjà réglés par

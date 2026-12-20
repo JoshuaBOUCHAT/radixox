@@ -20,7 +20,10 @@
 //! **Mémoire** : une arène ([`Arena`]) dont la taille suit `maxmemory` ([`Plan`], 1 à
 //! 4 Mio en tout) : pendant le parcours, une pioche de tampons alignés de [`IO_BUF`]
 //! (écrits en `O_DIRECT` sans recopie), dont un quart toujours laissé aux correctifs ; à
-//! la fusion, la même mémoire sert de pile, de tampons et de contexte zstd au thread. Le parcours produit au plus [`STAGE_LIMIT`] octets
+//! la fusion, la même mémoire sert de pile, de tampons et de contexte zstd au thread.
+//! Un tampon est prêté dès le début à la pile des grosses valeurs d'oxidart (grandes
+//! chaînes écrasées pendant la save, gardées par un clone), d'autres au besoin tant que la
+//! pioche en a de libres ([`BIG_LEND_DIV`]) ; vidées, ils reviennent à la pioche. Le parcours produit au plus [`STAGE_LIMIT`] octets
 //! bruts à la fois, recopiés tout de suite dans le tampon de leur flux ; tous les tampons en
 //! attente du disque, la production s'arrête.
 
@@ -45,6 +48,12 @@ use super::merge::{Arena, IO_BUF, Merge, Plan};
 use super::persist::Target;
 
 pub use super::merge::WRITES_IN_FLIGHT;
+
+// un tampon de la pioche = un bloc de la pile des grosses valeurs
+const _: () = assert!(IO_BUF == OxidArt::save_big_block_len());
+
+/// Part de la pioche que la pile des grosses valeurs peut emprunter au plus (1/2).
+pub const BIG_LEND_DIV: usize = 2;
 
 /// Budget d'une tranche de parcours ou de vidage (nœuds).
 const TRANCHE_BUDGET: u32 = 512;
@@ -193,6 +202,9 @@ pub struct BgSave {
     /// Fichier visé (`dump.rxd`, ou une base de l'AOF) et position du flux.
     target: Target,
     free: Vec<Buf>,
+    /// Tampons prêtés à la pile des grosses valeurs d'oxidart (rendus vides, ou tous à la
+    /// fin de la save).
+    lent: Vec<Buf>,
     /// Tampon qui se remplit, par flux.
     cur: [Option<Buf>; 2],
     /// Tampons pleins à écrire, dans l'ordre.
@@ -272,6 +284,14 @@ impl BgSave {
         let mut stage = Vec::with_capacity(STAGE_LIMIT);
         let mut cursor = art.save_start_at(&mut stage, &target.pos);
         cursor.hold_tail();
+        let mut free: Vec<Buf> = free;
+        let mut lent = Vec::new();
+        if let Some(b) = free.pop() {
+            // SAFETY: tampon de l'arène (gardée par le BGSAVE jusqu'après la fin de la save),
+            // retiré de la pioche jusqu'à son retour.
+            unsafe { art.save_big_lend(b.ptr) };
+            lent.push(b);
+        }
         let mut crc = [crc32fast::Hasher::new(), crc32fast::Hasher::new()];
         crc[Stream::Main as usize].update(&stage);
         let start_took = t0.elapsed();
@@ -282,6 +302,7 @@ impl BgSave {
             merge: None,
             arena,
             free,
+            lent,
             cur: [None, None],
             ready: VecDeque::with_capacity(plan.bufs),
             writing: [const { None }; WRITES_IN_FLIGHT],
@@ -409,9 +430,35 @@ impl BgSave {
         }
     }
 
-    /// Correctifs d'oxidart passés au tampon de leur flux ; plein, il part.
+    /// Pile des grosses valeurs : blocs vides rendus à la pioche, un bloc de plus prêté
+    /// si elle en veut un et que la pioche peut s'en passer (un tampon libre au moins reste
+    /// pour vider les correctifs, la moitié de la pioche au plus prêtée).
+    fn feed_big(&mut self, art: &mut OxidArt) {
+        while let Some(p) = art.save_big_take_empty() {
+            let Some(i) = self.lent.iter().position(|b| b.ptr == p) else { break };
+            let b = self.lent.swap_remove(i);
+            self.give(b);
+        }
+        if art.save_big_wants_block() && self.free.len() > 1 && self.lent.len() < self.arena.plan.bufs / BIG_LEND_DIV {
+            let b = self.free.pop().expect("tampon libre");
+            // SAFETY: comme au démarrage.
+            unsafe { art.save_big_lend(b.ptr) };
+            self.lent.push(b);
+        }
+    }
+
+    /// Save finie ou abandonnée : oxidart a oublié les blocs prêtés, ils reviennent.
+    fn take_back_lent(&mut self) {
+        while let Some(b) = self.lent.pop() {
+            self.give(b);
+        }
+    }
+
+    /// Correctifs d'oxidart passés au tampon de leur flux ; plein, il part. Les grosses
+    /// valeurs après les correctifs ordinaires (`save_cow_move`).
     fn move_cow(&mut self, art: &mut OxidArt) {
-        while art.save_cow_len() > 0 {
+        self.feed_big(art);
+        while art.save_cow_len() > 0 || art.save_big_pending() > 0 {
             let Some(b) = self.buf(Stream::Cow) else { return };
             let before = b.len;
             b.len += art.save_cow_move(b.spare());
@@ -436,7 +483,8 @@ impl BgSave {
                 // Correctifs d'abord : tant qu'il en reste en mémoire, le parcours (qui en
                 // produirait d'autres en laissant les écritures toucher du T0) attend le
                 // disque au lieu de les laisser s'accumuler.
-                self.cow_blocked = self.cursor.as_ref().is_some_and(|c| !c.at_tail()) && art.save_cow_len() > 0;
+                self.cow_blocked =
+                    self.cursor.as_ref().is_some_and(|c| !c.at_tail()) && (art.save_cow_len() > 0 || art.save_big_pending() > 0);
                 if !self.cow_blocked && self.pump_stage() {
                     let cur = self.cursor.as_mut().expect("curseur pendant le parcours");
                     if cur.at_tail() {
@@ -456,6 +504,7 @@ impl BgSave {
                             self.digest = cur.digest().value();
                             self.cursor = None;
                             art.end_save();
+                            self.take_back_lent();
                             self.walk = self.start.elapsed();
                             let mut crc = self.crc[Stream::Main as usize].clone();
                             crc.combine(&self.crc[Stream::Cow as usize]);
@@ -794,6 +843,7 @@ impl BgSave {
         if self.cursor.take().is_some() || art.is_saving() {
             art.finish_save();
         }
+        self.take_back_lent();
         if let Some(m) = &self.merge {
             m.cancel();
         }

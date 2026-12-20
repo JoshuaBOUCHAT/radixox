@@ -1128,9 +1128,28 @@ save suit la mémoire utilisée, comme la réserve du GC.
   fenêtre 16 Kio (contexte 328 Kio), 2 Mio → 64 Kio (972 Kio), 4 Mio → 1 Mio (2,5 Mio). Arène `MADV_NOHUGEPAGE`, comptée au registre des pages tant qu'elle vit ; hors
   save, `Core::data_limit` garde le budget libre (INFO `save_buffers`, refus de démarrer
   ou de `CONFIG SET maxmemory` si rien ne reste aux données).
-  **À faire, idée de l'utilisateur à venir** : le bloc de 64 Kio pour la liste des
-  grosses valeurs (clone rc + 1 + chemin), pris dans ce même budget, vidé en priorité par
-  la save ; réserve sous `maxmemory` pour les grosses valeurs gardées.
+- **Pile des grosses valeurs (2026-12-20, conception de l'utilisateur)**
+  (`oxidart/src/save_big.rs`). Une grande chaîne (> `COW_INLINE_MAX`) écrasée pendant la
+  save n'est plus gardée jusqu'à la fin dans un `Vec` (une clé allouée par entrée) : un
+  clone (rc + 1) et sa clé sont empilés dans des **blocs de 64 Kio prêtés par la pioche**,
+  dans le budget de la save. Entrée `[clé][valeur]…[en-tête]`, valeur
+  `[clé secondaire][len u32][SharedByte]`, en-tête au sommet (`klen`, octets des valeurs,
+  nombre, type, échéance) : on dépile une valeur à la fois, la clé part avec la dernière.
+  La clé secondaire (vide pour une chaîne) est là pour les champs de Hash plus tard : le
+  format ne dépend pas du type. v1 : chaînes seules ; les conteneurs restent dans `heavy`.
+  - **Dépilée par la save en priorité** : `save_cow_move` écrit d'abord la grosse valeur
+    commencée (un enregistrement ne se coupe pas), puis les correctifs ordinaires
+    (chemin chaud), puis la pile ; le parcours attend tant qu'elle n'est pas vide
+    (`cow_blocked`). Ce qui reste à la fin du parcours est écrit par le curseur (phase
+    `Heavy`), la valeur commencée finie en tête de la phase `Tail`.
+  - **Blocs** : un prêté au démarrage du BGSAVE ; un de plus quand le sommet est à moitié
+    plein, s'il reste un tampon libre et que la moitié de la pioche au plus est prêtée
+    (`BIG_LEND_DIV`) ; vides, rendus (un gardé) ; tous repris à la fin de la save.
+  - **Pile pleine** (aucun bloc) : la valeur est recopiée dans les correctifs comme une
+    petite (`save_cow_big_inline` dans INFO), une commande ne pouvant pas attendre au
+    milieu d'une fenêtre.
+  - **Reste à décider** : borner les octets tenus en vie (`save_big_held`) sous `maxmemory`
+    (réserve hors save, écrivains garés au-delà) ; Hash/Set dans la même pile.
 
 Reste : ~~fusion triée~~ (abandonnée, voir la mesure du 2026-12-19 plus haut) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

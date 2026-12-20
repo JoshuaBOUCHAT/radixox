@@ -480,3 +480,53 @@ fn bgsave_under_writes_spills_patches_and_dumps_t0() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static PORT_BIG: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// Grandes chaînes écrasées pendant un BGSAVE sous `maxmemory` : gardées par un clone dans
+/// la pile des grosses valeurs (tampon prêté par la pioche), dépilées vers les correctifs
+/// en priorité ; le dump est la vue T0, aucune recopie.
+#[test]
+fn bgsave_keeps_big_values_overwritten_during_the_save() {
+    let dir = std::env::temp_dir().join(format!("radixox-bgsave-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _server = start_with(*PORT_BIG, &dir, &[("RADIXOX_SAVE_ZSTD", "0"), ("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_BIG)).unwrap().get_connection().unwrap();
+    const N: usize = 300;
+    let val = |i: usize, tag: &str| format!("{tag}-{i:04}-{}", "z".repeat(40_000));
+    let raw = TcpStream::connect(("127.0.0.1", *PORT_BIG)).unwrap();
+    let send = |head: &str, tag: &str| {
+        use std::io::{Read, Write};
+        let mut buf = String::from(head);
+        for i in 0..N {
+            buf.push_str(&format!("SET b:{i:04} {}\r\n", val(i, tag)));
+        }
+        let mut w = raw.try_clone().unwrap();
+        let writer = std::thread::spawn(move || w.write_all(buf.as_bytes()).unwrap());
+        let want = N * "+OK\r\n".len() + if head.is_empty() { 0 } else { "+Background saving started\r\n".len() };
+        let mut got = vec![0; want];
+        (&raw).read_exact(&mut got).unwrap();
+        writer.join().unwrap();
+        String::from_utf8(got).unwrap()
+    };
+    send("", "t0");
+    assert!(send("BGSAVE\r\n", "new").starts_with("+Background saving started\r\n"));
+    let path = dir.join("dump.rxd");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() || info_field(&mut c, "rdb_bgsave_in_progress") != "0" {
+        assert!(Instant::now() < deadline, "save pas finie après 30 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let heavy: u64 = info_field(&mut c, "save_cow_heavy").parse().unwrap();
+    assert!(heavy > 0, "grandes chaînes gardées par la pile");
+    assert_eq!(info_field(&mut c, "save_cow_big_inline"), "0", "aucune recopie");
+    let file = std::fs::read(&path).unwrap();
+    let dump = parse_dump(check_footer(&file).expect("pied valide")).expect("dump lisible");
+    assert_eq!(dump.entries.len(), N);
+    for e in &dump.entries {
+        let i: usize = std::str::from_utf8(&e.key[2..]).unwrap().parse().unwrap();
+        assert!(matches!(&e.value, Value::String(v) if v.as_ref() == val(i, "t0").as_bytes()), "vue T0 pour {i}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -86,6 +86,7 @@ pub use prefetch_batch::{AmacStats, Hint, PREFETCH_BATCH, RANK_AHEAD, ZProbe, ZT
 mod load;
 pub(crate) mod node;
 pub mod save;
+pub(crate) mod save_big;
 pub mod scommand;
 pub mod space;
 pub(crate) mod packed;
