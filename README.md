@@ -252,15 +252,16 @@ The same 15M keys, measured while the server runs:
 | | RadixOx | Valkey |
 |---|---|---|
 | Loaded | **7.9 GiB** | 9.3 GiB |
-| After 2 min of `SET` with new value sizes, under load | 9.7 GiB (plateau) | **9.2 GiB** |
-| 30 s after the load stops | **8.7 GiB** | 9.2 GiB |
-| After deleting 63 % of the keys at random, 30 s later | **3.2 GiB** | 8.9 GiB |
+| After 2 min of `SET` with new value sizes, under load | **8.0 GiB** | 9.2 GiB |
+| 30 s after the load stops | **8.0 GiB** | 9.2 GiB |
+| After deleting 63 % of the keys at random, 30 s later | **3.1 GiB** | 8.9 GiB |
 
-- Each `SET` of another size frees a block and allocates a new one. RadixOx's allocator
-  bump-allocates and compacts its pages afterwards, and lets the free space reach about
-  15 % of the live data before compacting under load. That slack is why it sits 5 % above
-  Valkey while writes go on, and it is given back once the load drops.
-- After mass deletions, RadixOx compacts its pages and returns them to the system: 3.2 GiB
+- Each `SET` of another size frees a slot and needs a new one. RadixOx keeps freed slots
+  by size class and reuses them whole: a slot taken by a slightly smaller value keeps its
+  size and goes back to its class when freed, so slots never shrink under churn and the
+  free space does not pile up. Memory grows 1.3 % over 2 min of writes and stays 13 %
+  below Valkey while they go on (before this, RadixOx sat at 9.7 GiB, 5 % above Valkey).
+- After mass deletions, RadixOx compacts its pages and returns them to the system: 3.1 GiB
   left for 5.5M keys. Valkey keeps its RSS: jemalloc cannot return pages where a few
   values still live. Valkey's `activedefrag` (off by default) could recover part of it; the
   distribution package used here is built without the jemalloc it needs, so it was not
