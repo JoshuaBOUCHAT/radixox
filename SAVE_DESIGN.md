@@ -1145,11 +1145,25 @@ save suit la mémoire utilisée, comme la réserve du GC.
   - **Blocs** : un prêté au démarrage du BGSAVE ; un de plus quand le sommet est à moitié
     plein, s'il reste un tampon libre et que la moitié de la pioche au plus est prêtée
     (`BIG_LEND_DIV`) ; vides, rendus (un gardé) ; tous repris à la fin de la save.
-  - **Pile pleine** (aucun bloc) : la valeur est recopiée dans les correctifs comme une
-    petite (`save_cow_big_inline` dans INFO), une commande ne pouvant pas attendre au
-    milieu d'une fenêtre.
-  - **Reste à décider** : borner les octets tenus en vie (`save_big_held`) sous `maxmemory`
-    (réserve hors save, écrivains garés au-delà) ; Hash/Set dans la même pile.
+  - **Pile pleine** (aucun bloc prêté libre) : la pile **emprunte un bloc de 64 Kio au
+    tas** (`save_cow_big_stolen` dans INFO), une commande ne pouvant pas attendre au
+    milieu d'une fenêtre ; 64 Kio pour un millier de valeurs, au lieu de recopier chacune.
+    L'emprunt est remplacé par un tampon de la pioche dès qu'elle peut en prêter un
+    (contenu recopié), rendu au tas dès qu'il est vide. Seule une entrée plus grande
+    qu'un bloc (clé énorme), ou le tas épuisé, fait encore recopier la valeur
+    (`save_cow_big_inline`).
+- **Budget fixe, rien de plus (2026-12-20, décision de l'utilisateur)**. La save n'a que
+  son budget (1 à 4 Mio, `save_mem`), réservé en permanence : pas de réserve en plus
+  pour les octets que la pile tient en vie. Ces octets (anciennes valeurs pas encore
+  écrites) restent comptés dans les données comme tout le tas, `maxmemory` tient.
+  Quand la save déborde de son budget (correctifs au-delà d'un tampon, ou un bloc
+  emprunté au tas), **les écrivains attendent le disque** (`cow_full` / `cow_low`) :
+  on n'accumule pas, faute de mémoire. Le thread métier attend les fins d'écriture de
+  la save dans l'anneau (pas de boucle active), les lectures continuent d'être servies.
+  Sur un stockage cloud normal, le disque suit le débit des correctifs ; l'attente est
+  l'exception. Le débordement vole au plus une fenêtre de commandes au pool général,
+  il laisse donc la place aux allocations des écritures.
+  - **Reste à décider** : Hash/Set dans la même pile.
 
 Reste : ~~fusion triée~~ (abandonnée, voir la mesure du 2026-12-19 plus haut) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

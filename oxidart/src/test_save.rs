@@ -663,7 +663,7 @@ fn overwritten_before_walk_go_to_patches() {
 /// Sans bloc prêté, une grande chaîne écrasée pendant la save est recopiée dans les
 /// correctifs comme une petite.
 #[test]
-fn big_value_without_block_is_copied_into_patches() {
+fn big_value_without_block_borrows_one_from_the_heap() {
     let mut art = OxidArt::new();
     let big = "y".repeat(crate::save::COW_INLINE_MAX * 3);
     art.set(sb("big"), Value::String(sb(&big)));
@@ -672,6 +672,56 @@ fn big_value_without_block_is_copied_into_patches() {
     let mut out = Vec::new();
     let mut cur = art.save_start(&mut out);
     art.set(sb("big"), Value::from_str("neuf"));
+    let st = &art.save.stats;
+    assert_eq!((st.heavy, st.big_inline, st.big_stolen), (1, 0, 1));
+    assert_eq!((art.save_big_pending(), art.save_big_stolen()), (1, 1));
+    assert!(art.save_cow_len() < big.len(), "valeur gardée, pas recopiée");
+    while !art.save_step(&mut cur, &mut out, 64) {}
+    assert_eq!(art.save_big_stolen(), 0, "bloc emprunté rendu une fois vide");
+    drop(cur);
+    art.finish_save();
+    assert_eq!(decoded(&out), expect);
+}
+
+/// Bloc emprunté au tas remplacé par un bloc prêté (contenu recopié) : rien ne se perd.
+#[test]
+fn heap_block_replaced_by_a_lent_block() {
+    let mut art = OxidArt::new();
+    for i in 0..3 {
+        art.set(sb(&format!("big{i}")), Value::String(sb(&format!("{i}").repeat(crate::save::COW_INLINE_MAX * 2))));
+    }
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    for i in 0..3 {
+        art.set(sb(&format!("big{i}")), Value::from_str("neuf"));
+    }
+    assert_eq!((art.save_big_pending(), art.save_big_stolen()), (3, 1));
+    let block = vec![0u8; OxidArt::save_big_block_len()].into_boxed_slice();
+    let ptr = core::ptr::NonNull::new(block.as_ptr().cast_mut()).unwrap();
+    // SAFETY: gardé jusqu'à la fin de la save.
+    assert!(unsafe { art.save_big_replace_stolen(ptr) });
+    assert_eq!((art.save_big_pending(), art.save_big_stolen()), (3, 0));
+    // SAFETY: idem.
+    assert!(!unsafe { art.save_big_replace_stolen(ptr) }, "plus rien à remplacer");
+    while !art.save_step(&mut cur, &mut out, 64) {}
+    drop(cur);
+    art.finish_save();
+    drop(block);
+    assert_eq!(decoded(&out), expect);
+}
+
+/// Entrée plus grande qu'un bloc (clé énorme) : la valeur est recopiée en ligne.
+#[test]
+fn entry_larger_than_a_block_is_copied_into_patches() {
+    let mut art = OxidArt::new();
+    let key = "k".repeat(OxidArt::save_big_block_len());
+    let big = "y".repeat(crate::save::COW_INLINE_MAX * 3);
+    art.set(sb(&key), Value::String(sb(&big)));
+    let expect = expected(&art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    art.set(sb(&key), Value::from_str("neuf"));
     assert_eq!((art.save.stats.heavy, art.save.stats.big_inline), (0, 1));
     assert_eq!(art.save_big_pending(), 0);
     assert!(art.save_cow_len() > big.len());

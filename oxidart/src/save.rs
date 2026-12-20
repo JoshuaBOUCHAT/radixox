@@ -244,8 +244,11 @@ pub struct SaveCow {
     pub heavy: u64,
     /// Octets des grandes chaînes gardées.
     pub heavy_bytes: u64,
-    /// Grandes chaînes recopiées faute de place dans la pile des grosses valeurs.
+    /// Grandes chaînes recopiées faute de place dans la pile des grosses valeurs (entrée
+    /// plus grande qu'un bloc, ou tas épuisé).
     pub big_inline: u64,
+    /// Blocs de la pile empruntés au tas faute de bloc prêté libre.
+    pub big_stolen: u64,
     /// Sous-arbres détachés notés pour être parcourus à leur place.
     pub detached: u64,
     /// Alloué (net) par les vidages : tas et pool.
@@ -573,13 +576,15 @@ impl OxidSave {
                 // SAFETY: tag Bytes.
                 let b = unsafe { (*val.bytes).clone() };
                 let len = b.len() as u64;
+                let steals = self.big.steals();
                 match self.big.push(key, format::T_STRING, exp, &[], b) {
                     Ok(()) => {
+                        self.stats.big_stolen += self.big.steals() - steals;
                         self.stats.heavy += 1;
                         self.stats.heavy_bytes += len;
                         return;
                     }
-                    // pile pleine, aucun bloc prêté : recopiée comme une petite
+                    // entrée plus grande qu'un bloc, ou tas épuisé : recopiée comme une petite
                     Err(b) => {
                         drop(b);
                         self.stats.big_inline += 1;
@@ -735,6 +740,23 @@ impl OxidArt {
         debug_assert!(self.save.active);
         // SAFETY: contrat de l'appelant.
         unsafe { self.save.big.lend(ptr) };
+    }
+
+    /// Blocs de la pile des grosses valeurs empruntés au tas (faute de bloc prêté libre) :
+    /// tant qu'il y en a, les écrivains attendent que la save dépile.
+    pub fn save_big_stolen(&self) -> usize {
+        self.save.big.stolen()
+    }
+
+    /// Remplace un bloc emprunté au tas par le bloc prêté `ptr` : `false` s'il n'y en a
+    /// pas (`ptr` reste à l'appelant).
+    ///
+    /// # Safety
+    /// Comme [`save_big_lend`](Self::save_big_lend).
+    pub unsafe fn save_big_replace_stolen(&mut self, ptr: core::ptr::NonNull<u8>) -> bool {
+        debug_assert!(self.save.active);
+        // SAFETY: contrat de l'appelant.
+        unsafe { self.save.big.replace_stolen(ptr) }
     }
 
     /// Un bloc vide en trop, rendu au prêteur.

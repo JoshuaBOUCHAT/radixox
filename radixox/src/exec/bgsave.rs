@@ -430,16 +430,29 @@ impl BgSave {
         }
     }
 
-    /// Pile des grosses valeurs : blocs vides rendus à la pioche, un bloc de plus prêté
-    /// si elle en veut un et que la pioche peut s'en passer (un tampon libre au moins reste
-    /// pour vider les correctifs, la moitié de la pioche au plus prêtée).
+    /// La pioche peut prêter un tampon de plus à la pile des grosses valeurs : un tampon
+    /// libre au moins reste pour vider les correctifs, la moitié de la pioche au plus prêtée.
+    fn can_lend(&self) -> bool {
+        self.free.len() > 1 && self.lent.len() < self.arena.plan.bufs / BIG_LEND_DIV
+    }
+
+    /// Pile des grosses valeurs : blocs vides rendus à la pioche ; les blocs empruntés au
+    /// tas remplacés par des tampons de la pioche dès qu'elle peut (le budget d'abord) ;
+    /// un bloc de plus prêté si elle en veut un.
     fn feed_big(&mut self, art: &mut OxidArt) {
         while let Some(p) = art.save_big_take_empty() {
             let Some(i) = self.lent.iter().position(|b| b.ptr == p) else { break };
             let b = self.lent.swap_remove(i);
             self.give(b);
         }
-        if art.save_big_wants_block() && self.free.len() > 1 && self.lent.len() < self.arena.plan.bufs / BIG_LEND_DIV {
+        while art.save_big_stolen() > 0 && self.can_lend() {
+            let b = self.free.pop().expect("tampon libre");
+            // SAFETY: comme au démarrage.
+            let taken = unsafe { art.save_big_replace_stolen(b.ptr) };
+            debug_assert!(taken);
+            self.lent.push(b);
+        }
+        if art.save_big_wants_block() && self.can_lend() {
             let b = self.free.pop().expect("tampon libre");
             // SAFETY: comme au démarrage.
             unsafe { art.save_big_lend(b.ptr) };
@@ -650,16 +663,24 @@ impl BgSave {
         if self.cursor.as_ref().is_some_and(|c| !c.at_tail()) { art.save_cow_len() as u64 } else { 0 }
     }
 
-    /// Correctifs en attente au-delà d'un tampon (la pioche entière est prise) : les
-    /// écritures des clients (qui en produisent) attendent le disque. La mémoire des
-    /// correctifs ne grossit jamais au-delà de la pioche.
-    pub fn cow_full(&self, art: &OxidArt) -> bool {
-        self.draining(art) > IO_BUF as u64
+    /// Blocs de la pile des grosses valeurs empruntés au tas pendant le parcours (hors du
+    /// budget de la save).
+    fn stolen(&self, art: &OxidArt) -> usize {
+        if self.cursor.as_ref().is_some_and(|c| !c.at_tail()) { art.save_big_stolen() } else { 0 }
     }
 
-    /// Correctifs revenus sous la moitié d'un tampon : les écrivains reprennent.
+    /// Correctifs en attente au-delà d'un tampon (la pioche entière est prise), ou un bloc
+    /// de grosses valeurs emprunté au tas : la save déborde de son budget, les écritures
+    /// des clients (qui en produisent) attendent le disque. Le débordement est d'une
+    /// fenêtre de commandes au plus, rendu dès que la save dépile.
+    pub fn cow_full(&self, art: &OxidArt) -> bool {
+        self.draining(art) > IO_BUF as u64 || self.stolen(art) > 0
+    }
+
+    /// Correctifs revenus sous la moitié d'un tampon et plus aucun emprunt au tas : les
+    /// écrivains reprennent.
     pub fn cow_low(&self, art: &OxidArt) -> bool {
-        self.draining(art) <= IO_BUF as u64 / 2
+        self.draining(art) <= IO_BUF as u64 / 2 && self.stolen(art) == 0
     }
 
     /// Des écrivains sont garés (diagnostic).

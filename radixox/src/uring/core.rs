@@ -2677,7 +2677,7 @@ impl Core {
         let cow = self.art.last_save_cow();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\nsave_buffers:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_bytes:{}\r\nsave_cow_heavy:{}\r\nsave_cow_heavy_bytes:{}\r\nsave_cow_big_inline:{}\r\nsave_cow_detached:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\nsave_buffers:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_bytes:{}\r\nsave_cow_heavy:{}\r\nsave_cow_heavy_bytes:{}\r\nsave_cow_big_inline:{}\r\nsave_cow_big_stolen:{}\r\nsave_cow_detached:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2705,6 +2705,7 @@ impl Core {
             cow.heavy,
             cow.heavy_bytes,
             cow.big_inline,
+            cow.big_stolen,
             cow.detached,
             cow.heap_bytes,
             cow.pool_bytes,
