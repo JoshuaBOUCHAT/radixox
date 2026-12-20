@@ -1115,6 +1115,23 @@ save suit la mémoire utilisée, comme la réserve du GC.
   piste proposée : un seul fichier, tampons de 64 Kio des deux flux entrelacés + index,
   save finie à son fsync, compression en bonus derrière (non décidé).
 
+- **Budget de save fixe sous `maxmemory` (2026-12-20, décision de l'utilisateur)** : le
+  travail de la save ne peut pas suivre la mémoire libre dynamiquement ; une save doit
+  toujours pouvoir finir. Budget total `merge::save_mem` = `maxmemory` / 128 à la
+  puissance de deux en dessous, **1 Mio au moins** (2 Mio à 256 Mio, 4 Mio dès 512 Mio et
+  sans limite, plafond). C'est la taille totale permise, découpée en tampons de 64 Kio :
+  pendant le parcours, toute la pioche (16 / 32 / 64 tampons, un quart gardé aux
+  correctifs) ; la fusion (deux fichiers, après la fin de la save) reprend **la même
+  mémoire** (pile 256 Kio, lecture et sortie de budget / 8 chacune, contexte zstd dans le
+  reste). Paramètres zstd réduits pour tenir au budget, fenêtre imposée comprise
+  (`RADIXOX_SAVE_ZSTD_WINDOW` n'agrandit plus l'arène) ; mesuré au niveau 3 : 1 Mio →
+  fenêtre 16 Kio (contexte 328 Kio), 2 Mio → 64 Kio (972 Kio), 4 Mio → 1 Mio (2,5 Mio). Arène `MADV_NOHUGEPAGE`, comptée au registre des pages tant qu'elle vit ; hors
+  save, `Core::data_limit` garde le budget libre (INFO `save_buffers`, refus de démarrer
+  ou de `CONFIG SET maxmemory` si rien ne reste aux données).
+  **À faire, idée de l'utilisateur à venir** : le bloc de 64 Kio pour la liste des
+  grosses valeurs (clone rc + 1 + chemin), pris dans ce même budget, vidé en priorité par
+  la save ; réserve sous `maxmemory` pour les grosses valeurs gardées.
+
 Reste : ~~fusion triée~~ (abandonnée, voir la mesure du 2026-12-19 plus haut) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du
 thread, le cache de pages compte dans le cgroup) ; niveau zstd qui suit aussi le budget.

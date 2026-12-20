@@ -17,10 +17,10 @@
 //! paire, fsync du dossier. La création des fichiers et le renommage final sont des suites
 //! [`FsTask`] exécutées hors de la boucle (DURABILITY_DESIGN.md §8.6).
 //!
-//! **Mémoire** : une arène ([`Arena`]) dont la taille suit la mémoire utilisée
-//! ([`Plan`]) : une pioche de [`SAVE_BUFS`] tampons alignés de [`IO_BUF`] (écrits en
-//! `O_DIRECT` sans recopie), dont [`COW_RESERVE`] toujours laissés aux correctifs, puis la
-//! pile et le contexte zstd du thread. Le parcours produit au plus [`STAGE_LIMIT`] octets
+//! **Mémoire** : une arène ([`Arena`]) dont la taille suit `maxmemory` ([`Plan`], 1 à
+//! 4 Mio en tout) : pendant le parcours, une pioche de tampons alignés de [`IO_BUF`]
+//! (écrits en `O_DIRECT` sans recopie), dont un quart toujours laissé aux correctifs ; à
+//! la fusion, la même mémoire sert de pile, de tampons et de contexte zstd au thread. Le parcours produit au plus [`STAGE_LIMIT`] octets
 //! bruts à la fois, recopiés tout de suite dans le tampon de leur flux ; tous les tampons en
 //! attente du disque, la production s'arrête.
 
@@ -41,10 +41,10 @@ use crate::error::{Error, Result};
 use crate::fs;
 
 use super::fs_task::FsTask;
-use super::merge::{Arena, COW_RESERVE, IO_BUF, Merge, Plan};
+use super::merge::{Arena, IO_BUF, Merge, Plan};
 use super::persist::Target;
 
-pub use super::merge::{SAVE_BUFS, WRITES_IN_FLIGHT};
+pub use super::merge::WRITES_IN_FLIGHT;
 
 /// Budget d'une tranche de parcours ou de vidage (nœuds).
 const TRANCHE_BUDGET: u32 = 512;
@@ -253,15 +253,16 @@ pub struct BgSave {
 impl BgSave {
     /// Ouvre la barrière de save ; les fichiers temporaires de `target` sont créés
     /// hors de la boucle ([`take_fs`](Self::take_fs)).
-    pub fn start(art: &mut OxidArt, zstd: Option<ZstdConf>, target: Target) -> Result<Self> {
+    /// `maxmemory` (0 : sans limite) fixe la mémoire de la save ([`Plan`]).
+    pub fn start(art: &mut OxidArt, zstd: Option<ZstdConf>, target: Target, maxmemory: u64) -> Result<Self> {
         if art.save_busy() {
             return Err(Error::msg("Background save already in progress"));
         }
         let t0 = Instant::now();
-        let plan = Plan::new(radixox_lib::pages::charged(), zstd.map(|c| c.level), zstd.and_then(|c| c.wlog));
+        let plan = Plan::new(maxmemory, zstd.map(|c| c.level), zstd.and_then(|c| c.wlog));
         let arena = Arena::new(plan).map_err(|e| Error::from(radixox_lib::sys::OsError(e.raw_os_error())))?;
         // pris par la fin : les premiers tampons de l'arène d'abord (seuls résidents si peu servent)
-        let free = (0..SAVE_BUFS).rev().map(|i| Buf { ptr: arena.buf(i), cap: IO_BUF, len: 0, start: 0 }).collect();
+        let free = (0..plan.bufs).rev().map(|i| Buf { ptr: arena.buf(i), cap: IO_BUF, len: 0, start: 0 }).collect();
         let mut create = FsTask::new();
         let wr = rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC;
         create.open(&fs::join(&target.dir, &target.tmp), rustix::fs::OFlags::WRONLY | wr, rustix::fs::Mode::from_raw_mode(0o644));
@@ -282,7 +283,7 @@ impl BgSave {
             arena,
             free,
             cur: [None, None],
-            ready: VecDeque::with_capacity(SAVE_BUFS),
+            ready: VecDeque::with_capacity(plan.bufs),
             writing: [const { None }; WRITES_IN_FLIGHT],
             len: [0; 2],
             stage,
@@ -330,9 +331,9 @@ impl BgSave {
     }
 
     /// `s` peut prendre un tampon libre : les correctifs toujours, le principal seulement
-    /// au-delà des [`COW_RESERVE`] gardés pour eux.
+    /// au-delà de la part gardée pour eux ([`Plan::cow_reserve`]).
     fn can_take(&self, s: Stream) -> bool {
-        self.free.len() > if s == Stream::Main { COW_RESERVE } else { 0 }
+        self.free.len() > if s == Stream::Main { self.arena.plan.cow_reserve() } else { 0 }
     }
 
     /// Une tranche ferait avancer la save (sinon on attend seulement le disque).

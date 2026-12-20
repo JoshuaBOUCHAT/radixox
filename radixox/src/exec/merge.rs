@@ -10,13 +10,17 @@
 //! Le thread est épinglé sur `RADIXOX_FILE_CPUS` s'il est donné (avec les workers io-wq des
 //! écritures : hors du cœur du serveur).
 //!
-//! **Mémoire de la save** ([`Plan`]) : comme la réserve du GC, elle suit la mémoire
-//! utilisée (`utilisée / SAVE_MEM_DIV`, entre [`SAVE_MEM_MIN`] et [`SAVE_MEM_MAX`]).
-//! D'abord la pioche de tampons d'E/S ([`SAVE_BUFS`] × [`IO_BUF`]) et la pile du thread ; le reste va à
-//! la fenêtre zstd (plus grande fenêtre et tables qui tiennent, de [`WLOG_MIN`] à
-//! [`WLOG_MAX`]). Tout est dans une seule région anonyme ([`Arena`]) : rien n'est résident
-//! avant d'être touché (la pile et le contexte zstd seulement pendant la fusion). Non
-//! comptée par le registre des pages (v1).
+//! **Mémoire de la save** ([`Plan`]) : un budget fixé au démarrage d'après `maxmemory`
+//! ([`save_mem`] : 1 Mio au moins, 2 Mio à 256 Mio, 4 Mio dès 512 Mio et sans limite),
+//! le même pour les deux temps de la save :
+//! - parcours : tout le budget en pioche de tampons d'E/S de [`IO_BUF`] ;
+//! - fusion (les tampons sont tous rendus) : pile du thread, tampons de lecture et de
+//!   sortie, et le reste à la fenêtre zstd (plus grande fenêtre et tables qui tiennent, de
+//!   [`WLOG_FORCED_MIN`] à [`WLOG_MAX`]).
+//!
+//! Une seule région anonyme ([`Arena`], sans huge pages) comptée au registre des pages tant
+//! qu'elle vit ; hors save, `maxmemory` garde le budget libre (`Core::data_limit`). Rien ne
+//! le dépasse, pas même une fenêtre imposée (`RADIXOX_SAVE_ZSTD_WINDOW`, réduite).
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -31,36 +35,37 @@ use zstd_safe::zstd_sys as zs;
 use crate::direct::BLOCK;
 use crate::thread::{self, GUARD, Mapping};
 
-/// Pioche de tampons d'écriture d'une save, de [`IO_BUF`] octets chacun (2 Mio en tout) :
-/// le principal et les correctifs y prennent leurs tampons, plusieurs écritures en vol
-/// saturent le disque. Le thread de fusion prend ensuite toute la pioche (moitié en
-/// lecture, moitié en sortie : contiguës dans l'arène).
-pub const SAVE_BUFS: usize = 32;
-/// Taille d'un tampon de la pioche.
+/// Taille d'un tampon de la pioche (écrit en `O_DIRECT` sans recopie).
 pub const IO_BUF: usize = 64 << 10;
-/// Tampons toujours laissés aux correctifs : le principal n'en prend un que s'il en reste
-/// plus de libres. La save s'arrête d'elle-même quand les correctifs ont besoin de place.
-pub const COW_RESERVE: usize = 8;
+/// Budget minimal d'une save (pioche de 16 tampons, puis la fusion dans la même mémoire) :
+/// assez pour finir proprement sous `maxmemory`, aussi petit qu'il soit.
+pub const SAVE_MEM_MIN: usize = 1 << 20;
+/// Plafond : 64 tampons, fenêtre zstd de 2^[`WLOG_MAX`] à la fusion. Au-delà, plus de débit
+/// disque mesuré (64 Kio × 8 en vol saturent le SSD) ni de ratio (fenêtre).
+pub const SAVE_MEM_MAX: usize = 4 << 20;
+/// Part de `maxmemory` donnée à la save, arrondie à la puissance de deux en dessous :
+/// 256 Mio → 2 Mio, 512 Mio → 4 Mio.
+pub const SAVE_MEM_DIV: u64 = 128;
+/// Part de la pioche toujours laissée aux correctifs : le principal ne prend un tampon que
+/// s'il en reste plus de libres. La save s'arrête d'elle-même quand les correctifs ont
+/// besoin de place.
+pub const COW_RESERVE_DIV: usize = 4;
 /// Écritures d'une save en vol au plus (un worker io-wq chacune sous `RADIXOX_FILE_CPUS`).
 pub const WRITES_IN_FLIGHT: usize = 8;
-/// Part de la mémoire utilisée accordée à la save (comme `GC_RESERVE_DIV`).
-pub const SAVE_MEM_DIV: u64 = 32;
-/// Plancher : tampons, pile et la plus petite fenêtre zstd.
-pub const SAVE_MEM_MIN: usize = 2 << 20;
-/// Plafond du budget : au-delà, la fenêtre ne grandit plus
-/// (pioche + pile + fenêtre de 2^`WLOG_MAX` et ses tables tiennent dedans).
-pub const SAVE_MEM_MAX: usize = 32 << 20;
+/// Tampons de lecture et de sortie de la fusion : chacun budget / `MERGE_IO_DIV`
+/// (128 Kio à 1 Mio, 512 Kio à 4 Mio ; 512 Kio et 1 Mio mesurés au même débit disque).
+pub const MERGE_IO_DIV: usize = 8;
 /// `setpriority` : la cible est un processus (un thread sous Linux, 0 = l'appelant).
 const PRIO_PROCESS: usize = 0;
 /// Pile du thread de fusion (zstd en flux en demande peu ; à réduire après mesure).
 pub const STACK: usize = 256 << 10;
-/// Fenêtre zstd : 64 Kio au moins, 1 Mio au plus. Mesuré au niveau 3 sur 100 Mo
+/// Fenêtre zstd automatique : 1 Mio au plus (en dessous, la plus grande qui tient au budget). Mesuré au niveau 3 sur 100 Mo
 /// d'enregistrements JSON : 64 Kio → 41,4 % du brut, 256 Kio → 39,6 %, 1 Mio → 37,8 %,
 /// 4 Mio → 37,6 %, 16 Mio → 37,5 % ; au-delà de 1 Mio, 0,3 % gagné pour 15 Mio de plus.
-pub const WLOG_MIN: u32 = 16;
 pub const WLOG_MAX: u32 = 20;
-/// Fenêtre imposée (`RADIXOX_SAVE_ZSTD_WINDOW`) : au plus 128 Mio, la limite par défaut
-/// d'un décodeur zstd (le chargement doit pouvoir lire le dump) ; 1 Kio au moins.
+/// Fenêtres possibles : 1 Kio au moins ; imposée (`RADIXOX_SAVE_ZSTD_WINDOW`), au plus
+/// 128 Mio, la limite par défaut d'un décodeur zstd (le chargement doit pouvoir lire le
+/// dump), et toujours réduite à ce qui tient au budget.
 pub const WLOG_FORCED_MIN: u32 = 10;
 pub const WLOG_FORCED_MAX: u32 = 27;
 
@@ -90,47 +95,76 @@ fn zparams(level: i32, wlog: u32) -> ZParams {
     ZParams { level, wlog, hlog: p.hashLog, clog: p.chainLog, ws }
 }
 
-/// Mémoire d'une save, choisie au démarrage d'après la mémoire utilisée.
+/// Mémoire d'une save sous `maxmemory` (0 : sans limite) : `maxmemory` / [`SAVE_MEM_DIV`]
+/// à la puissance de deux en dessous, entre [`SAVE_MEM_MIN`] et [`SAVE_MEM_MAX`].
+pub fn save_mem(maxmemory: u64) -> usize {
+    if maxmemory == 0 {
+        return SAVE_MEM_MAX;
+    }
+    let share = (maxmemory / SAVE_MEM_DIV).min(SAVE_MEM_MAX as u64) as usize;
+    if share == 0 { SAVE_MEM_MIN } else { (1 << share.ilog2()).clamp(SAVE_MEM_MIN, SAVE_MEM_MAX) }
+}
+
+/// Mémoire d'une save, choisie au démarrage d'après `maxmemory`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Budget visé (l'arène peut le dépasser au plancher : fenêtre minimale garantie).
+    /// Budget ([`save_mem`]) : la pioche entière, puis la fusion dedans.
     pub budget: usize,
+    /// Tampons de la pioche (budget / [`IO_BUF`]).
+    pub bufs: usize,
+    /// Tampon de lecture et tampon de sortie de la fusion, chacun.
+    pub merge_io: usize,
     /// `None` : sortie brute (`RADIXOX_SAVE_ZSTD=0`).
     pub zstd: Option<ZParams>,
 }
 
 impl Plan {
-    /// `wlog` : fenêtre imposée (`RADIXOX_SAVE_ZSTD_WINDOW`), prise telle quelle (l'arène
-    /// grandit d'autant) ; sinon la plus grande jusqu'à 2^[`WLOG_MAX`] qui tient au budget.
-    pub fn new(used: u64, level: Option<i32>, wlog: Option<u32>) -> Self {
-        let budget = ((used / SAVE_MEM_DIV) as usize).clamp(SAVE_MEM_MIN, SAVE_MEM_MAX);
-        let fixed = GUARD + STACK + SAVE_BUFS * IO_BUF;
-        let rest = budget.saturating_sub(fixed);
-        let zstd = level.map(|l| {
-            if let Some(w) = wlog {
-                return zparams(l, w.clamp(WLOG_FORCED_MIN, WLOG_FORCED_MAX));
-            }
-            (WLOG_MIN..=WLOG_MAX).rev().map(|w| zparams(l, w)).find(|z| z.ws <= rest).unwrap_or_else(|| zparams(l, WLOG_MIN))
-        });
-        Self { budget, zstd }
+    /// Tout tient dans le budget, contexte zstd compris : la plus grande fenêtre jusqu'à
+    /// 2^[`WLOG_MAX`] (ou jusqu'à la fenêtre imposée, `RADIXOX_SAVE_ZSTD_WINDOW`) dont le
+    /// contexte tient dans ce que laissent la pile et les deux tampons de la fusion ; aucune
+    /// ne tient : sortie brute (n'arrive pas dès [`SAVE_MEM_MIN`]).
+    pub fn new(maxmemory: u64, level: Option<i32>, wlog: Option<u32>) -> Self {
+        let budget = save_mem(maxmemory);
+        let merge_io = budget / MERGE_IO_DIV;
+        let rest = budget.saturating_sub(STACK + 2 * merge_io);
+        let top = wlog.map_or(WLOG_MAX, |w| w.clamp(WLOG_FORCED_MIN, WLOG_FORCED_MAX));
+        let zstd = level.and_then(|l| (WLOG_FORCED_MIN..=top).rev().map(|w| zparams(l, w)).find(|z| z.ws <= rest));
+        Self { budget, bufs: budget / IO_BUF, merge_io, zstd }
     }
 
-    /// Taille de l'arène : garde, pile, contexte zstd, tampons.
+    /// Tampons toujours laissés aux correctifs.
+    pub fn cow_reserve(&self) -> usize {
+        self.bufs / COW_RESERVE_DIV
+    }
+
+    /// Mémoire de la fusion : pile, lecture, sortie, contexte zstd.
+    fn merge_len(&self) -> usize {
+        STACK + 2 * self.merge_io + self.zstd.map_or(0, |z| z.ws)
+    }
+
+    /// Taille de l'arène : garde, puis le budget (la fusion tient dedans).
     pub fn arena_len(&self) -> usize {
-        GUARD + STACK + self.zstd.map_or(0, |z| z.ws) + SAVE_BUFS * IO_BUF
+        debug_assert!(self.merge_len() <= self.budget, "{self:?}");
+        GUARD + self.budget
     }
 }
 
-/// Région de la save : `[garde | pile | contexte zstd | tampons]`.
+/// Région de la save, après la page de garde. Parcours : `[tampons de la pioche]` ; fusion,
+/// dans la même mémoire : `[pile | lecture | sortie | contexte zstd]`.
 pub struct Arena {
     map: Mapping,
     pub plan: Plan,
 }
 
 impl Arena {
+    /// Comptée au registre des pages entière (surestimé : rien n'est résident avant
+    /// d'être touché), jusqu'au drop.
     pub fn new(plan: Plan) -> Result<Self, Errno> {
         let map = Mapping::new(plan.arena_len())?;
         map.guard(0, GUARD)?;
+        // SAFETY: la région vient d'être créée, à nous ; un conseil seulement.
+        unsafe { radixox_lib::sys::advise(map.ptr().as_ptr().add(GUARD).cast(), map.len() - GUARD, radixox_lib::sys::Advice::LinuxNoHugepage) };
+        radixox_lib::pages::charge(map.len() - GUARD);
         Ok(Self { map, plan })
     }
 
@@ -143,15 +177,19 @@ impl Arena {
         self.at(GUARD + STACK)
     }
 
-    fn ws(&self) -> (NonNull<u8>, usize) {
-        (self.at(GUARD + STACK), self.plan.zstd.map_or(0, |z| z.ws))
+    /// Tampons de lecture et de sortie de la fusion.
+    fn merge_bufs(&self) -> (NonNull<u8>, NonNull<u8>) {
+        (self.at(GUARD + STACK), self.at(GUARD + STACK + self.plan.merge_io))
     }
 
-    /// Le tampon `i` (`< SAVE_BUFS`), aligné sur la page.
+    fn ws(&self) -> (NonNull<u8>, usize) {
+        (self.at(GUARD + STACK + 2 * self.plan.merge_io), self.plan.zstd.map_or(0, |z| z.ws))
+    }
+
+    /// Le tampon `i` de la pioche (`< plan.bufs`), aligné sur la page.
     pub fn buf(&self, i: usize) -> NonNull<u8> {
-        debug_assert!(i < SAVE_BUFS);
-        let (_, ws) = self.ws();
-        self.at(GUARD + STACK + ws + i * IO_BUF)
+        debug_assert!(i < self.plan.bufs);
+        self.at(GUARD + i * IO_BUF)
     }
 
     pub fn len(&self) -> usize {
@@ -160,6 +198,12 @@ impl Arena {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        radixox_lib::pages::credit(self.map.len() - GUARD);
     }
 }
 
@@ -192,7 +236,8 @@ pub struct Merge {
 }
 
 impl Merge {
-    /// Lance le thread de fusion : `src` (principal puis correctifs) bout à bout, compressés
+    /// Lance le thread de fusion : la pioche doit être toute rendue (plus rien en vol), le
+    /// thread prend la même mémoire. `src` (principal puis correctifs) bout à bout, compressés
     /// dans `out` ; sans zstd (plan), les correctifs ajoutés au bout du principal (`out`
     /// ignoré). L'arène doit survivre à la fusion (la [`Merge`] est rendue avant elle).
     pub fn spawn(arena: &Arena, src: [(RawFd, u64); 2], out: RawFd) -> Result<Self, Errno> {
@@ -206,9 +251,9 @@ impl Merge {
                 let (p, n) = arena.ws();
                 (p.as_ptr(), n)
             },
-            read: arena.buf(0).as_ptr(),
-            write: arena.buf(SAVE_BUFS / 2).as_ptr(),
-            io: SAVE_BUFS / 2 * IO_BUF,
+            read: arena.merge_bufs().0.as_ptr(),
+            write: arena.merge_bufs().1.as_ptr(),
+            io: arena.plan.merge_io,
             cpus: file_cpus(),
             nice: merge_nice(),
             err: 0,
@@ -523,25 +568,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_grows_with_memory_then_caps() {
-        let small = Plan::new(0, Some(3), None);
-        assert_eq!(small.budget, SAVE_MEM_MIN);
-        assert_eq!(small.zstd.unwrap().wlog, WLOG_MIN, "{small:?}");
-        let big = Plan::new(1 << 40, Some(3), None);
-        assert_eq!(big.budget, SAVE_MEM_MAX);
-        assert_eq!(big.zstd.unwrap().wlog, WLOG_MAX, "{big:?}");
-        assert!(big.arena_len() <= SAVE_MEM_MAX, "{} > plafond", big.arena_len());
+    fn save_mem_follows_maxmemory() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(save_mem(0), SAVE_MEM_MAX, "sans limite");
+        for (max, want) in [(1, 1), (16, 1), (128, 1), (255, 1), (256, 2), (300, 2), (512, 4), (1024, 4), (1 << 20, 4)] {
+            assert_eq!(save_mem(max * MIB), want << 20, "maxmemory {max} Mio");
+        }
+    }
+
+    #[test]
+    fn plan_fits_in_budget_then_caps() {
         let mut last = 0;
-        for gib in [0u64, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024] {
-            let p = Plan::new(gib << 20, Some(3), None);
+        for mib in [1u64, 64, 256, 512, 1024, 0] {
+            let p = Plan::new(mib << 20, Some(3), None);
+            assert_eq!(p.bufs * IO_BUF, p.budget);
+            assert!(p.arena_len() <= GUARD + p.budget, "fusion hors budget à {mib} Mio : {p:?}");
             let w = p.zstd.unwrap().wlog;
-            assert!(w >= last, "fenêtre décroissante à {gib} Mio : {p:?}");
+            assert!(w >= last, "fenêtre décroissante à {mib} Mio : {p:?}");
             last = w;
         }
+        assert_eq!(Plan::new(1 << 20, Some(3), None).bufs, 16);
+        assert_eq!(Plan::new(1 << 20, Some(3), None).cow_reserve(), 4);
+        assert_eq!(Plan::new(0, Some(3), None).zstd.unwrap().wlog, WLOG_MAX);
         assert_eq!(Plan::new(1 << 30, None, None).zstd, None);
-        // fenêtre imposée : prise telle quelle, bornée à ce que lit un décodeur
-        assert_eq!(Plan::new(0, Some(3), Some(24)).zstd.unwrap().wlog, 24);
-        assert_eq!(Plan::new(0, Some(3), Some(40)).zstd.unwrap().wlog, WLOG_FORCED_MAX);
+        // fenêtre imposée : réduite à ce qui tient au budget, jamais au-delà
+        assert_eq!(Plan::new(0, Some(3), Some(12)).zstd.unwrap().wlog, 12);
+        for (max, forced) in [(1u64 << 20, 24), (0, 24), (0, 40)] {
+            let p = Plan::new(max, Some(3), Some(forced));
+            assert!(p.zstd.unwrap().wlog <= WLOG_MAX, "{p:?}");
+            assert!(p.merge_len() <= p.budget, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn arena_is_charged_while_alive() {
+        let c0 = radixox_lib::pages::charged();
+        let a = Arena::new(Plan::new(1 << 20, Some(3), None)).unwrap();
+        assert_eq!(radixox_lib::pages::charged() - c0, (a.len() - GUARD) as u64);
+        drop(a);
+        assert_eq!(radixox_lib::pages::charged(), c0);
     }
 
     /// Paire écrite dans un dossier temporaire : (principal, correctifs, sortie), contenu
@@ -570,7 +635,7 @@ mod tests {
     fn raw_merge_appends_patches_to_main() {
         let (dir, files, want) = pair("raw");
         let lens = [5_000_123, 700_001];
-        let n = merge(Plan::new(0, None, None), &files, lens);
+        let n = merge(Plan::new(1 << 20, None, None), &files, lens);
         assert_eq!(n, want.len() as u64);
         assert_eq!(std::fs::read(dir.join("m")).unwrap(), want, "principal complété");
         let _ = std::fs::remove_dir_all(&dir);
@@ -580,7 +645,7 @@ mod tests {
     fn zstd_merge_is_one_frame_of_both_files() {
         let (dir, files, want) = pair("zstd");
         let lens = [5_000_123, 700_001];
-        let n = merge(Plan::new(256 << 20, Some(3), None), &files, lens);
+        let n = merge(Plan::new(1 << 20, Some(3), None), &files, lens);
         let out = std::fs::read(dir.join("o")).unwrap();
         assert_eq!(out.len() as u64, n);
         assert!(out.len() < want.len() / 4, "compressé : {} octets", out.len());

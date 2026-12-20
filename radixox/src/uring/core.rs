@@ -1857,7 +1857,7 @@ impl Core {
             _ => self.dump_target(),
         };
         self.persist.bgsave_started(now);
-        match BgSave::start(&mut self.art, zstd_conf(), target.clone()) {
+        match BgSave::start(&mut self.art, zstd_conf(), target.clone(), self.cfg.maxmemory) {
             Ok(mut bg) => {
                 self.bgsave_seq += 1;
                 bg.id = self.bgsave_seq;
@@ -2529,6 +2529,9 @@ impl Core {
         let io_budget = (self.cfg.input_budget as u64).saturating_add(self.cfg.output_budget as u64);
         let io_used = (self.out_stats.total + self.rx_total) as u64;
         let reserve = if self.art.save_busy() { 0 } else { self.cfg.save_reserve };
+        // mémoire du BGSAVE (tampons, puis fusion) : gardée libre hors save, au registre
+        // pendant (l'arène y est comptée tant qu'elle vit)
+        let save_mem = if self.bgsave.is_some() || !self.bgsave_dead.is_empty() { 0 } else { crate::exec::merge::save_mem(self.cfg.maxmemory) as u64 };
         // comme l'E/S : ce que le système tient déjà est au registre, seul le reste du
         // budget est retiré (sinon compté deux fois : avec AOF et réplica, plus rien ne
         // tenait sous 48 Mo et l'éviction vidait la base)
@@ -2536,7 +2539,7 @@ impl Core {
         let system_used = self.system_used().min(system);
         Some(
             (self.cfg.maxmemory + io_used.min(io_budget) + system_used)
-                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes()),
+                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + save_mem + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes()),
         )
     }
 
@@ -2674,7 +2677,7 @@ impl Core {
         let cow = self.art.last_save_cow();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_bytes:{}\r\nsave_cow_heavy:{}\r\nsave_cow_heavy_bytes:{}\r\nsave_cow_detached:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\nsave_buffers:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_bytes:{}\r\nsave_cow_heavy:{}\r\nsave_cow_heavy_bytes:{}\r\nsave_cow_detached:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2683,6 +2686,7 @@ impl Core {
             self.live_estimate(),
             self.oom_limit().unwrap_or(0),
             self.cfg.save_reserve,
+            crate::exec::merge::save_mem(self.cfg.maxmemory),
             self.oom_rejected,
             self.evicted_keys,
             self.cfg.min_clients,
@@ -2737,10 +2741,13 @@ impl Core {
         cfg.maxmemory = max;
         cfg.derive_min_clients();
         let open = self.open_conns() as u64;
-        let parts = io.saturating_add(self.cfg.save_reserve).saturating_add(cfg.conn_reserve(open, cfg.accept_room(open, 0)));
+        let parts = io
+            .saturating_add(self.cfg.save_reserve)
+            .saturating_add(crate::exec::merge::save_mem(max) as u64)
+            .saturating_add(cfg.conn_reserve(open, cfg.accept_room(open, 0)));
         if parts >= max {
             return Err(format!(
-                "maxmemory {max} : input and output budgets, save reserve and client reserve ({parts} bytes) leave nothing for data"
+                "maxmemory {max} : input and output budgets, save reserves and client reserve ({parts} bytes) leave nothing for data"
             ));
         }
         Ok(())

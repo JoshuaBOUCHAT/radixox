@@ -1162,10 +1162,10 @@ pub fn main() -> Result<()> {
             if !output_set {
                 cfg.output_budget = crate::uring::io_budget_for(max);
             }
-            let parts = cfg.input_budget as u64 + cfg.output_budget as u64 + cfg.save_reserve;
+            let parts = cfg.input_budget as u64 + cfg.output_budget as u64 + cfg.save_reserve + crate::exec::merge::save_mem(max) as u64;
             if parts >= max {
                 return Err(Error::msg(format!(
-                    "RADIXOX_MAXMEMORY ({max} o) : budgets d'entrée et de sortie et réserve de save ({parts} o) ne laissent rien aux données"
+                    "RADIXOX_MAXMEMORY ({max} o) : budgets d'entrée et de sortie et réserves de save ({parts} o) ne laissent rien aux données"
                 )));
             }
         }
