@@ -39,7 +39,7 @@ use common::CollisionBuckets;
 use hash::HashNode;
 pub use compact::ValCompaction;
 pub use overflow::{HashOverflow, SetOverflow};
-pub use save::{PART_HASH, PART_SET, ValSer};
+pub use save::{BigPart, PART_HASH, PART_SET, SAVE_BIG_MIN, ValSer};
 use set::SetNode;
 
 // Toutes les variantes doivent porter leur `node_type` au même offset : c'est

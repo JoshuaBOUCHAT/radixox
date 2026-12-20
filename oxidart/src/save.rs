@@ -51,7 +51,7 @@ use core::mem::ManuallyDrop;
 use radixox_lib::save_barrier::BitSet;
 
 use crate::node::{EntryRef, Node};
-use crate::save_big::{BigStack, Popped};
+use crate::save_big::{BigStack, Claim, Val};
 use crate::value::{Tag, ValUnion};
 
 /// Chaîne écrite telle quelle dans les correctifs au vidage d'un nœud : au-delà, elle
@@ -302,6 +302,75 @@ impl OxidSave {
         self.absorb_zset_parts();
         self.absorb_bitset_parts();
         self.absorb_list_parts();
+        self.absorb_big_parts();
+    }
+
+    /// Des morceaux vidés attendent d'être repris (hors du budget de la save).
+    fn parts_pending(&self) -> bool {
+        valart().save_parts_len() > 0
+            || valart().save_big_len() > 0
+            || crate::zset::save::parts_len() > 0
+            || crate::zset::save::big_len() > 0
+            || crate::bitset::save::parts_len() > 0
+            || crate::list::save::parts_len() > 0
+            || crate::list::save::big_len() > 0
+    }
+
+    /// Grosses entrées vidées par les conteneurs → pile des grosses valeurs (clé T0 de leur
+    /// racine ; une racine sans clé, conteneur expiré à T0 : rendues).
+    fn absorb_big_parts(&mut self) {
+        if valart().save_big_len() > 0 {
+            for p in valart().save_take_big() {
+                let Some((key, exp)) = self.binds.get(&bind_key(NS_VAL, p.root)).cloned() else { continue };
+                match p.val {
+                    Some(v) => self.stack_part(&key, exp, format::T_HASH_PART, &p.field, Val::Bytes(v)),
+                    None => self.stack_part(&key, exp, format::T_SET_PART, &[], Val::Bytes(p.field)),
+                }
+            }
+        }
+        if crate::zset::save::big_len() > 0 {
+            for (zset, score, h) in crate::zset::save::take_big() {
+                let Some((key, exp)) = self.binds.get(&bind_key(NS_ZSET, zset)).cloned() else { continue };
+                let len = crate::zset::large::member(h).len() as u32;
+                let sec = crate::zset::decode_score(score).to_le_bytes();
+                self.stack_part(&key, exp, format::T_ZSET_PART, &sec, Val::Handle { h, len });
+            }
+        }
+        if crate::list::save::big_len() > 0 {
+            for (b, vals) in crate::list::save::take_big() {
+                self.stack_list_block(b, vals);
+            }
+        }
+    }
+
+    /// Bloc de List vidé à grosse valeur : toutes ses valeurs (clonées) en une entrée de la
+    /// pile, un seul morceau ; pas de place : recopié dans les correctifs.
+    fn stack_list_block(&mut self, b: u32, vals: Vec<SharedByte>) {
+        let body = vals.len() * crate::save_big::slot_len(0);
+        let held: u64 = vals.iter().map(|v| v.len() as u64).sum();
+        let n = vals.len() as u64;
+        let steals = self.big.steals();
+        // une seule entrée : rien n'est pris si elle ne tient pas
+        let mut it = vals.iter();
+        if self.big.push_entry(&b.to_le_bytes(), format::T_LIST_PART, None, body, it.by_ref().map(|v| (Vec::new(), Val::Bytes(v.clone())))) {
+            self.stats.big_stolen += self.big.steals() - steals;
+            self.stats.heavy += n;
+            self.stats.heavy_bytes += held;
+            return;
+        }
+        self.stats.big_inline += n;
+        let t = self.cow.tail();
+        let before = t.len();
+        put_head(t, format::T_LIST_PART, 0, b"", None);
+        put_varint(t, b as u64);
+        put_varint(t, n);
+        for v in &vals {
+            put_bytes(t, v);
+        }
+        t.push(0);
+        let k = t.len() - before;
+        self.cow.grew(k);
+        self.stats.cow_bytes += k as u64;
     }
 
     /// Blocs de List vidés → correctifs `T_LIST_PART` (clé vide : le bloc désigne son trou ;
@@ -577,8 +646,11 @@ impl OxidSave {
                 let b = unsafe { (*val.bytes).clone() };
                 let len = b.len() as u64;
                 let steals = self.big.steals();
-                match self.big.push(key, format::T_STRING, exp, &[], b) {
+                match self.big.push(key, format::T_STRING, exp, &[], Val::Bytes(b)) {
                     Ok(()) => {
+                        // SAFETY: tag Bytes, valeur active (le clone a les mêmes octets).
+                        unsafe { inline_terms(&mut self.cow_digest, key, tag, val, exp) };
+                        self.stats.leaves += 1;
                         self.stats.big_stolen += self.big.steals() - steals;
                         self.stats.heavy += 1;
                         self.stats.heavy_bytes += len;
@@ -621,65 +693,221 @@ impl OxidSave {
     }
 }
 
-/// Grande chaîne dépilée, en cours d'écriture dans le flux des correctifs : en-tête
-/// (clé complète, longueur), puis ses octets.
+/// Entrée de la pile des grosses valeurs en cours d'écriture, en **un** enregistrement :
+/// en-tête (clé complète, nombre de valeurs), chaque valeur (son début, puis ses octets
+/// lus en place), la fin. Les valeurs sortent de la pile une à une ([`BigStack::next`]).
 pub(crate) struct BigOut {
-    head: Vec<u8>,
-    val: SharedByte,
-    /// Octets déjà partis (en-tête puis valeur).
-    off: usize,
+    claim: Claim,
+    /// Octets à écrire avant la valeur en cours : en-tête, début d'entrée, ou fin.
+    buf: Vec<u8>,
+    buf_off: usize,
+    val: Option<Val>,
+    val_off: usize,
+    /// Fin de l'enregistrement mise dans `buf`.
+    ended: bool,
+    sec: Vec<u8>,
+}
+
+/// Octets d'une valeur de la pile.
+fn val_bytes(v: &Val) -> &[u8] {
+    match v {
+        Val::Bytes(b) => b,
+        // SAFETY: poignée gardée jusqu'à la fin de la save ; relue à chaque appel (le GC
+        // peut déplacer son objet entre deux).
+        Val::Handle { h, .. } => crate::zset::large::member(*h),
+    }
 }
 
 impl BigOut {
-    fn total(&self) -> usize {
-        self.head.len() + self.val.len()
+    fn new(claim: Claim, key: &[u8], t0: u64) -> Self {
+        let mut buf = Vec::with_capacity(key.len() + 24);
+        let ttl = claim.exp.map(|e| e.saturating_sub(t0));
+        match claim.ty {
+            format::T_STRING => put_head(&mut buf, claim.ty, 0, key, ttl),
+            format::T_LIST_PART => {
+                // clé = numéro du bloc ; l'enregistrement n'a pas de clé
+                put_head(&mut buf, claim.ty, 0, b"", None);
+                put_varint(&mut buf, u32::from_le_bytes(key.try_into().expect("bloc de List")) as u64);
+                put_varint(&mut buf, claim.count as u64);
+            }
+            _ => {
+                put_head(&mut buf, claim.ty, 0, key, ttl);
+                put_varint(&mut buf, claim.count as u64);
+            }
+        }
+        BigOut { claim, buf, buf_off: 0, val: None, val_off: 0, ended: false, sec: Vec::new() }
     }
 
+    /// Octets de la valeur en cours pas encore partis.
     fn left(&self) -> usize {
-        self.total() - self.off
+        self.val.as_ref().map_or(0, |v| v.len() - self.val_off)
     }
 
     fn done(&self) -> bool {
-        self.off == self.total()
+        self.ended && self.buf_off == self.buf.len()
+    }
+
+    /// Début de l'entrée de la valeur `len` (clé secondaire `sec`), selon le type.
+    fn put_prefix(&mut self, len: usize) {
+        self.buf.clear();
+        self.buf_off = 0;
+        match self.claim.ty {
+            format::T_HASH_PART => put_bytes(&mut self.buf, &self.sec),
+            // score f64 LE
+            format::T_ZSET_PART => self.buf.extend_from_slice(&self.sec),
+            _ => {}
+        }
+        put_varint(&mut self.buf, len as u64);
     }
 
     /// Copie la suite dans `dst` : octets copiés.
-    fn move_to(&mut self, dst: &mut [u8]) -> usize {
+    fn move_to(&mut self, stack: &mut BigStack, dst: &mut [u8]) -> usize {
         let mut n = 0;
-        while n < dst.len() && !self.done() {
-            let (src, at) = if self.off < self.head.len() { (&self.head[..], self.off) } else { (&self.val[..], self.off - self.head.len()) };
-            let k = (src.len() - at).min(dst.len() - n);
-            dst[n..n + k].copy_from_slice(&src[at..at + k]);
-            n += k;
-            self.off += k;
+        loop {
+            if self.buf_off < self.buf.len() {
+                let k = (self.buf.len() - self.buf_off).min(dst.len() - n);
+                dst[n..n + k].copy_from_slice(&self.buf[self.buf_off..self.buf_off + k]);
+                n += k;
+                self.buf_off += k;
+                if self.buf_off < self.buf.len() {
+                    return n;
+                }
+            } else if let Some(v) = &self.val {
+                let src = val_bytes(v);
+                let k = (src.len() - self.val_off).min(dst.len() - n);
+                dst[n..n + k].copy_from_slice(&src[self.val_off..self.val_off + k]);
+                n += k;
+                self.val_off += k;
+                if self.val_off < src.len() {
+                    return n;
+                }
+                // clone rendu ici (hors des commandes)
+                self.val = None;
+            } else if self.ended {
+                return n;
+            } else {
+                match stack.next(&self.claim, &mut self.sec) {
+                    Some(v) => {
+                        self.put_prefix(v.len());
+                        self.val = Some(v);
+                        self.val_off = 0;
+                    }
+                    None => {
+                        self.buf.clear();
+                        self.buf_off = 0;
+                        if self.claim.ty != format::T_STRING {
+                            self.buf.push(0);
+                        }
+                        self.ended = true;
+                    }
+                }
+            }
         }
-        n
     }
 
-    fn drain_into(mut self, out: &mut Vec<u8>) {
-        let at = out.len();
-        out.resize(at + self.left(), 0);
-        self.move_to(&mut out[at..]);
+    /// Tout le reste dans `out` (par morceaux de [`CowBuf::CHUNK`]).
+    fn drain_into(&mut self, stack: &mut BigStack, out: &mut Vec<u8>) {
+        while !self.done() {
+            let at = out.len();
+            out.resize(at + CowBuf::CHUNK, 0);
+            let n = self.move_to(stack, &mut out[at..]);
+            out.truncate(at + n);
+        }
     }
 }
 
 impl OxidSave {
-    /// Dépile la grosse valeur suivante dans `big_out` : `false` s'il n'y en a plus.
+    /// Réserve l'entrée suivante de la pile dans `big_out` : `false` s'il n'y en a plus.
     fn start_big(&mut self) -> bool {
-        let (mut key, mut sec) = (Vec::new(), Vec::new());
-        let Some(Popped { ty, exp, val }) = self.big.pop(&mut key, &mut sec) else { return false };
-        debug_assert!(sec.is_empty() && ty == format::T_STRING, "v1 : chaînes seules");
-        let mut head = Vec::with_capacity(key.len() + 24);
-        put_head(&mut head, ty, 0, &key, exp.map(|e| e - self.t0));
-        put_varint(&mut head, val.len() as u64);
-        let v = ValUnion { bytes: ManuallyDrop::new(val) };
-        // SAFETY: tag Bytes, valeur active.
-        unsafe { inline_terms(&mut self.cow_digest, &key, Tag::Bytes, &v, exp) };
-        let val = ManuallyDrop::into_inner(unsafe { v.bytes });
-        self.stats.leaves += 1;
-        self.stats.cow_bytes += (head.len() + val.len()) as u64;
-        self.big_out = Some(BigOut { head, val, off: 0 });
+        let mut key = Vec::new();
+        let Some(c) = self.big.claim(&mut key) else { return false };
+        self.big_out = Some(BigOut::new(c, &key, self.t0));
         true
+    }
+
+    /// Avance l'entrée en cours dans `dst` (pour la finir avant tout autre octet du flux) :
+    /// octets copiés ; finie, sa place est rendue à la pile.
+    fn move_big(&mut self, dst: &mut [u8]) -> usize {
+        let Some(o) = &mut self.big_out else { return 0 };
+        let n = o.move_to(&mut self.big, dst);
+        self.stats.cow_bytes += n as u64;
+        if o.done() {
+            let o = self.big_out.take().expect("entrée en cours");
+            self.big.release(o.claim);
+        }
+        n
+    }
+
+    /// Toute la pile (l'entrée en cours d'abord) dans `out`.
+    fn drain_big(&mut self, out: &mut Vec<u8>) {
+        loop {
+            if let Some(o) = &mut self.big_out {
+                let before = out.len();
+                o.drain_into(&mut self.big, out);
+                self.stats.cow_bytes += (out.len() - before) as u64;
+                let o = self.big_out.take().expect("entrée en cours");
+                self.big.release(o.claim);
+            }
+            if !self.start_big() {
+                return;
+            }
+        }
+    }
+
+    /// Grosse valeur d'un conteneur vidé (`part` : `T_*_PART`) gardée dans la pile, avec
+    /// son terme du condensé ; pas de place : recopiée en un morceau d'une entrée.
+    fn stack_part(&mut self, key: &[u8], exp: Option<u64>, part: u8, sec: &[u8], val: Val) {
+        let (ty, ent) = match part {
+            format::T_HASH_PART => (format::T_HASH, Ent::Hash),
+            format::T_SET_PART => (format::T_SET, Ent::Set),
+            _ => (format::T_ZSET, Ent::ZSet),
+        };
+        let bytes = val_bytes(&val);
+        let mut h = digest::prefix(key, ty, exp);
+        if ent == Ent::Hash {
+            digest::part(&mut h, sec);
+        }
+        digest::part(&mut h, bytes);
+        if ent == Ent::ZSet {
+            digest::part(&mut h, sec);
+        }
+        self.cow_digest.add(h);
+        self.stats.leaves += 1;
+        let len = bytes.len() as u64;
+        let steals = self.big.steals();
+        let pushed = match val {
+            // un enregistrement de ZSet est trié : un gros membre par entrée (ceux d'un même
+            // ZSet viennent de feuilles différentes, dans n'importe quel ordre)
+            Val::Handle { h, len } => {
+                let one = core::iter::once((sec.to_vec(), Val::Handle { h, len }));
+                if self.big.push_entry(key, part, exp, crate::save_big::slot_len(sec.len()), one) { Ok(()) } else { Err(Val::Handle { h, len }) }
+            }
+            val => self.big.push(key, part, exp, sec, val),
+        };
+        match pushed {
+            Ok(()) => {
+                self.stats.big_stolen += self.big.steals() - steals;
+                self.stats.heavy += 1;
+                self.stats.heavy_bytes += len;
+            }
+            Err(val) => {
+                self.stats.big_inline += 1;
+                let t = self.cow.tail();
+                let before = t.len();
+                put_head(t, part, 0, key, exp.map(|e| e.saturating_sub(self.t0)));
+                put_varint(t, 1);
+                match ent {
+                    Ent::Hash => put_bytes(t, sec),
+                    Ent::ZSet => t.extend_from_slice(sec),
+                    _ => {}
+                }
+                put_bytes(t, val_bytes(&val));
+                t.push(0);
+                let n = t.len() - before;
+                self.cow.grew(n);
+                self.stats.cow_bytes += n as u64;
+            }
+        }
     }
 }
 
@@ -699,18 +927,31 @@ impl OxidArt {
     pub fn save_cow_move(&mut self, dst: &mut [u8]) -> usize {
         let mut n = 0;
         loop {
-            if let Some(o) = &mut self.save.big_out {
-                n += o.move_to(&mut dst[n..]);
-                if !o.done() {
-                    return n;
-                }
-                self.save.big_out = None;
+            n += self.save.move_big(&mut dst[n..]);
+            if self.save.big_out.is_some() {
+                return n;
             }
             n += self.save.cow.move_to(&mut dst[n..]);
             if n == dst.len() || !self.save.start_big() {
                 return n;
             }
         }
+    }
+
+    /// Morceaux vidés par les conteneurs repris tout de suite (correctifs, pile des grosses
+    /// valeurs) : ils n'attendent pas la prochaine tranche du parcours hors du budget, et
+    /// comptent pour garer les écrivains.
+    pub fn save_absorb_parts(&mut self) {
+        if self.save.active && self.save.parts_pending() {
+            self.save.absorb_parts();
+        }
+    }
+
+    /// Quelque chose attend le flux des correctifs : correctifs en mémoire, morceaux des
+    /// conteneurs pas encore repris, grosses valeurs.
+    pub fn save_cow_pending(&self) -> bool {
+        self.save.active
+            && (self.save.cow.len() > 0 || self.save.parts_pending() || self.save_big_pending() > 0)
     }
 
     /// Grosses valeurs pas encore écrites (pile, et celle en cours) : la save les dépile
@@ -1545,18 +1786,6 @@ impl OxidArt {
                     self.save.walk_done = true;
                     cur.phase = Phase::Heavy;
                 }
-                Phase::Heavy if self.save.big.len() > 0 => {
-                    // non dépilées par l'appelant : écrites ici, dans la sortie du curseur
-                    let mut sec = Vec::new();
-                    let p = self.save.big.pop(&mut cur.path, &mut sec).expect("grosse valeur");
-                    debug_assert!(sec.is_empty() && p.ty == format::T_STRING);
-                    let v = ValUnion { bytes: ManuallyDrop::new(p.val) };
-                    prefetch_value(Tag::Bytes, &v);
-                    sub(&mut budget, 1);
-                    cur.record(Tag::Bytes, &v, p.exp, true, self.save.t0);
-                    // SAFETY: le clone dépilé, rendu ici (le curseur a pris le sien).
-                    drop(ManuallyDrop::into_inner(unsafe { v.bytes }));
-                }
                 Phase::Heavy => match self.save.heavy.pop() {
                     Some(h) => {
                         cur.path.clear();
@@ -1576,10 +1805,8 @@ impl OxidArt {
                 }
                 Phase::Tail => {
                     self.save.absorb_parts();
-                    // la grande chaîne commencée dans le flux des correctifs d'abord
-                    if let Some(o) = self.save.big_out.take() {
-                        o.drain_into(out);
-                    }
+                    // l'entrée commencée dans le flux des correctifs d'abord, puis la pile
+                    self.save.drain_big(out);
                     self.save.cow.drain_into(out);
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
                     out.push(format::T_END);

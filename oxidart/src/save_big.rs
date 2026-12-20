@@ -11,19 +11,22 @@
 //! ([`replace_stolen`](BigStack::replace_stolen)) ; tant qu'il y en a, le serveur gare
 //! les écrivains (SAVE_DESIGN.md, « Budget fixe, rien de plus »).
 //!
-//! **Entrée**, dans un bloc, empilée vers le haut, son en-tête au sommet (lu en
-//! dépilant) :
+//! **Entrée**, dans un bloc, empilée vers le haut, son en-tête au sommet :
 //!
 //! ```text
 //! [clé][valeur]…[valeur][en-tête]
-//! valeur   = [clé secondaire][len u32][SharedByte]   (clé secondaire vide : chaîne)
-//! en-tête  = Head { klen, body, count, ty, exp }
+//! valeur   = [len u32 de la clé secondaire][charge 8 o][clé secondaire]
+//! charge   = SharedByte (clone)  |  poignée u32 + longueur u32 (membre de ZSet)
+//! en-tête  = Head { klen, body, skip, count, ty, flags, exp }
 //! ```
 //!
-//! La clé secondaire (champ d'un Hash, plus tard) reste en ligne : le format ne dépend pas
-//! du type. On dépile une valeur à la fois (la dernière de l'entrée du sommet) ; la clé
-//! part avec la dernière. Une entrée tient dans un bloc ; une entrée trop grande (clé
-//! énorme) n'est pas empilée.
+//! Le format ne dépend pas du type : la clé secondaire (champ d'un Hash, score d'un
+//! membre de ZSet, vide sinon) reste en ligne. Une entrée = les valeurs d'une clé, écrites
+//! en **un** enregistrement : l'émetteur la **réserve** ([`BigStack::claim`]), lit ses
+//! valeurs dans l'ordre d'empilement ([`BigStack::next`]) pendant que d'autres entrées
+//! arrivent par-dessus, puis la marque écrite ([`BigStack::release`]) ; sa place revient
+//! quand elle arrive au sommet. Une entrée tient dans un bloc ; une entrée trop grande
+//! (clé énorme) n'est pas empilée.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -45,17 +48,56 @@ struct Head {
     klen: u32,
     /// Octets des valeurs (entre la clé et l'en-tête).
     body: u32,
+    /// Octets des valeurs déjà parties (depuis le début du corps : une entrée réservée se
+    /// lit dans l'ordre d'empilement).
+    skip: u32,
     /// Valeurs restantes.
     count: u32,
     /// Type d'enregistrement (`format::T_*`).
     ty: u8,
-    has_exp: u8,
+    flags: u8,
     exp: u64,
 }
 
+/// L'entrée a une échéance.
+const F_EXP: u8 = 1;
+/// Ses valeurs sont des poignées (membres de ZSet, gardés par la save) : rien à rendre.
+const F_HANDLES: u8 = 2;
+/// Réservée par un émetteur ([`Claim`]) : plus rien ne s'y ajoute.
+const F_CLAIMED: u8 = 4;
+/// Écrite : sa place revient quand elle arrive au sommet.
+const F_DEAD: u8 = 8;
+
 const HEAD: usize = size_of::<Head>();
-/// Fin fixe d'une valeur : longueur de la clé secondaire, puis le pointeur.
-const SLOT_TAIL: usize = size_of::<u32>() + size_of::<SharedByte>();
+/// Début fixe d'une valeur : longueur de la clé secondaire, puis la charge (pointeur ou
+/// poignée). La clé secondaire suit.
+const SLOT_HEAD: usize = size_of::<u32>() + PAYLOAD;
+/// Charge d'une valeur : un `SharedByte`, ou une poignée et sa longueur.
+const PAYLOAD: usize = size_of::<SharedByte>();
+const _: () = assert!(PAYLOAD == 2 * size_of::<u32>());
+
+/// Octets d'une valeur de clé secondaire `sec` dans un bloc.
+pub(crate) const fn slot_len(sec: usize) -> usize {
+    SLOT_HEAD + sec
+}
+
+/// Une valeur gardée.
+pub(crate) enum Val {
+    /// Clone possédé (rc + 1).
+    Bytes(SharedByte),
+    /// Poignée d'un membre de ZSet (libération différée jusqu'à la fin de la save) et la
+    /// longueur de ses octets utiles.
+    Handle { h: u32, len: u32 },
+}
+
+impl Val {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Val::Bytes(b) => b.len(),
+            Val::Handle { len, .. } => *len as usize,
+        }
+    }
+}
 
 /// Alignement d'un bloc emprunté au tas (une ligne de cache).
 const STOLEN_ALIGN: usize = 64;
@@ -72,17 +114,21 @@ struct Block {
     stolen: bool,
 }
 
-/// Valeur dépilée.
-pub(crate) struct Popped {
+/// Entrée réservée par un émetteur : son bloc et la fin de son en-tête (stables : une
+/// entrée ne bouge pas, un bloc remplacé garde sa place).
+pub(crate) struct Claim {
+    block: usize,
+    end: usize,
     pub(crate) ty: u8,
     pub(crate) exp: Option<u64>,
-    pub(crate) val: SharedByte,
+    /// Valeurs à écrire (au moment de la réservation).
+    pub(crate) count: u32,
 }
 
 #[derive(Default)]
 pub(crate) struct BigStack {
-    /// Blocs prêtés ; `0..=top` contiennent des entrées (le sommet dans `top`), ceux
-    /// au-delà sont vides (prêts d'avance).
+    /// Blocs ; `0..=top` contiennent des entrées (le sommet dans `top`), ceux au-delà
+    /// sont vides (prêts d'avance).
     blocks: Vec<Block>,
     top: usize,
     /// Valeurs gardées, et leurs octets (ce que la pile tient en vie).
@@ -114,22 +160,22 @@ impl BigStack {
         true
     }
 
-    /// Rend au tas le bloc emprunté `i` (son contenu est parti ou recopié).
+    /// Rend au tas le bloc emprunté `i` (vide, ou son contenu recopié ailleurs).
     fn free_stolen(&mut self, i: usize) {
         let b = self.blocks.remove(i);
         debug_assert!(b.stolen);
-        // SAFETY: alloué par `steal` avec ce layout ; les clones qu'il portait sont partis
-        // (dépilés ou recopiés bit à bit ailleurs).
+        // SAFETY: alloué par `steal` avec ce layout ; les valeurs qu'il portait sont
+        // parties (écrites ou recopiées bit à bit ailleurs).
         unsafe { dealloc(b.ptr.as_ptr(), stolen_layout()) };
         self.stolen -= 1;
     }
 
-    /// Blocs empruntés vides (au-delà du sommet, ou le sommet vide de la pile vide)
-    /// rendus au tas tout de suite.
+    /// Blocs empruntés vides (au-delà du sommet, ou le sommet vide) rendus au tas tout de
+    /// suite.
     fn free_stolen_empties(&mut self) {
         for i in (0..self.blocks.len()).rev() {
             let b = &self.blocks[i];
-            if b.stolen && b.used == 0 && (i > self.top || self.count == 0) {
+            if b.stolen && b.used == 0 && i >= self.top {
                 self.free_stolen(i);
             }
         }
@@ -146,8 +192,8 @@ impl BigStack {
     pub(crate) unsafe fn replace_stolen(&mut self, ptr: NonNull<u8>) -> bool {
         let Some(i) = self.blocks.iter().position(|b| b.stolen) else { return false };
         let (old, used) = (self.blocks[i].ptr, self.blocks[i].used);
-        // SAFETY: deux blocs distincts de `BLOCK` octets ; les clones sont déplacés bit à
-        // bit, l'ancien bloc est libéré sans les rendre.
+        // SAFETY: deux blocs distincts de `BLOCK` octets ; les valeurs sont déplacées bit
+        // à bit, l'ancien bloc est libéré sans les rendre.
         unsafe {
             ptr::copy_nonoverlapping(old.as_ptr(), ptr.as_ptr(), used);
             dealloc(old.as_ptr(), stolen_layout());
@@ -167,8 +213,8 @@ impl BigStack {
         self.steals
     }
 
-    /// Un bloc de plus serait utile : aucun prêté, ou pas de bloc vide d'avance et le
-    /// sommet à moitié plein.
+    /// Un bloc de plus serait utile : aucun, ou pas de bloc vide d'avance et le sommet à
+    /// moitié plein.
     pub(crate) fn wants_block(&self) -> bool {
         match self.blocks.last() {
             None => true,
@@ -180,7 +226,7 @@ impl BigStack {
     pub(crate) fn take_empty(&mut self) -> Option<NonNull<u8>> {
         self.free_stolen_empties();
         let spare = self.blocks.len() > self.top + 1 && self.blocks[self.top].used < BLOCK / 2;
-        let all_empty = self.blocks.len() > 1 && self.count == 0;
+        let all_empty = self.blocks.len() > 1 && self.blocks.iter().all(|b| b.used == 0);
         if !(spare || all_empty) {
             return None;
         }
@@ -208,23 +254,30 @@ impl BigStack {
     }
 
     fn at(&self, b: usize, off: usize) -> *mut u8 {
-        // SAFETY: `off ≤ BLOCK`, dans le bloc prêté (contrat de `lend`).
+        // SAFETY: `off ≤ BLOCK`, dans le bloc (contrat de `lend`, ou `steal`).
         unsafe { self.blocks[b].ptr.as_ptr().add(off) }
     }
 
-    fn head(&self) -> Option<Head> {
-        let b = self.blocks.get(self.top)?;
-        if b.used == 0 {
-            return None;
-        }
+    /// En-tête de l'entrée qui finit à `end` dans le bloc `b`.
+    fn head_at(&self, b: usize, end: usize) -> Head {
         // SAFETY: une entrée finit par son en-tête, écrit par `push`.
-        Some(unsafe { ptr::read_unaligned(self.at(self.top, b.used - HEAD).cast::<Head>()) })
+        unsafe { ptr::read_unaligned(self.at(b, end - HEAD).cast::<Head>()) }
     }
 
-    fn put_head(&mut self, h: Head) {
-        let used = self.blocks[self.top].used;
-        // SAFETY: `used ≥ HEAD` (place réservée par l'appelant), dans le bloc.
-        unsafe { ptr::write_unaligned(self.at(self.top, used - HEAD).cast::<Head>(), h) };
+    fn put_head_at(&mut self, b: usize, end: usize, h: Head) {
+        // SAFETY: en-tête d'une entrée écrite par `push`, dans le bloc.
+        unsafe { ptr::write_unaligned(self.at(b, end - HEAD).cast::<Head>(), h) };
+    }
+
+    /// Début de l'entrée d'en-tête `h` qui finit à `end`.
+    fn start_of(h: &Head, end: usize) -> usize {
+        end - HEAD - h.body as usize - h.klen as usize
+    }
+
+    /// En-tête de l'entrée du sommet.
+    fn head(&self) -> Option<Head> {
+        let b = self.blocks.get(self.top)?;
+        (b.used > 0).then(|| self.head_at(self.top, b.used))
     }
 
     /// Écrit `bytes` au sommet du bloc `top`, qui a la place.
@@ -236,25 +289,57 @@ impl BigStack {
         self.blocks[self.top].used += bytes.len();
     }
 
-    fn put_slot(&mut self, sec: &[u8], val: SharedByte) {
-        self.put(sec);
+    fn put_slot(&mut self, sec: &[u8], val: Val) {
         self.put(&(sec.len() as u32).to_le_bytes());
         let used = self.blocks[self.top].used;
-        // SAFETY: place vérifiée ; le clone est déplacé dans le bloc (rendu au dépilage).
-        unsafe { ptr::write_unaligned(self.at(self.top, used).cast::<SharedByte>(), val) };
-        self.blocks[self.top].used += size_of::<SharedByte>();
+        let p = self.at(self.top, used);
+        // SAFETY: place vérifiée ; la valeur est déplacée dans le bloc (rendue à l'écriture
+        // ou par `clear`).
+        unsafe {
+            match val {
+                Val::Bytes(b) => ptr::write_unaligned(p.cast::<SharedByte>(), b),
+                Val::Handle { h, len } => {
+                    ptr::write_unaligned(p.cast::<u32>(), h);
+                    ptr::write_unaligned(p.add(4).cast::<u32>(), len);
+                }
+            }
+        }
+        self.blocks[self.top].used += PAYLOAD;
+        self.put(sec);
     }
 
-    /// Empile la valeur `val` (clone possédé) de `key` : ajoutée à l'entrée du sommet si
-    /// elle a la même clé, le même type et la même échéance, sinon dans une entrée neuve.
-    /// Pas de place (aucun bloc libre, entrée plus grande qu'un bloc) : la valeur est
-    /// rendue, à recopier par l'appelant.
-    pub(crate) fn push(&mut self, key: &[u8], ty: u8, exp: Option<u64>, sec: &[u8], val: SharedByte) -> Result<(), SharedByte> {
-        let slot = sec.len() + SLOT_TAIL;
+    /// Le sommet a la place d'une entrée de `need` octets, au besoin dans le bloc suivant
+    /// (vide, ou emprunté au tas) : `false` sinon.
+    fn room_for(&mut self, need: usize) -> bool {
+        if need > BLOCK {
+            return false;
+        }
+        if self.blocks.get(self.top).is_some_and(|b| b.used + need <= BLOCK) {
+            return true;
+        }
+        let next = if self.blocks.get(self.top).is_none_or(|b| b.used == 0) { self.top } else { self.top + 1 };
+        if next >= self.blocks.len() && !self.steal() {
+            return false;
+        }
+        self.top = next.min(self.blocks.len() - 1);
+        true
+    }
+
+    fn handles(val: &Val) -> bool {
+        matches!(val, Val::Handle { .. })
+    }
+
+    /// Empile la valeur `val` de `key` (clé secondaire `sec`) : ajoutée à l'entrée du
+    /// sommet si elle a la même clé, le même type et la même échéance (et n'est pas
+    /// réservée), sinon dans une entrée neuve. Pas de place (entrée plus grande qu'un
+    /// bloc, tas épuisé) : la valeur est rendue, à recopier par l'appelant.
+    pub(crate) fn push(&mut self, key: &[u8], ty: u8, exp: Option<u64>, sec: &[u8], val: Val) -> Result<(), Val> {
+        let slot = slot_len(sec.len());
         let len = val.len() as u64;
+        let flags = Self::flags(exp, &val);
         if let Some(mut h) = self.head()
             && h.ty == ty
-            && (h.has_exp != 0) == exp.is_some()
+            && h.flags == flags
             && { h.exp } == exp.unwrap_or(0)
             && self.blocks[self.top].used + slot <= BLOCK
             && self.top_key(&h) == key
@@ -265,80 +350,179 @@ impl BigStack {
             self.blocks[self.top].used += HEAD;
             h.body += slot as u32;
             h.count += 1;
-            self.put_head(h);
+            let end = self.blocks[self.top].used;
+            self.put_head_at(self.top, end, h);
         } else {
-            let need = key.len() + slot + HEAD;
-            if need > BLOCK {
+            if !self.room_for(key.len() + slot + HEAD) {
                 return Err(val);
             }
-            if self.blocks.get(self.top).is_none_or(|b| b.used + need > BLOCK) {
-                // bloc suivant (vide) s'il y en a un, sinon emprunté au tas
-                let next = if self.blocks.get(self.top).is_none_or(|b| b.used == 0) { self.top } else { self.top + 1 };
-                if next >= self.blocks.len() && !self.steal() {
-                    return Err(val);
-                }
-                let next = next.min(self.blocks.len() - 1);
-                self.top = next;
-            }
-            self.put(key);
-            self.put_slot(sec, val);
-            self.blocks[self.top].used += HEAD;
-            self.put_head(Head { klen: key.len() as u32, body: slot as u32, count: 1, ty, has_exp: exp.is_some() as u8, exp: exp.unwrap_or(0) });
+            self.new_entry(key, ty, flags, exp);
+            self.add_to_entry(sec, val, slot);
         }
         self.count += 1;
         self.held += len;
         Ok(())
     }
 
+    /// Empile toutes les valeurs `vals` de `key` dans **une seule** entrée neuve (un seul
+    /// enregistrement à l'écriture : morceau d'un bloc de List). `body` : octets des
+    /// valeurs (somme des [`slot_len`]). Pas de place : rien n'est pris, `false`.
+    pub(crate) fn push_entry(&mut self, key: &[u8], ty: u8, exp: Option<u64>, body: usize, vals: impl Iterator<Item = (Vec<u8>, Val)>) -> bool {
+        if !self.room_for(key.len() + body + HEAD) {
+            return false;
+        }
+        let mut first = true;
+        for (sec, val) in vals {
+            if first {
+                self.new_entry(key, ty, Self::flags(exp, &val), exp);
+                first = false;
+            }
+            let len = val.len() as u64;
+            let slot = slot_len(sec.len());
+            self.add_to_entry(&sec, val, slot);
+            self.count += 1;
+            self.held += len;
+        }
+        true
+    }
+
+    fn flags(exp: Option<u64>, val: &Val) -> u8 {
+        (if exp.is_some() { F_EXP } else { 0 }) | if Self::handles(val) { F_HANDLES } else { 0 }
+    }
+
+    /// Entrée vide de `key` au sommet (la place est vérifiée).
+    fn new_entry(&mut self, key: &[u8], ty: u8, flags: u8, exp: Option<u64>) {
+        self.put(key);
+        self.blocks[self.top].used += HEAD;
+        let end = self.blocks[self.top].used;
+        let h = Head { klen: key.len() as u32, body: 0, skip: 0, count: 0, ty, flags, exp: exp.unwrap_or(0) };
+        self.put_head_at(self.top, end, h);
+    }
+
+    /// Une valeur de plus à l'entrée du sommet (place vérifiée).
+    fn add_to_entry(&mut self, sec: &[u8], val: Val, slot: usize) {
+        let end = self.blocks[self.top].used;
+        let mut h = self.head_at(self.top, end);
+        self.blocks[self.top].used -= HEAD;
+        self.put_slot(sec, val);
+        self.blocks[self.top].used += HEAD;
+        h.body += slot as u32;
+        h.count += 1;
+        let end = self.blocks[self.top].used;
+        self.put_head_at(self.top, end, h);
+    }
+
     /// Clé de l'entrée du sommet d'en-tête `h`.
     fn top_key(&self, h: &Head) -> &[u8] {
-        let used = self.blocks[self.top].used;
-        let start = used - HEAD - h.body as usize - h.klen as usize;
-        // SAFETY: entrée écrite par `push` : clé à `start`, `klen` octets.
-        unsafe { core::slice::from_raw_parts(self.at(self.top, start), h.klen as usize) }
+        self.key_at(self.top, self.blocks[self.top].used, h)
     }
 
-    /// Dépile la dernière valeur de l'entrée du sommet : sa clé dans `key`, sa clé
-    /// secondaire dans `sec`.
-    pub(crate) fn pop(&mut self, key: &mut Vec<u8>, sec: &mut Vec<u8>) -> Option<Popped> {
-        let mut h = self.head()?;
-        key.clear();
-        key.extend_from_slice(self.top_key(&h));
-        let end = self.blocks[self.top].used - HEAD;
-        // SAFETY: la dernière valeur finit juste sous l'en-tête (`push`) ; le pointeur est
-        // déplacé hors du bloc, sa place est rendue tout de suite.
-        let (val, slen) = unsafe {
-            let val = ptr::read_unaligned(self.at(self.top, end - size_of::<SharedByte>()).cast::<SharedByte>());
-            let mut l = [0u8; 4];
-            ptr::copy_nonoverlapping(self.at(self.top, end - SLOT_TAIL), l.as_mut_ptr(), 4);
-            (val, u32::from_le_bytes(l) as usize)
-        };
-        let slot = slen + SLOT_TAIL;
-        sec.clear();
-        // SAFETY: clé secondaire juste avant sa longueur.
-        sec.extend_from_slice(unsafe { core::slice::from_raw_parts(self.at(self.top, end - slot), slen) });
-        h.count -= 1;
-        h.body -= slot as u32;
-        let b = &mut self.blocks[self.top];
+    fn key_at(&self, b: usize, end: usize, h: &Head) -> &[u8] {
+        let start = Self::start_of(h, end);
+        // SAFETY: entrée écrite par `push` : clé à `start`, `klen` octets.
+        unsafe { core::slice::from_raw_parts(self.at(b, start), h.klen as usize) }
+    }
+
+    /// Réserve l'entrée vivante la plus haute (ni réservée, ni écrite) : sa clé dans
+    /// `key`. Ses valeurs se lisent ensuite dans l'ordre d'empilement
+    /// ([`next`](Self::next)), même si d'autres entrées arrivent par-dessus.
+    pub(crate) fn claim(&mut self, key: &mut Vec<u8>) -> Option<Claim> {
+        for b in (0..=self.top.min(self.blocks.len().checked_sub(1)?)).rev() {
+            let mut end = self.blocks[b].used;
+            while end > 0 {
+                let mut h = self.head_at(b, end);
+                if h.flags & (F_CLAIMED | F_DEAD) == 0 && h.count > 0 {
+                    key.clear();
+                    key.extend_from_slice(self.key_at(b, end, &h));
+                    h.flags |= F_CLAIMED;
+                    self.put_head_at(b, end, h);
+                    let exp = (h.flags & F_EXP != 0).then_some(h.exp);
+                    return Some(Claim { block: b, end, ty: h.ty, exp, count: h.count });
+                }
+                end = Self::start_of(&h, end);
+            }
+        }
+        None
+    }
+
+    /// Valeur suivante de l'entrée réservée `c` (clé secondaire dans `sec`), sortie de la
+    /// pile : `None` quand elles sont toutes parties.
+    pub(crate) fn next(&mut self, c: &Claim, sec: &mut Vec<u8>) -> Option<Val> {
+        let mut h = self.head_at(c.block, c.end);
         if h.count == 0 {
-            b.used = end - slot - h.klen as usize;
-        } else {
-            b.used -= slot;
-            self.put_head(h);
+            return None;
         }
-        if self.blocks[self.top].used == 0 && self.top > 0 {
-            self.top -= 1;
-        }
+        let at = Self::start_of(&h, c.end) + h.klen as usize + h.skip as usize;
+        let p = self.at(c.block, at);
+        // SAFETY: valeur écrite par `put_slot` à `at` ; sa charge est déplacée hors du
+        // bloc (le compte de l'en-tête dit qu'elle n'y est plus).
+        let (val, slen) = unsafe {
+            let slen = ptr::read_unaligned(p.cast::<u32>()) as usize;
+            let q = p.add(4);
+            let val = if h.flags & F_HANDLES != 0 {
+                Val::Handle { h: ptr::read_unaligned(q.cast::<u32>()), len: ptr::read_unaligned(q.add(4).cast::<u32>()) }
+            } else {
+                Val::Bytes(ptr::read_unaligned(q.cast::<SharedByte>()))
+            };
+            sec.clear();
+            sec.extend_from_slice(core::slice::from_raw_parts(p.add(SLOT_HEAD), slen));
+            (val, slen)
+        };
+        h.skip += slot_len(slen) as u32;
+        h.count -= 1;
+        self.put_head_at(c.block, c.end, h);
         self.count -= 1;
         self.held -= val.len() as u64;
-        self.free_stolen_empties();
-        Some(Popped { ty: h.ty, exp: (h.has_exp != 0).then_some(h.exp), val })
+        Some(val)
     }
 
-    /// Fin de save : clones rendus, blocs oubliés (l'appelant les reprend).
+    /// L'entrée réservée `c` est écrite : sa place revient dès qu'elle est au sommet.
+    pub(crate) fn release(&mut self, c: Claim) {
+        let mut h = self.head_at(c.block, c.end);
+        debug_assert_eq!({ h.count }, 0, "entrée écrite en entier");
+        h.flags |= F_DEAD;
+        self.put_head_at(c.block, c.end, h);
+        self.reclaim();
+    }
+
+    /// Entrées écrites du sommet retirées, blocs vidés (emprunts rendus au tas).
+    fn reclaim(&mut self) {
+        while let Some(h) = self.head() {
+            if h.flags & F_DEAD == 0 {
+                break;
+            }
+            let end = self.blocks[self.top].used;
+            self.blocks[self.top].used = Self::start_of(&h, end);
+            while self.top > 0 && self.blocks[self.top].used == 0 {
+                self.top -= 1;
+            }
+        }
+        self.free_stolen_empties();
+    }
+
+    /// Fin de save : valeurs rendues (clones), blocs oubliés (l'appelant reprend les
+    /// siens), emprunts rendus au tas.
     pub(crate) fn clear(&mut self) {
-        let (mut k, mut s) = (Vec::new(), Vec::new());
-        while self.pop(&mut k, &mut s).is_some() {}
+        for b in 0..self.blocks.len() {
+            let mut end = self.blocks[b].used;
+            while end > 0 {
+                let h = self.head_at(b, end);
+                if h.flags & F_HANDLES == 0 {
+                    let mut at = Self::start_of(&h, end) + h.klen as usize + h.skip as usize;
+                    for _ in 0..h.count {
+                        let p = self.at(b, at);
+                        // SAFETY: valeur pas encore partie, écrite par `put_slot`.
+                        unsafe {
+                            let slen = ptr::read_unaligned(p.cast::<u32>()) as usize;
+                            drop(ptr::read_unaligned(p.add(4).cast::<SharedByte>()));
+                            at += slot_len(slen);
+                        }
+                    }
+                }
+                end = Self::start_of(&h, end);
+            }
+            self.blocks[b].used = 0;
+        }
         for i in (0..self.blocks.len()).rev() {
             if self.blocks[i].stolen {
                 self.free_stolen(i);
@@ -346,6 +530,8 @@ impl BigStack {
         }
         self.blocks.clear();
         self.top = 0;
+        self.count = 0;
+        self.held = 0;
         self.steals = 0;
     }
 }
@@ -370,27 +556,71 @@ mod tests {
         (mem, s)
     }
 
-    fn big(i: usize) -> SharedByte {
-        SharedByte::from_slice(&vec![(i % 251) as u8; 20_000 + i])
+    fn big(i: usize) -> Val {
+        Val::Bytes(SharedByte::from_slice(&vec![(i % 251) as u8; 20_000 + i]))
+    }
+
+    fn bytes(v: Val) -> SharedByte {
+        match v {
+            Val::Bytes(b) => b,
+            Val::Handle { .. } => panic!("poignée"),
+        }
+    }
+
+    /// Toute l'entrée du sommet : clé, puis `(clé secondaire, valeur)` dans l'ordre.
+    fn take(s: &mut BigStack) -> Option<(Vec<u8>, u8, Option<u64>, Vec<(Vec<u8>, SharedByte)>)> {
+        let mut key = Vec::new();
+        let c = s.claim(&mut key)?;
+        let (ty, exp) = (c.ty, c.exp);
+        let mut vals = Vec::new();
+        let mut sec = Vec::new();
+        while let Some(v) = s.next(&c, &mut sec) {
+            vals.push((sec.clone(), bytes(v)));
+        }
+        s.release(c);
+        Some((key, ty, exp, vals))
     }
 
     #[test]
-    fn lifo_with_keys_secondary_keys_and_expiry() {
+    fn entries_with_secondary_keys_and_expiry() {
         let (_mem, mut s) = blocks(1);
-        s.push(b"a", 1, None, b"", big(0)).unwrap();
-        s.push(b"b", 1, Some(7), b"", big(1)).unwrap();
-        s.push(b"b", 1, Some(7), b"f2", big(2)).unwrap(); // même entrée
+        s.push(b"a", 1, None, b"", big(0)).ok().unwrap();
+        s.push(b"b", 1, Some(7), b"f1", big(1)).ok().unwrap();
+        s.push(b"b", 1, Some(7), b"f2", big(2)).ok().unwrap(); // même entrée
         assert_eq!(s.len(), 3);
         assert_eq!(s.held(), (60_000 + 3) as u64);
-        let (mut k, mut sec) = (Vec::new(), Vec::new());
-        let p = s.pop(&mut k, &mut sec).unwrap();
-        assert_eq!((&k[..], &sec[..], p.exp, p.val.len()), (&b"b"[..], &b"f2"[..], Some(7), 20_002));
-        let p = s.pop(&mut k, &mut sec).unwrap();
-        assert_eq!((&k[..], &sec[..], p.val.len()), (&b"b"[..], &b""[..], 20_001));
-        let p = s.pop(&mut k, &mut sec).unwrap();
-        assert_eq!((&k[..], p.exp, p.val[0]), (&b"a"[..], None, 0));
-        assert!(s.pop(&mut k, &mut sec).is_none());
+        let (k, _, exp, vals) = take(&mut s).unwrap();
+        assert_eq!((&k[..], exp, vals.len()), (&b"b"[..], Some(7), 2));
+        assert_eq!((&vals[0].0[..], vals[0].1.len()), (&b"f1"[..], 20_001), "ordre d'empilement");
+        assert_eq!((&vals[1].0[..], vals[1].1.len()), (&b"f2"[..], 20_002));
+        let (k, _, exp, vals) = take(&mut s).unwrap();
+        assert_eq!((&k[..], exp, vals[0].1[0]), (&b"a"[..], None, 0));
+        assert!(take(&mut s).is_none());
         assert_eq!((s.len(), s.held()), (0, 0));
+    }
+
+    #[test]
+    fn claimed_entry_survives_pushes_on_top() {
+        let (_mem, mut s) = blocks(1);
+        s.push(b"a", 1, None, b"", big(0)).ok().unwrap();
+        s.push(b"a", 1, None, b"", big(1)).ok().unwrap();
+        let mut key = Vec::new();
+        let c = s.claim(&mut key).unwrap();
+        let mut sec = Vec::new();
+        assert_eq!(bytes(s.next(&c, &mut sec).unwrap()).len(), 20_000);
+        // arrivées pendant l'écriture : entrée neuve (la réservée ne grossit plus)
+        s.push(b"a", 1, None, b"", big(2)).ok().unwrap();
+        s.push(b"z", 1, None, b"", big(3)).ok().unwrap();
+        assert_eq!(bytes(s.next(&c, &mut sec).unwrap()).len(), 20_001);
+        assert!(s.next(&c, &mut sec).is_none());
+        s.release(c);
+        assert_eq!(s.len(), 2);
+        let (k, ..) = take(&mut s).unwrap();
+        assert_eq!(k, b"z");
+        let (k, _, _, vals) = take(&mut s).unwrap();
+        assert_eq!((&k[..], vals[0].1.len()), (&b"a"[..], 20_002));
+        assert!(take(&mut s).is_none());
+        assert_eq!(s.blocks[0].used, 0, "places rendues, entrée morte comprise");
     }
 
     #[test]
@@ -398,35 +628,65 @@ mod tests {
         let (_mem, mut s) = blocks(1);
         let mut n = 0;
         while s.stolen() == 0 {
-            s.push(format!("key{n:0>1000}").as_bytes(), 1, None, b"", big(n)).unwrap();
+            s.push(format!("key{n:0>1000}").as_bytes(), 1, None, b"", big(n)).ok().unwrap();
             n += 1;
         }
         assert!(n > 30, "{n} entrées de 1 Kio dans 64 Kio");
         assert_eq!((s.blocks(), s.steals()), (2, 1));
-        s.push(b"y", 3, None, b"", big(1)).unwrap();
-        let (mut k, mut sec) = (Vec::new(), Vec::new());
-        assert_eq!(s.pop(&mut k, &mut sec).unwrap().ty, 3);
-        assert_eq!(k, b"y");
-        for i in (0..n).rev() {
-            let p = s.pop(&mut k, &mut sec).unwrap();
+        let (k, ..) = take(&mut s).unwrap();
+        assert_eq!(k, format!("key{:0>1000}", n - 1).as_bytes());
+        assert_eq!(s.stolen(), 0, "emprunt rendu dès qu'il est vide");
+        for i in (0..n - 1).rev() {
+            let (k, _, _, vals) = take(&mut s).unwrap();
             assert_eq!(k, format!("key{i:0>1000}").as_bytes());
-            assert_eq!(p.val.len(), 20_000 + i);
-            if i < n - 1 {
-                assert_eq!(s.stolen(), 0, "emprunt rendu dès qu'il est vide");
-            }
+            assert_eq!(vals[0].1.len(), 20_000 + i);
         }
-        assert!(s.pop(&mut k, &mut sec).is_none());
+        assert!(take(&mut s).is_none());
         assert_eq!(s.blocks(), 1, "le bloc prêté reste");
         assert!(s.take_empty().is_none(), "un bloc gardé");
     }
 
     #[test]
-    fn empty_stack_borrows_and_clear_frees() {
+    fn push_entry_keeps_one_entry_or_nothing() {
+        let (_mem, mut s) = blocks(1);
+        let vals: Vec<SharedByte> = (0..10).map(|i| SharedByte::from_slice(&[i as u8; 3])).collect();
+        let body = vals.len() * slot_len(0);
+        assert!(s.push_entry(&7u32.to_le_bytes(), 9, None, body, vals.iter().map(|v| (Vec::new(), Val::Bytes(v.clone())))));
+        let (k, ty, _, got) = take(&mut s).unwrap();
+        assert_eq!((&k[..], ty, got.len()), (&7u32.to_le_bytes()[..], 9, 10));
+        assert!(got.iter().enumerate().all(|(i, (_, v))| v[0] == i as u8), "dans l'ordre");
+        assert!(!s.push_entry(b"k", 9, None, BLOCK, core::iter::empty()), "trop grande : refusée");
+    }
+
+    #[test]
+    fn handles_are_not_dropped() {
         let mut s = BigStack::default();
-        s.push(b"a", 1, None, b"", big(0)).unwrap();
-        assert_eq!((s.stolen(), s.blocks()), (1, 1));
+        s.push(b"z", 1, None, &[1; 8], Val::Handle { h: 42, len: 30_000 }).ok().unwrap();
+        assert_eq!((s.held(), s.stolen()), (30_000, 1));
+        let mut key = Vec::new();
+        let c = s.claim(&mut key).unwrap();
+        let mut sec = Vec::new();
+        match s.next(&c, &mut sec) {
+            Some(Val::Handle { h, len }) => assert_eq!((h, len, &sec[..]), (42, 30_000, &[1u8; 8][..])),
+            _ => panic!("poignée attendue"),
+        }
+        s.release(c);
+        assert_eq!(s.stolen(), 0);
+    }
+
+    #[test]
+    fn clear_drops_values_left_in_a_claimed_entry() {
+        let mut s = BigStack::default();
+        let v = SharedByte::from_slice(&[5u8; 20_000]);
+        s.push(b"a", 1, None, b"", Val::Bytes(v.clone())).ok().unwrap();
+        s.push(b"a", 1, None, b"", Val::Bytes(v.clone())).ok().unwrap();
+        let mut key = Vec::new();
+        let c = s.claim(&mut key).unwrap();
+        let mut sec = Vec::new();
+        drop(s.next(&c, &mut sec));
         s.clear();
         assert_eq!((s.stolen(), s.blocks(), s.len()), (0, 0, 0));
+        assert_eq!(v.rc(), 1, "clones rendus");
     }
 
     #[test]

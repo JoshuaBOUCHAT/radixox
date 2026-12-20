@@ -470,6 +470,9 @@ impl BgSave {
     /// Correctifs d'oxidart passés au tampon de leur flux ; plein, il part. Les grosses
     /// valeurs après les correctifs ordinaires (`save_cow_move`).
     fn move_cow(&mut self, art: &mut OxidArt) {
+        // morceaux des conteneurs repris tout de suite : comptés pour garer les écrivains,
+        // grosses valeurs dans la pile
+        art.save_absorb_parts();
         self.feed_big(art);
         while art.save_cow_len() > 0 || art.save_big_pending() > 0 {
             let Some(b) = self.buf(Stream::Cow) else { return };

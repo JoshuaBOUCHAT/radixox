@@ -1802,7 +1802,7 @@ impl Core {
         }
         // Tampon rendu : les correctifs en attente y passent tout de suite (pas à la tranche
         // suivante, bridée par la part de CPU), les écrivains garés repartent plus tôt.
-        if self.art.save_cow_len() > 0 {
+        if self.art.save_cow_pending() {
             self.bgsave.as_mut().unwrap().take_cow(&mut self.art);
         }
         // Plusieurs écritures (`bgsave::WRITES_IN_FLIGHT`), ou un fsync, ou l'attente de la

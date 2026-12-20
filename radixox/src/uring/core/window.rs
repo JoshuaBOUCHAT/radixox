@@ -314,7 +314,7 @@ impl Core {
         }
         // Correctifs de la fenêtre passés tout de suite à la pioche de la save, tampons
         // pleins soumis : ils n'attendent en mémoire que si la pioche est vide.
-        if self.bgsave.is_some() && self.art.save_cow_len() > 0 {
+        if self.bgsave.is_some() && self.art.save_cow_pending() {
             self.bgsave.as_mut().unwrap().take_cow(&mut self.art);
             while let Some(op) = self.bgsave.as_mut().unwrap().next_file_op() {
                 self.push_file_op(op);

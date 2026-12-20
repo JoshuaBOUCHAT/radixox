@@ -530,3 +530,110 @@ fn bgsave_keeps_big_values_overwritten_during_the_save() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static PORT_BIGC: LazyLock<u16> = LazyLock::new(common::free_port);
+static PORT_BIGC_RELOAD: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// Conteneurs à grosses valeurs (Hash, Set, ZSet, List) écrasés dans le même envoi que le
+/// BGSAVE, sous `maxmemory` : les grosses valeurs vidées vont dans la pile (aucune
+/// recopie), le dump rechargé est T0.
+#[test]
+fn bgsave_keeps_big_container_values_overwritten_during_the_save() {
+    use std::collections::BTreeMap;
+    let dir = std::env::temp_dir().join(format!("radixox-bgsave-bigc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = |tag: &str, i: usize| format!("{tag}-{i:04}-{}", "q".repeat(20_000));
+    let small = |tag: &str, i: usize| format!("{tag}-{i}");
+    // vue T0 attendue, par type
+    let mut hashes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut zsets: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+    let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    {
+        let _server = start_with(*PORT_BIGC, &dir, &[("RADIXOX_SAVE_ZSTD", "0"), ("RADIXOX_MAXMEMORY", "64mb")]);
+        let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_BIGC)).unwrap().get_connection().unwrap();
+        let mut pipe = redis::pipe();
+        for k in 0..30 {
+            let key = format!("h:{k}");
+            let f: BTreeMap<_, _> = (0..20).map(|i| (format!("f{i:02}"), if i % 10 == 0 { big("hv", i) } else { small("hv", i) })).collect();
+            let cmd = pipe.cmd("HSET").arg(&key);
+            for (a, b) in &f {
+                cmd.arg(a).arg(b);
+            }
+            cmd.ignore();
+            hashes.insert(key, f);
+            let key = format!("s:{k}");
+            let m: Vec<_> = (0..20).map(|i| if i % 10 == 0 { big("sm", i) } else { small("sm", i) }).collect();
+            pipe.cmd("SADD").arg(&key).arg(&m).ignore();
+            sets.insert(key, m);
+        }
+        for k in 0..4 {
+            let key = format!("z:{k}");
+            let m: Vec<_> = (0..200).map(|i| (if i % 40 == 0 { big("zm", i) } else { small("zm", i) }, i as f64)).collect();
+            let cmd = pipe.cmd("ZADD").arg(&key);
+            for (mm, s) in &m {
+                cmd.arg(*s).arg(mm);
+            }
+            cmd.ignore();
+            zsets.insert(key, m);
+        }
+        for k in 0..10 {
+            let key = format!("l:{k}");
+            let v: Vec<_> = (0..120).map(|i| if i % 30 == 0 { big("lv", i) } else { small("lv", i) }).collect();
+            pipe.cmd("RPUSH").arg(&key).arg(&v).ignore();
+            lists.insert(key, v);
+        }
+        pipe.query::<()>(&mut c).unwrap();
+        // BGSAVE et les écrasements dans le même envoi
+        let mut pipe = redis::pipe();
+        pipe.cmd("BGSAVE").ignore();
+        for k in 0..30 {
+            pipe.cmd("HSET").arg(format!("h:{k}")).arg("f00").arg("neuf").ignore();
+            pipe.cmd("HDEL").arg(format!("h:{k}")).arg("f10").arg("f05").ignore();
+            pipe.cmd("SREM").arg(format!("s:{k}")).arg(big("sm", 0)).ignore();
+            pipe.cmd("SADD").arg(format!("s:{k}")).arg("neuf").ignore();
+        }
+        for k in 0..4 {
+            pipe.cmd("ZREM").arg(format!("z:{k}")).arg(big("zm", 40)).ignore();
+            pipe.cmd("ZADD").arg(format!("z:{k}")).arg(-5).arg(small("zm", 3)).ignore();
+        }
+        for k in 0..10 {
+            pipe.cmd("LSET").arg(format!("l:{k}")).arg(0).arg("neuf").ignore();
+            pipe.cmd("LSET").arg(format!("l:{k}")).arg(60).arg("neuf").ignore();
+            pipe.cmd("RPOP").arg(format!("l:{k}")).arg(10).ignore();
+        }
+        pipe.query::<()>(&mut c).unwrap();
+        let path = dir.join("dump.rxd");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() || info_field(&mut c, "rdb_bgsave_in_progress") != "0" {
+            assert!(Instant::now() < deadline, "save pas finie après 30 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let heavy: u64 = info_field(&mut c, "save_cow_heavy").parse().unwrap();
+        assert!(heavy > 0, "grosses valeurs gardées par la pile");
+        assert_eq!(info_field(&mut c, "save_cow_big_inline"), "0", "aucune recopie");
+    }
+    let _server = start_with(*PORT_BIGC_RELOAD, &dir, &[]);
+    let mut c = redis::Client::open(format!("redis://127.0.0.1:{}", *PORT_BIGC_RELOAD)).unwrap().get_connection().unwrap();
+    for (k, want) in &hashes {
+        let got: BTreeMap<String, String> = redis::cmd("HGETALL").arg(k).query(&mut c).unwrap();
+        assert!(&got == want, "{k} : vue T0");
+    }
+    for (k, want) in &sets {
+        let mut got: Vec<String> = redis::cmd("SMEMBERS").arg(k).query(&mut c).unwrap();
+        let mut want = want.clone();
+        got.sort();
+        want.sort();
+        assert!(got == want, "{k} : vue T0");
+    }
+    for (k, want) in &zsets {
+        let got: Vec<(String, f64)> = redis::cmd("ZRANGE").arg(k).arg(0).arg(-1).arg("WITHSCORES").query(&mut c).unwrap();
+        assert!(&got == want, "{k} : vue T0");
+    }
+    for (k, want) in &lists {
+        let got: Vec<String> = redis::cmd("LRANGE").arg(k).arg(0).arg(-1).query(&mut c).unwrap();
+        assert!(&got == want, "{k} : vue T0");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

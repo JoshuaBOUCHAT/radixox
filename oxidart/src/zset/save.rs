@@ -22,6 +22,11 @@
 //!
 //! Format (v7) : morceaux `varint k | k × (f64 LE score | bytes membre)`, fin `varint 0`.
 //! `parts` : `u32 LE ZSet | u32 LE longueur | morceau`.
+//!
+//! **Gros membres** (au-delà de `COW_INLINE_MAX`, grande forme seulement : la petite les
+//! borne à 64 o) : pas recopiés dans `parts`, notés par leur poignée dans `big` (gardée
+//! jusqu'à la fin de la save, comme toute poignée libérée pendant) ; l'appelant les garde
+//! dans la pile des grosses valeurs (SAVE_DESIGN.md, « Pile des grosses valeurs »).
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -45,6 +50,8 @@ struct ZSave {
     /// ZSet en cours d'écriture (`zset_mut`) : étiquette des feuilles vidées.
     cur: u32,
     parts: Vec<u8>,
+    /// Gros membres vidés : `(ZSet, score encodé, poignée)`.
+    big: Vec<(u32, u64, u32)>,
     /// Plages coupées pendant la save : ZSet, sous-arbres décrochés.
     cuts: Vec<(u32, Vec<(u32, u8)>)>,
     /// Poignées libérées pendant la save.
@@ -90,6 +97,7 @@ pub(crate) fn begin() {
     crate::value::zset_slab_occupancy(z.pending.words_mut());
     btree::slab_occupancy(z.leaves.words_mut());
     z.parts.clear();
+    z.big.clear();
     z.active = true;
 }
 
@@ -101,6 +109,7 @@ pub(crate) fn end() {
     z.pending = BitSet::default();
     z.leaves = BitSet::default();
     z.parts = Vec::new();
+    z.big = Vec::new();
     z.cuts = Vec::new();
 }
 
@@ -142,6 +151,31 @@ pub(crate) fn parts_len() -> usize {
 /// Morceaux vidés depuis la dernière reprise (voir le module pour le format).
 pub(crate) fn take_parts() -> Vec<u8> {
     core::mem::take(&mut zsave().parts)
+}
+
+/// Gros membres vidés en attente.
+pub(crate) fn big_len() -> usize {
+    zsave().big.len()
+}
+
+/// Gros membres vidés depuis la dernière reprise : `(ZSet, score encodé, poignée)`.
+pub(crate) fn take_big() -> Vec<(u32, u64, u32)> {
+    core::mem::take(&mut zsave().big)
+}
+
+/// Le membre de la poignée `h` est gros : noté par sa poignée, pas recopié.
+fn is_big(h: u32) -> bool {
+    member(h).len() > crate::save::COW_INLINE_MAX
+}
+
+/// Feuille vidée du ZSet `zset` : petits membres en un morceau dans `parts` (rien s'il n'y
+/// en a pas), gros notés dans `big`.
+fn flush_leaf_entries(parts: &mut Vec<u8>, big: &mut Vec<(u32, u64, u32)>, zset: u32, lf: &btree::Leaf) {
+    let small = lf.entries().filter(|&(_, h)| !is_big(h)).count();
+    if small > 0 {
+        push_part(parts, zset, |out| put_chunk(out, small, lf.entries().filter(|&(_, h)| !is_big(h))));
+    }
+    big.extend(lf.entries().filter(|&(_, h)| is_big(h)).map(|(s, h)| (zset, s, h)));
 }
 
 /// Écrit un morceau de `n` entrées dans `out`.
@@ -211,7 +245,7 @@ pub(crate) fn before_leaf_write(i: u32) {
 fn flush_leaf(z: &mut ZSave, i: u32) {
     z.leaves.clear(i as usize);
     let lf = btree::leaf_ref(i);
-    push_part(&mut z.parts, z.cur, |out| put_chunk(out, lf.len(), lf.entries()));
+    flush_leaf_entries(&mut z.parts, &mut z.big, z.cur, lf);
 }
 
 /// Plage coupée du ZSet `zset` (sous-arbres décrochés, gardés jusqu'après la save) : ses
@@ -348,12 +382,11 @@ fn flush_cuts(idx: u32) {
             continue;
         }
         let (_, stack) = z.cuts.swap_remove(i);
-        let (leaves, parts) = (&mut z.leaves, &mut z.parts);
+        let (leaves, parts, big) = (&mut z.leaves, &mut z.parts, &mut z.big);
         btree::subtree_leaves(&stack, |l| {
             if leaves.get(l as usize) {
                 leaves.clear(l as usize);
-                let lf = btree::leaf_ref(l);
-                push_part(parts, idx, |out| put_chunk(out, lf.len(), lf.entries()));
+                flush_leaf_entries(parts, big, idx, btree::leaf_ref(l));
             }
         });
     }

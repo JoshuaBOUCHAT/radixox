@@ -1958,3 +1958,104 @@ fn lists_written_during_save_keep_t0_order() {
         assert_eq!(expected(&back), expect, "graine {seed} : rechargé");
     }
 }
+
+// ─── Grosses valeurs des conteneurs dans la pile (SAVE_DESIGN.md) ─────────────
+
+/// Valeur au-delà du seuil de la pile (`COW_INLINE_MAX`), reconnaissable.
+fn big_bytes(tag: &str, i: usize) -> SharedByte {
+    let mut s = format!("{tag}-{i}-");
+    while s.len() <= crate::save::COW_INLINE_MAX + 100 {
+        s.push_str(&format!("{i:07}"));
+    }
+    SharedByte::from_slice(s.as_bytes())
+}
+
+/// Save où `mutate` tourne avant la première tranche (tout est devant le parcours), puis
+/// le fichier complet (crc et condensé du pied) relu : la base rechargée est T0. Rend les
+/// stats de vidage de la save.
+fn save_mutated_and_reload(art: &mut OxidArt, mutate: impl FnOnce(&mut OxidArt)) -> crate::save::SaveCow {
+    let expect = expected(art);
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    mutate(art);
+    art.save_absorb_parts();
+    let stats = art.save.stats;
+    assert!(art.save_big_pending() > 0, "grosses valeurs dans la pile");
+    while !art.save_step(&mut cur, &mut out, 64) {}
+    let digest = cur.digest().value();
+    drop(cur);
+    art.finish_save();
+    assert_eq!(decoded(&out), expect);
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crate::save::format::footer(crc, digest));
+    let mut back = OxidArt::new();
+    back.set_now(art.now);
+    let st = back.load_file(&out[..]).expect("reload");
+    assert!(st.digest_checked, "condensé vérifié");
+    assert_eq!(expected(&back), expect);
+    stats
+}
+
+#[test]
+fn big_hash_values_go_to_the_stack() {
+    let mut art = OxidArt::new();
+    let fields: Vec<_> = (0..40)
+        .map(|i| (sb(&format!("f{i:02}")), if i % 8 == 0 { big_bytes("h", i) } else { sb(&format!("v{i}")) }))
+        .collect();
+    art.cmd_hset(b"h", &fields, None).unwrap();
+    art.cmd_hset(b"h2", &fields, Some(art.now + 1_000)).unwrap();
+    let st = save_mutated_and_reload(&mut art, |a| {
+        a.cmd_hset(b"h", &[(sb("f00"), sb("neuf")), (sb("f03"), sb("neuf"))], None).unwrap();
+        a.cmd_hdel(b"h", &[sb("f08"), sb("f16")]);
+        a.del(b"h2");
+    });
+    assert!(st.heavy >= 5, "{st:?}");
+    assert_eq!(st.big_inline, 0);
+}
+
+#[test]
+fn big_set_members_go_to_the_stack() {
+    let mut art = OxidArt::new();
+    let members: Vec<_> = (0..40).map(|i| if i % 10 == 0 { big_bytes("s", i) } else { sb(&format!("m{i}")) }).collect();
+    art.cmd_sadd(b"s", &members, None).unwrap();
+    let st = save_mutated_and_reload(&mut art, |a| {
+        a.cmd_srem(b"s", &[big_bytes("s", 0), big_bytes("s", 10), sb("m3")]);
+        a.cmd_sadd(b"s", &[sb("nouveau"), big_bytes("n", 1)], None).unwrap();
+    });
+    assert!(st.heavy >= 2, "{st:?}");
+    assert_eq!(st.big_inline, 0);
+}
+
+#[test]
+fn big_zset_members_go_to_the_stack() {
+    let mut art = OxidArt::new();
+    let pairs: Vec<_> = (0..300)
+        .map(|i| (i as f64 * 0.5, if i % 50 == 0 || i == 3 { big_bytes("z", i) } else { sb(&format!("member:{i}")) }))
+        .collect();
+    art.cmd_zadd(sb("z"), &pairs, None).unwrap();
+    let st = save_mutated_and_reload(&mut art, |a| {
+        // deux gros membres de feuilles différentes, vidés dans le désordre
+        a.cmd_zrem(b"z", &[big_bytes("z", 250), sb("member:7")]);
+        a.cmd_zrem(b"z", &[big_bytes("z", 0)]);
+        a.cmd_zadd(sb("z"), &[(-1.0, big_bytes("z", 100)), (3.0, sb("member:250"))], None).unwrap();
+        a.del(b"z");
+    });
+    assert!(st.heavy >= 2, "{st:?}");
+    assert_eq!(st.big_inline, 0);
+}
+
+#[test]
+fn list_blocks_with_a_big_value_go_to_the_stack_whole() {
+    use crate::lcommand::End;
+    let mut art = OxidArt::new();
+    let vals: Vec<_> = (0..200).map(|i| if i % 37 == 0 { big_bytes("l", i) } else { sb(&format!("item-{i}")) }).collect();
+    art.cmd_lpush(b"l", End::Right, &vals, false).unwrap();
+    let st = save_mutated_and_reload(&mut art, |a| {
+        a.cmd_lset(b"l", 0, sb("neuf")).unwrap();
+        a.cmd_lset(b"l", 74, sb("neuf")).unwrap();
+        a.cmd_lpush(b"l", End::Left, &[big_bytes("n", 0)], false).unwrap();
+        a.cmd_lpop(b"l", End::Right, 30);
+    });
+    assert!(st.heavy >= 2, "{st:?}");
+    assert_eq!(st.big_inline, 0);
+}

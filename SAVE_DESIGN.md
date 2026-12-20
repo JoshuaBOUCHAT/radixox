@@ -1137,6 +1137,31 @@ save suit la mémoire utilisée, comme la réserve du GC.
   nombre, type, échéance) : on dépile une valeur à la fois, la clé part avec la dernière.
   La clé secondaire (vide pour une chaîne) est là pour les champs de Hash plus tard : le
   format ne dépend pas du type. v1 : chaînes seules ; les conteneurs restent dans `heavy`.
+  - **Conteneurs (2026-12-20)** : la pile garde aussi les grosses valeurs (> 16 Kio)
+    *dans* les conteneurs, au lieu de les recopier dans les morceaux vidés :
+    - **Hash** : valeur clonée, champ en clé secondaire, enregistrement `T_HASH_PART` ;
+    - **Set** : membre cloné, `T_SET_PART` ;
+    - **ZSet** (grande forme ; la petite borne les membres à 64 o) : la **poignée** du
+      membre (charge `u32 poignée | u32 longueur`, gardée jusqu'à la fin de la save
+      comme toute poignée libérée pendant), score en clé secondaire, `T_ZSET_PART` ;
+      **un membre par entrée** (un enregistrement de ZSet est trié, les gros membres
+      d'un ZSet viennent de feuilles différentes) ;
+    - **List** : un bloc vidé qui contient une grosse valeur part **en entier** (toutes
+      ses valeurs clonées, dans l'ordre) en une entrée, `T_LIST_PART` (un seul morceau
+      par bloc, exigé par le chargeur) ; clé de l'entrée = numéro du bloc.
+    Les petites entrées restent recopiées dans les morceaux. Le format du dump ne change
+    pas : ce sont des `T_*_PART` ordinaires.
+  - **Entrée réservée** : une entrée = les valeurs d'une clé, écrites en **un**
+    enregistrement (`varint k` en tête). L'émetteur la réserve (`claim`), lit ses
+    valeurs dans l'ordre d'empilement (`next`, champ `skip` de l'en-tête) pendant que
+    d'autres entrées arrivent par-dessus (la réservée ne grossit plus), puis la marque
+    écrite (`release`) ; sa place revient quand elle arrive au sommet. Valeur dans un
+    bloc : `[len u32 clé secondaire][charge 8 o][clé secondaire]`.
+  - **Morceaux repris tout de suite** : les morceaux vidés par les conteneurs n'étaient
+    repris qu'au début d'une tranche du parcours ; or le parcours attend tant que des
+    correctifs sont en mémoire : ils s'accumulaient hors du budget, sans compter pour
+    garer les écrivains. Ils sont repris à chaque passage des correctifs à la pioche
+    (`save_absorb_parts`, `save_cow_pending`).
   - **Dépilée par la save en priorité** : `save_cow_move` écrit d'abord la grosse valeur
     commencée (un enregistrement ne se coupe pas), puis les correctifs ordinaires
     (chemin chaud), puis la pile ; le parcours attend tant qu'elle n'est pas vide
@@ -1163,7 +1188,10 @@ save suit la mémoire utilisée, comme la réserve du GC.
   Sur un stockage cloud normal, le disque suit le débit des correctifs ; l'attente est
   l'exception. Le débordement vole au plus une fenêtre de commandes au pool général,
   il laisse donc la place aux allocations des écritures.
-  - **Reste à décider** : Hash/Set dans la même pile.
+  - **Reste** : les conteneurs eux-mêmes (supprimés ou écrasés pendant la save) restent
+    dans `heavy` (un `Vec`, une clé allouée par conteneur), sérialisés à la fin par le
+    curseur ; les mettre dans la pile demanderait de les écrire dans le flux des
+    correctifs, morceau par morceau.
 
 Reste : ~~fusion triée~~ (abandonnée, voir la mesure du 2026-12-19 plus haut) ; reprise
 d'une paire au démarrage ; arène comptée par le registre (et `O_DIRECT` pour la sortie du

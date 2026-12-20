@@ -22,6 +22,11 @@
 //! - Une List supprimée pendant la save garde ses blocs jusqu'à la fin (liste différée,
 //!   rendue par tranches ensuite) ; la libération par tranches (`lazy`) est gelée.
 //!
+//! **Bloc à grosse valeur** (au-delà de `COW_INLINE_MAX`) : ses valeurs ne sont pas
+//! recopiées dans `parts` mais clonées (rc + 1) dans `big` ; l'appelant les garde en une
+//! entrée de la pile des grosses valeurs, écrite en un seul morceau (SAVE_DESIGN.md,
+//! « Pile des grosses valeurs »).
+//!
 //! Format (v9) : `varint t` répétés ; `t = 0` fin ; `t = 1` trou : `varint bloc | varint
 //! nombre | u64 LE A | u64 LE S` ; `t ≥ 2` : `t − 1` valeurs `bytes`. `parts` : `u32 LE
 //! bloc | u32 LE longueur | varint k | k bytes`.
@@ -31,6 +36,7 @@ use crate::prelude::*;
 use alloc::collections::BTreeMap;
 
 use radixox_lib::save_barrier::BitSet;
+use radixox_lib::shared_byte::SharedByte;
 use radixox_lib::varint::{put_bytes, put_varint};
 
 use super::{List, block, is_end};
@@ -54,6 +60,8 @@ struct LSave {
     heads: BTreeMap<u32, u32>,
     flushed: BTreeMap<u32, Flushed>,
     parts: Vec<u8>,
+    /// Blocs à grosse valeur vidés : `(bloc, valeurs clonées dans l'ordre)`.
+    big: Vec<(u32, Vec<SharedByte>)>,
     /// List supprimées pendant la save (blocs intacts pour la vue T0).
     deferred: Vec<List>,
 }
@@ -93,6 +101,7 @@ pub(crate) fn begin() {
     crate::value::list_slab_occupancy(s.headers.words_mut());
     super::slab_occupancy(s.blocks.words_mut());
     s.parts.clear();
+    s.big.clear();
     s.active = true;
 }
 
@@ -105,6 +114,7 @@ pub(crate) fn end() {
     s.heads = BTreeMap::new();
     s.flushed = BTreeMap::new();
     s.parts = Vec::new();
+    s.big = Vec::new();
 }
 
 /// Terme d'une valeur, sans son rang.
@@ -129,19 +139,26 @@ fn flush_block(s: &mut LSave, i: u32) {
     s.blocks.clear(i as usize);
     let b = block(i);
     let (mut count, mut a, mut sum) = (0u32, 0u64, 0u64);
-    s.parts.extend_from_slice(&i.to_le_bytes());
-    let at = s.parts.len();
-    s.parts.extend_from_slice(&[0; 4]);
-    put_varint(&mut s.parts, b.live() as u64);
     for v in b.values() {
-        put_bytes(&mut s.parts, v);
         let h = item_hash(v);
         a = a.wrapping_add(h.wrapping_mul(2 * count as u64 + 1));
         sum = sum.wrapping_add(h);
         count += 1;
     }
-    let len = (s.parts.len() - at - 4) as u32;
-    s.parts[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    if b.values().any(|v| v.len() > crate::save::COW_INLINE_MAX) {
+        // un seul morceau par bloc : toutes ses valeurs, clonées
+        s.big.push((i, b.values().cloned().collect()));
+    } else {
+        s.parts.extend_from_slice(&i.to_le_bytes());
+        let at = s.parts.len();
+        s.parts.extend_from_slice(&[0; 4]);
+        put_varint(&mut s.parts, b.live() as u64);
+        for v in b.values() {
+            put_bytes(&mut s.parts, v);
+        }
+        let len = (s.parts.len() - at - 4) as u32;
+        s.parts[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    }
     s.flushed.insert(i, Flushed { next: b.next_block(), count, a, s: sum });
 }
 
@@ -163,6 +180,16 @@ pub(crate) fn parts_len() -> usize {
 /// Morceaux vidés depuis la dernière reprise (voir le module pour le format).
 pub(crate) fn take_parts() -> Vec<u8> {
     core::mem::take(&mut lsave().parts)
+}
+
+/// Blocs à grosse valeur vidés en attente.
+pub(crate) fn big_len() -> usize {
+    lsave().big.len()
+}
+
+/// Blocs à grosse valeur vidés depuis la dernière reprise.
+pub(crate) fn take_big() -> Vec<(u32, Vec<SharedByte>)> {
+    core::mem::take(&mut lsave().big)
 }
 
 /// Pendant une save, une List supprimée garde ses blocs jusqu'à la fin : `None` si

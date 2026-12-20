@@ -20,6 +20,11 @@
 //!
 //! `parts` : `u32 LE racine | u8 sorte (0 Hash, 1 Set) | varint k | k entrées`, à reprendre
 //! par l'appelant ([`ValTrees::save_take_parts`]), qui connaît la clé T0 de la racine.
+//!
+//! **Grosses entrées** (valeur de Hash, membre de Set au-delà de [`SAVE_BIG_MIN`]) : pas
+//! recopiées dans `parts` mais clonées (rc + 1) dans [`ValSave::big`]
+//! ([`ValTrees::save_take_big`]) ; l'appelant les garde dans la pile des grosses valeurs
+//! de sa save (SAVE_DESIGN.md, « Pile des grosses valeurs »).
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -33,6 +38,19 @@ use crate::hash::HashNode;
 use crate::overflow::NO_CHILD;
 use crate::set::SetNode;
 use crate::{NodeType, ValNode, ValTrees, prefetch_slot};
+
+/// Au-delà, une valeur de Hash ou un membre de Set vidé est cloné, pas recopié (seuil des
+/// chaînes du pool, comme les chaînes d'oxidart).
+pub const SAVE_BIG_MIN: usize = SharedByte::POOL_MAX_LEN;
+
+/// Grosse entrée vidée : champ et valeur clonée (Hash), ou membre cloné (Set, `val`
+/// vide).
+pub struct BigPart {
+    pub root: u32,
+    pub kind: u8,
+    pub field: SharedByte,
+    pub val: Option<SharedByte>,
+}
 
 /// Sorte d'un morceau dans `parts`.
 pub const PART_HASH: u8 = 0;
@@ -48,6 +66,8 @@ pub(crate) struct ValSave {
     sb_intact: BitSet,
     /// Morceaux vidés, à reprendre par l'appelant.
     pub(crate) parts: Vec<u8>,
+    /// Grosses entrées vidées, clonées, à reprendre par l'appelant.
+    pub(crate) big: Vec<BigPart>,
 }
 
 /// Ce que le parcours et le vidage lisent d'un nœud, Hash ou Set.
@@ -60,6 +80,8 @@ pub(crate) trait WalkNode {
     fn child(&self, s: Slot) -> u32;
     fn up(&self) -> u32;
     fn put_entry(&self, s: Slot, out: &mut Vec<u8>);
+    /// Grosse entrée (clonée, pas recopiée) : `Some` avec le champ et la valeur clonés.
+    fn big_entry(&self, s: Slot) -> Option<(SharedByte, Option<SharedByte>)>;
 }
 
 impl WalkNode for HashNode {
@@ -87,6 +109,9 @@ impl WalkNode for HashNode {
         put_bytes(out, self.key(s));
         put_bytes(out, self.val(s));
     }
+    fn big_entry(&self, s: Slot) -> Option<(SharedByte, Option<SharedByte>)> {
+        (self.val(s).len() > SAVE_BIG_MIN).then(|| (self.key(s).clone(), Some(self.val(s).clone())))
+    }
 }
 
 impl WalkNode for SetNode {
@@ -113,9 +138,13 @@ impl WalkNode for SetNode {
     fn put_entry(&self, s: Slot, out: &mut Vec<u8>) {
         put_bytes(out, self.key(s));
     }
+    fn big_entry(&self, s: Slot) -> Option<(SharedByte, Option<SharedByte>)> {
+        (self.key(s).len() > SAVE_BIG_MIN).then(|| (self.key(s).clone(), None))
+    }
 }
 
-/// Entrées d'un nœud en un morceau (`varint k | entrées`) ; rien s'il est vide.
+/// Entrées d'un nœud en un morceau (`varint k | entrées`) ; rien s'il est vide. Toutes
+/// recopiées (parcours : le flux principal).
 fn put_node<N: WalkNode>(node: &N, out: &mut Vec<u8>) -> usize {
     let n = node.n();
     if n > 0 {
@@ -143,6 +172,37 @@ fn put_set_bucket(b: &[SharedByte], out: &mut Vec<u8>) {
         for m in b {
             put_bytes(out, m);
         }
+    }
+}
+
+/// Entrées vidées de la racine `root` : les petites en un morceau étiqueté dans `parts`
+/// (rien si aucune), les grosses clonées dans `big`. `entries` : `(champ, valeur)`
+/// (valeur vide pour un Set).
+fn flush_entries<'a>(
+    parts: &mut Vec<u8>,
+    big: &mut Vec<BigPart>,
+    root: u32,
+    kind: u8,
+    entries: impl Iterator<Item = (&'a SharedByte, Option<&'a SharedByte>)> + Clone,
+) {
+    let is_big = |e: &(&SharedByte, Option<&SharedByte>)| match e.1 {
+        Some(v) => v.len() > SAVE_BIG_MIN,
+        None => e.0.len() > SAVE_BIG_MIN,
+    };
+    let small = entries.clone().filter(|e| !is_big(e)).count();
+    if small > 0 {
+        parts.extend_from_slice(&root.to_le_bytes());
+        parts.push(kind);
+        put_varint(parts, small as u64);
+        for (k, v) in entries.clone().filter(|e| !is_big(e)) {
+            put_bytes(parts, k);
+            if let Some(v) = v {
+                put_bytes(parts, v);
+            }
+        }
+    }
+    for (k, v) in entries.filter(is_big) {
+        big.push(BigPart { root, kind, field: k.clone(), val: v.cloned() });
     }
 }
 
@@ -212,6 +272,7 @@ impl ValTrees {
         hash_collisions.live_bits(&mut save.hb_intact);
         set_collisions.live_bits(&mut save.sb_intact);
         save.parts.clear();
+        save.big.clear();
         save.active = true;
     }
 
@@ -225,6 +286,7 @@ impl ValTrees {
         s.hb_intact = BitSet::default();
         s.sb_intact = BitSet::default();
         s.parts = Vec::new();
+        s.big = Vec::new();
     }
 
     /// Termine la save (fin normale ou abandon) et détruit d'un coup les conteneurs
@@ -241,6 +303,16 @@ impl ValTrees {
     /// Octets de morceaux en attente.
     pub fn save_parts_len(&self) -> usize {
         self.save.parts.len()
+    }
+
+    /// Grosses entrées vidées en attente.
+    pub fn save_big_len(&self) -> usize {
+        self.save.big.len()
+    }
+
+    /// Reprend les grosses entrées vidées depuis le dernier appel (clonées).
+    pub fn save_take_big(&mut self) -> Vec<BigPart> {
+        core::mem::take(&mut self.save.big)
     }
 
     /// Reprend les morceaux vidés depuis le dernier appel (format : doc du module).
@@ -282,12 +354,27 @@ impl ValTrees {
         let root = self.root_of::<N>(idx);
         let Self { nodes, save, .. } = self;
         let node = N::of(unsafe { nodes.get_unchecked(idx) });
-        if node.n() == 0 {
+        let n = node.n();
+        if n == 0 {
             return;
         }
+        // petites recopiées en un morceau, grosses clonées
+        let at = save.parts.len();
         save.parts.extend_from_slice(&root.to_le_bytes());
         save.parts.push(N::KIND);
-        put_node(node, &mut save.parts);
+        let small = (0..n).filter(|&i| node.big_entry(node.slot_at(i)).is_none()).count();
+        if small == 0 {
+            save.parts.truncate(at);
+        } else {
+            put_varint(&mut save.parts, small as u64);
+        }
+        for i in 0..n {
+            let s = node.slot_at(i);
+            match node.big_entry(s) {
+                None => node.put_entry(s, &mut save.parts),
+                Some((field, val)) => save.big.push(BigPart { root, kind: N::KIND, field, val }),
+            }
+        }
     }
 
     /// Avant toute modification ou libération du seau de Hash `b` (de racine `root`).
@@ -297,11 +384,7 @@ impl ValTrees {
         if s.active && s.hb_intact.get(b as usize) {
             s.hb_intact.clear(b as usize);
             let bucket = self.hash_collisions.get(b);
-            if !bucket.is_empty() {
-                s.parts.extend_from_slice(&root.to_le_bytes());
-                s.parts.push(PART_HASH);
-                put_hash_bucket(bucket, &mut s.parts);
-            }
+            flush_entries(&mut s.parts, &mut s.big, root, PART_HASH, bucket.iter().map(|(k, v)| (k, Some(v))));
         }
     }
 
@@ -312,11 +395,7 @@ impl ValTrees {
         if s.active && s.sb_intact.get(b as usize) {
             s.sb_intact.clear(b as usize);
             let bucket = self.set_collisions.get(b);
-            if !bucket.is_empty() {
-                s.parts.extend_from_slice(&root.to_le_bytes());
-                s.parts.push(PART_SET);
-                put_set_bucket(bucket, &mut s.parts);
-            }
+            flush_entries(&mut s.parts, &mut s.big, root, PART_SET, bucket.iter().map(|m| (m, None)));
         }
     }
 
