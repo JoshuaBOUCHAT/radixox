@@ -196,6 +196,7 @@ impl Core {
         let mut plans: Fixed<Plan> = Fixed::new();
         let mut outcome = Outcome::new();
         let want_evict;
+        let evicted_before = self.evicted_keys;
         {
             let gate = self.window_gate();
             let save_draining = self.bgsave.as_ref().map_or(0, |b| b.draining(&self.art));
@@ -233,9 +234,10 @@ impl Core {
         if want_evict {
             self.evict_trigger();
         }
-        // réemploi : une écriture attend le GC (trous hors de la table), la passe tout de
-        // suite plutôt qu'au relevé suivant
-        if outcome.mem_wait && !self.block_evict_on() && radixox_lib::pool::recycle_on() && self.gc.pass.is_none() {
+        // réemploi : une écriture attend le GC (trous hors de la table), ou l'admission a
+        // évincé (ce qui déborde de la table reste en trous, chacun une clé de moins sous la
+        // limite) : la passe tout de suite plutôt qu'au seuil de fragmentation
+        if (outcome.mem_wait || self.evicted_keys != evicted_before) && !self.block_evict_on() && radixox_lib::pool::recycle_on() && self.gc.pass.is_none() {
             radixox_lib::pool::gc_press();
             self.gc_trigger();
         }
@@ -861,34 +863,61 @@ impl Exec<'_> {
             _ => 0,
         };
         let cost = (write_cost(cmd, raw_len) + zset_store_cost(self.art, cmd)).saturating_sub(vslot as u64).max(WRITE_COST_MIN);
-        let need = |mem: &MemBudget| (radixox_lib::pages::charged() + mem.admitted + cost).saturating_sub(mem.limit + mem.reusable);
-        if need(mem) > 0 {
+        // Le nœud d'une nouvelle clé prend un slot libre du HiSlab s'il y en a (sans page de
+        // plus) : cette part du coût est couverte par les slots libres, relus après chaque
+        // tranche d'éviction (elle en libère). Sans ça, le nœud de chaque nouvelle clé
+        // restait dû alors que l'éviction rendait le sien : le déficit grossissait jusqu'à
+        // ce que des écritures évincent leurs tranches pour rien (MEMORY_ARCH.md §10.8).
+        let node_cover = |art: &OxidArt| art.node_free_bytes().min(NODE_COVER);
+        let need = |mem: &MemBudget, cover: u64| {
+            (radixox_lib::pages::charged() + mem.admitted + cost - cover).saturating_sub(mem.limit + mem.reusable)
+        };
+        let mut cover = node_cover(self.art);
+        if need(mem, cover) > 0 {
             // admission sur le registre brut (garantie stricte, MEMORY_ARCH.md §10.6) : les
             // blocs libres du pool, résidents, sont d'abord rendus au système
-            radixox_lib::pool::release_for(need(mem));
+            radixox_lib::pool::release_for(need(mem, cover));
         }
-        let mut fits = need(mem) == 0;
+        let mut fits = need(mem, cover) == 0;
         // Réemploi (MEMORY_ARCH.md §10.8) : évincer par clés (au hasard de la politique)
         // remplit la table de réemploi, dont l'admission compte les octets ; l'écriture est
         // admise tout de suite au lieu d'attendre le GC. [`EVICT_FIRST_ROUNDS`] tranches au
         // plus ; rien d'évinçable : l'écriture attend le GC (lancé après la fenêtre).
+        // Une écriture qui attend déjà a évincé à son premier passage : réexaminée à chaque
+        // réveil, elle évinçait encore (des rafales de centaines de milliers de clés quand
+        // beaucoup attendent) ; elle attend le GC tant qu'il peut rendre la place, et
+        // n'évince de nouveau que s'il ne le peut pas.
+        let waiting = self.outs[slot as usize].mem_wait_since.is_some() && radixox_lib::pool::gc_can_recover(need(mem, cover));
         if !fits
+            && !waiting
             && !mem.block_evict
             && radixox_lib::pool::recycle_on()
             && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction
             && !self.art.save_walking()
         {
+            let mut stalled = 0;
             for _ in 0..EVICT_FIRST_ROUNDS {
+                let before = need(mem, cover);
                 let j = self.journal.as_mut().filter(|_| !gate.read_only);
                 let st = evict_round(self.art, j, self.cfg.maxmemory_policy, EVICT_FIRST_SCAN, EVICT_FIRST_KEYS);
                 *self.evicted_keys += st.evicted as u64;
                 mem.reusable = admission_reusable();
-                radixox_lib::pool::release_for(need(mem));
-                if need(mem) == 0 {
+                cover = node_cover(self.art);
+                radixox_lib::pool::release_for(need(mem, cover));
+                if need(mem, cover) == 0 {
                     fits = true;
                     break;
                 }
-                if st.evicted == 0 && st.lap_done {
+                // Des tranches qui ne rapprochent pas l'écriture de la limite n'aident pas les
+                // suivantes : ce qu'elles ont rendu n'est pas réutilisable sans le GC (trous
+                // hors de la table). Après [`EVICT_STALL_ROUNDS`] de suite, l'écriture
+                // l'attend plutôt que de vider la base.
+                if need(mem, cover) >= before {
+                    stalled += 1;
+                } else {
+                    stalled = 0;
+                }
+                if (st.evicted == 0 && st.lap_done) || stalled >= EVICT_STALL_ROUNDS {
                     break;
                 }
             }
@@ -900,7 +929,7 @@ impl Exec<'_> {
         let o = &mut self.outs[slot as usize];
         if fits {
             mem.wait_done(o.mem_wait_since.take());
-        } else if (radixox_lib::pool::gc_can_recover(need(mem)) || need(mem) <= mem.save_draining)
+        } else if (radixox_lib::pool::gc_can_recover(need(mem, cover)) || need(mem, cover) <= mem.save_draining)
             && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX)
         {
             // le manque tient dans des blocs entamés : le GC le rend, l'écriture attend
@@ -938,10 +967,18 @@ impl Exec<'_> {
             // Une petite tranche tout de suite, puis la même vérification stricte : ce
             // qu'elle libère dans des blocs entamés ne compte qu'après le GC.
             let journal = self.journal.as_mut().filter(|_| !gate.read_only);
-            *self.evicted_keys += evict_round(self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, 64).evicted as u64;
+            let evicted = evict_round(self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, 64).evicted as u64;
+            *self.evicted_keys += evicted;
             mem.reusable = admission_reusable();
-            radixox_lib::pool::release_for(need(mem));
-            fits = need(mem) == 0;
+            radixox_lib::pool::release_for(need(mem, cover));
+            fits = need(mem, cover) == 0;
+            // La tranche a rendu des trous (table de réemploi pleine) que seul le GC reprend :
+            // l'écriture l'attend au lieu d'un -OOM sous une politique d'éviction.
+            let o = &mut self.outs[slot as usize];
+            if !fits && evicted > 0 && o.mem_wait_since.is_none_or(|t| mem.now.saturating_duration_since(t) < MEM_WAIT_MAX) {
+                o.mem_wait_since.get_or_insert(mem.now);
+                return Admit::Wait;
+            }
         }
         let o = &mut self.outs[slot as usize];
         if !fits
@@ -956,7 +993,7 @@ impl Exec<'_> {
         }
         mem.wait_done(o.mem_wait_since.take());
         if fits {
-            mem.admitted += cost;
+            mem.admitted += cost - cover;
             Admit::Yes
         } else {
             Admit::No
@@ -992,11 +1029,17 @@ const EVICT_FLOOR_DIV: u64 = 4;
 /// Éviction à l'admission avec réemploi : tranches de [`EVICT_FIRST_KEYS`] clés, au plus
 /// [`EVICT_FIRST_ROUNDS`] par écriture.
 const EVICT_FIRST_ROUNDS: usize = 8;
+/// Tranches de suite sans progrès (le manque ne baisse pas) avant que l'écriture attende
+/// le GC : 1 allongeait la queue avec des tailles mélangées (p99.9 ×1,5), 2 et 3 la
+/// ramènent au niveau d'avant et gardent la densité avec une seule taille.
+const EVICT_STALL_ROUNDS: u32 = 2;
 const EVICT_FIRST_KEYS: usize = 32;
 /// Nœuds visités par tranche.
 const EVICT_FIRST_SCAN: u32 = 64;
 /// Coût d'admission minimal d'une écriture (nœud, chemin de clé).
 const WRITE_COST_MIN: u64 = 128;
+/// Part du coût d'une écriture que couvre un slot de nœud libre : un nœud.
+const NODE_COVER: u64 = OxidArt::NODE_BYTES;
 
 /// Attente du GC au plus, puis `-OOM` (MEMORY_ARCH.md §10.6).
 pub(super) const MEM_WAIT_MAX: Duration = Duration::from_millis(200);

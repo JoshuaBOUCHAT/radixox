@@ -1451,8 +1451,39 @@ voie pas ses emplacements (sans effet) ; plafond de 256 entrées par classe (784
 À nombre de clés égal, le taux de succès est celui de Valkey : l'algorithme d'éviction
 n'était pas en cause, seulement la densité.
 
-**Reste** : le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ; mesurer
-à 256 et 512 Mio ; blocs par classe de taille pour les petites valeurs (supprime la
+**Une seule taille de valeur (2026-12-21, soir).** `scripts/evict_scale.sh` (valeurs de
+100 o, Zipf 1:4 sans pipeline) gardait 837 000 clés à 512 Mio contre 2,96 M avant ce
+mécanisme : pool à 64 Mo vivants sur 212 tenus, attentes du GC jusqu'à 1,9 s. Compteurs par
+chemin d'éviction : tout venait des tours de l'admission, et presque entièrement d'écritures
+qui épuisaient leurs 8 tours (256 clés) sans tenir. Trois causes, corrigées dans
+`window.rs` :
+
+- **Le nœud d'une nouvelle clé n'était jamais couvert.** L'éviction rend le nœud de la clé
+  évincée au HiSlab (qui redonne le slot libre le plus bas, sans page de plus), mais
+  l'admission ne comptait que la table : chaque nouvelle clé creusait un déficit d'un nœud.
+  Désormais la part « nœud » du coût (`NODE_COVER`, 128 o) est couverte par les slots libres
+  (`OxidArt::node_free_bytes`, O(1)), relus après chaque tranche.
+- **Des tranches qui n'aidaient pas.** Une fois la table pleine pour la classe (4 096
+  entrées), ce qu'une tranche rend devient des trous non comptés : la suivante n'aide pas
+  davantage. Après `EVICT_STALL_ROUNDS` (2) tranches de suite sans baisse du manque,
+  l'écriture attend le GC. À 1, la queue des tailles mélangées s'allongeait (p99.9 ×1,5).
+- **Les écritures en attente réévinçaient à chaque réveil** (~1 ms) : avec 60 clients, des
+  rafales de ~250 000 clés toutes les ~6 s, la table débordait d'autant et la base se vidait
+  par à-coups. Une écriture en attente n'évince plus tant que le GC peut rendre la place
+  (`gc_can_recover`). La tranche de 64 du dernier recours fait attendre l'écriture au lieu
+  d'un `-OOM` quand elle a évincé, et le GC est pressé après toute fenêtre qui a évincé
+  (les trous du débordement, sinon, attendaient le seuil de fragmentation).
+
+Mesures (2026-12-21, A/B en alternance, une autre application chargeait la machine : à
+lire en relatif). Une taille, `evict_scale.sh` : 512 Mio 837 000 → 2,89 M clés (2,95 M
+avec l'éviction par blocs), 1 Gio 4,74 M → 6,09 M, 4 Gio 21,3 M → 26,3 M ; 0 infraction ;
+plus de rafales (éviction continue, table qui ne déborde plus pendant le Zipf). Tailles
+mélangées à 1 Gio (`ab.sh`) contre HEAD 04163f4 : 949 000–967 000 clés contre
+942 000–952 000, 1,33–1,37 M ops/s contre 1,26–1,31 M, p99.9 3,4–3,6 ms contre 3,5–3,8,
+attente max 23–27 ms contre 37–53.
+
+**Reste** : le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ;
+`write_cost` surestime un SET (~660 o admis pour ~240 réels) ; blocs par classe de taille pour les petites valeurs (supprime la
 perte interne de l'arrondi, à mesurer sur un banc de petites valeurs).
 
 ### 10.3 Déclenchement

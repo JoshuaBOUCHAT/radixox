@@ -103,6 +103,15 @@ impl OxidArt {
             .sum()
     }
 
+    /// Taille d'un nœud de l'arbre (un slot du HiSlab des nœuds).
+    pub const NODE_BYTES: u64 = size_of::<crate::node::Node>() as u64;
+
+    /// Slots de nœuds libres déjà comptés (trous et fin de la dernière tranche) : une
+    /// nouvelle clé y prend son nœud sans page de plus (le HiSlab rend le plus bas libre).
+    pub fn node_free_bytes(&self) -> u64 {
+        (self.map.touched_bytes() as u64).saturating_sub(self.map.len() as u64 * Self::NODE_BYTES)
+    }
+
     pub fn slab_mem(&self) -> [(&'static str, (u64, u64, u64)); 8] {
         let t = self.map.touched_bytes();
         let nodes = (
