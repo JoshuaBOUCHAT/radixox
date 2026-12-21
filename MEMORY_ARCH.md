@@ -1400,10 +1400,14 @@ reprenait en recopiant les voisins (~1 Go recopié par run de 8 s). L'éviction 
 - **Table de réemploi** : les emplacements libérés d'un bloc fermé, tenu et non marqué y
   sont rangés par classe TLSF : exacte par 2 o sous 64 o, puis 8 sous-classes par
   puissance de 2 (12,5 %) ; 120 classes, masque `u128` des classes non vides. Entrée de
-  16 o (décalage, granules, génération du bloc) ; anneau par classe, au plus 4 096
-  entrées (`RADIXOX_RECYCLE_CAP`, 0 coupe le réemploi). La table est rangée par profondeur
-  dans une `mmap` de 7,5 Mio virtuels, comptée au registre au fil de l'écriture : ~1 Mio
-  sous churn.
+  16 o (décalage, granules, génération du bloc) ; anneau par classe. La table est rangée
+  **par classe** (`c × 2²⁰ + i`, 16 Mio virtuels par classe), chaque classe comptée au
+  registre page par page jusqu'à sa propre profondeur : une classe chargée ne fait pas
+  payer les 119 autres (rangée par profondeur jusqu'au 2026-12-21 : ~1,9 Ko par niveau,
+  31 Mio à 16 384 entrées). Plafond par classe : 4 096 entrées sans `maxmemory` ; avec,
+  `min(maxmemory/64 ÷ taille de la classe, maxmemory/256 ÷ 16 o)`, entre 4 096 et 2²⁰
+  (`pool::set_recycle_budget`, appelé au démarrage et par `CONFIG SET maxmemory`).
+  `RADIXOX_RECYCLE_CAP` impose un plafond fixe (0 coupe le réemploi).
 - **Validation paresseuse** : `block_gen` (un `u32` par bloc) avance à chaque rendu de bloc ;
   une entrée dont le bloc a changé de génération ou est marqué par le GC est jetée
   (balayage au relevé, au `Timer::Gc` et au début d'une passe).
@@ -1422,10 +1426,11 @@ reprenait en recopiant les voisins (~1 Go recopié par run de 8 s). L'éviction 
   l'emplacement à moins de 2 classes (une valeur peut regrandir jusqu'à sa capacité) ;
   sinon nouvel objet et retour de l'emplacement entier. Sans cette borne, une valeur de
   16 Kio réécrite en 8 o gardait 16 Kio (560 000 clés au lieu de 946 000).
-- **Admission `maxmemory`** : les octets de la table comptent comme réutilisables ;
+- **Admission `maxmemory`** : les octets de la table comptent comme réutilisables, **jusqu'à
+  un crédit borné et retiré de la limite des données** (voir « Garantie stricte » plus bas) ;
   l'emplacement déjà alloué de la valeur d'un `SET` (au découpage) est déduit du coût
   (plancher 128 o) ; si l'écriture ne tient pas, éviction par clés à l'admission (au
-  hasard de la politique, au plus 8 tranches de 32 clés) avant d'attendre, et une passe du
+  hasard de la politique, au plus 32 tranches de 32 clés) avant d'attendre, et une passe du
   GC est lancée tout de suite si des écritures attendent.
 
 **Mesures** (1 Gio, 95 % de 8 à 1 013 o et 5 % de 1,1 à 16 Kio, Zipf 0,99, GET:SET 1:1,
@@ -1482,7 +1487,84 @@ mélangées à 1 Gio (`ab.sh`) contre HEAD 04163f4 : 949 000–967 000 clés con
 942 000–952 000, 1,33–1,37 M ops/s contre 1,26–1,31 M, p99.9 3,4–3,6 ms contre 3,5–3,8,
 attente max 23–27 ms contre 37–53.
 
-**Reste** : le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ;
+**Garantie stricte et queues de latence (2026-12-21, nuit).** Deux défauts trouvés en
+mesurant des tailles mélangées (95 % de 8 o à 1 Kio, 5 % de 1 à 16 Kio) sous `allkeys-lru`,
+pipeline 32, avec `maxmemory_cap_violations` :
+
+- **Le registre passait `maxmemory`** (déjà dans HEAD 2b6f029 : 3 passages sur 6 en
+  infraction à 128 Mio, jusqu'à 2 000 charges par passage à 64 Mio, dépassement de 2 à
+  3 Mio). L'admission comptait **toute** la table comme réutilisable, alors qu'une entrée
+  ne sert que sa classe (et les deux au-dessus) : une écriture qui ne trouve pas sa classe
+  prend un bloc neuf. Le registre montait ainsi jusqu'à la limite plus la table entière, qui
+  dépassait la marge gardée sous `maxmemory`. Les valeurs allouées **au découpage**, avant
+  toute admission, faisaient alors franchir le plafond (sur 521 infractions d'un passage,
+  5 charges franchissent : 4 au découpage, 1 hors fenêtre ; toutes les autres suivent, le
+  registre restant au-dessus). Une table plus grande et plus de tranches aggravaient le
+  surcompte.
+- **Correction** : le crédit de la table est borné et **retiré de la limite des données**
+  (`Core::data_limit`) ; `admission_reusable(credit)` ne compte que `min(table, crédit)`.
+  Le registre ne peut donc plus dépasser la limite d'avant, quelle que soit la valeur du
+  crédit et le taux de réussite de la table. Une part fixe de la table (essayé : 50 %) ne
+  suffit pas (512 Mio et 1 Gio en taille unique remontent à 13–30 ms de p99.99) ; ne pas
+  compter la table du tout non plus (64 Mio mélangé : p99.99 97 ms, l'éviction ne fait plus
+  baisser le manque : ce qu'elle libère va dans la table). Le crédit est la marge qui laisse
+  l'éviction avancer sans attendre le GC, payée en densité quand la table tient moins que
+  lui (la limite effective est `limite − max(0, crédit − table)`).
+- **Crédit adaptatif** (`Core::adjust_credit`, à chaque relevé du GC, 100 ms) : visé
+  `CREDIT_HEADROOM` (2) × la table + le plancher, entre le plancher
+  `min(8 Mio, maxmemory/8)` et le plafond `min(16 Mio + maxmemory/64, maxmemory/8)`
+  (`pool::recycle_credit_bounds` ; 8 Mio à 64 Mio, 18 à 128, 20 à 256, 24 à 512, 32 à
+  1 Gio). Il monte **tout de suite à l'admission** (`window::raise_credit`) dès que la table
+  l'atteint : relevé seulement toutes les 100 ms, il restait en retard à la bascule
+  remplissage → Zipf, l'éviction cessait d'avancer et des écritures attendaient
+  `MEM_WAIT_MAX` entier (200 ms). Il ne redescend que de 1/4096 par relevé (moitié en
+  ~5 min) : à 1/16, la table le rattrapait toutes les ~2 s en régime établi, chaque hausse
+  baissait la limite de 10 à 20 Mio d'un coup, à évincer aussitôt, et une partie de ces
+  octets tombait dans des blocs marqués par le GC : les écritures attendaient une passe
+  (1 Gio, une taille : p99.99 31 ms contre 2,2). Plancher 2 Mio essayé : 64 Mio mélangé
+  perd un tiers des clés (p99.99 50 ms). Le plafond fixe (crédit toujours au plafond)
+  donnait les mêmes queues mais coûtait 5 à 11 % des clés en taille unique. Sous
+  `noeviction`, crédit nul (`Core::recycle_credit`) : sans éviction à faire avancer, il ne
+  ferait que retirer de la place (les tests à 48 Mio refusaient un `SET` de 6 Mo).
+  INFO : `maxmemory_recycle_credit`, `maxmemory_recycle_held`.
+- **Relevé tardif** : `exec_window` relevait le réutilisable avant le découpage des frames,
+  qui alloue les valeurs, en partie dans la table : relevé désormais après.
+- **Queues de latence** (régime établi, 4 s de Zipf avant la mesure) : au-delà de 96 Mio, les
+  écritures attendaient le GC, p99.9 ≈ durée d'une passe. La table de 4 096 entrées
+  débordait (10 % des entrées jetées à 128 Mio), et 8 tranches d'éviction ne suffisaient
+  pas (512 Mio : 7 046 attentes en 8 s, 338 à 32 tranches). Corrigé par la table
+  dimensionnée d'après `maxmemory` et `EVICT_FIRST_ROUNDS` = 32.
+- Test : `mixed_value_sizes_never_cross_the_cap` (`tests/maxmemory.rs`, feature
+  `eviction`) échoue sur HEAD à chaque passage (dépassement de 2,3 à 3,3 Mo).
+
+Mesures (`probe.sh` du scratchpad : remplissage pipeliné de 1,5 × la capacité, puis Zipf 0,99
+1:1, 40 connexions, pipeline 32, 6 s ; « établi » = 4 s de Zipf avant la mesure ; un seul
+passage par case) :
+
+| Cas | HEAD : clés, ops/s, p99.9, p99.99 | Corrigé : clés, ops/s, p99.9, p99.99 |
+|---|---|---|
+| 64 Mio, mélangé | 30 600, 1,73 M, 4,5 ms, 9,2 ms | 32 188, 1,90 M, 3,2 ms, 9,4 ms |
+| 64 Mio, une taille | 203 488, 3,33 M, 1,1 ms, 3,6 ms | 198 301, 3,25 M, 1,1 ms, 1,4 ms |
+| 128 Mio, mélangé | 88 667, 1,78 M, 2,7 ms, 4,4 ms | 74 352, 1,78 M, 2,6 ms, 4,1 ms |
+| 256 Mio, mélangé | 205 076, 1,83 M, 2,2 ms, 3,4 ms | 189 369, 1,83 M, 2,3 ms, 3,0 ms |
+| 256 Mio, une taille | 1,29 M, 2,40 M, 18 ms, 27 ms | 1,29 M, 2,78 M, 1,4 ms, 7,9 ms |
+| 256 Mio, une taille, établi | 1,27 M, 2,47 M, 17 ms, 22 ms | 1,28 M, 2,87 M, 1,3 ms, 2,6 ms |
+| 512 Mio, une taille, établi | 2,82 M, 2,43 M, 35 ms, 47 ms | 2,84 M, 2,77 M, 1,3 ms, 3,7 ms |
+| 512 Mio, mélangé, établi | 451 352, 1,77 M, 2,3 ms, 3,5 ms | 434 531, 1,76 M, 2,3 ms, 3,2 ms |
+| 1 Gio, une taille, établi | 6,18 M, 2,01 M, 85 ms, 106 ms | 5,98 M, 2,73 M, 1,4 ms, 2,3 ms |
+| 1 Gio, mélangé, établi | 942 531, 1,71 M, 2,3 ms, 3,6 ms | 926 577, 1,75 M, 2,3 ms, 3,2 ms |
+
+HEAD passe `maxmemory` d'un passage à l'autre en mélangé (0 infraction dans ces passages-ci,
+48 à 2 000 dans d'autres) ; le corrigé jamais (une trentaine de passages). Le prix : 2 à
+4 % de clés en moins au-delà de 512 Mio en mélangé, 8 % à 256 Mio, 16 % à 128 Mio (des
+clés que HEAD gardait en dépassant la limite) ; en taille unique, égal à ±3 %.
+`write_cost` garde `2 × raw` : le second `raw` compte deux fois l'AOF et le
+backlog (déjà dans `system_budget`), mais `raw = 0` est faux (les valeurs du tas `large`,
+non `pool_slot`, ne sont pas couvertes) ; à reprendre à part.
+
+**Reste** : des attentes jusqu'à 200 ms pendant le remplissage pipeliné (hors mesure) ; une passe du GC parcourt tout l'arbre et les octets libérés dans
+un bloc marqué ne reviennent qu'en fin de passe (27 % des libérations à 512 Mio) : rendre
+chaque bloc dès qu'il est évacué raccourcirait les attentes ; le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ;
 `write_cost` surestime un SET (~660 o admis pour ~240 réels) ; blocs par classe de taille pour les petites valeurs (supprime la
 perte interne de l'arrondi, à mesurer sur un banc de petites valeurs).
 

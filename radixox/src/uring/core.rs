@@ -539,6 +539,15 @@ const MEM_RELEASE_AGAIN: Duration = Duration::from_millis(10);
 /// Déclenchement du GC (MEMORY_ARCH.md §16.6) : par timer, comme le rendu des pages ;
 /// `run_jobs` et `idle_step` ne tournent que s'il y a déjà du travail.
 const GC_CHECK_EVERY: Duration = Duration::from_millis(100);
+/// Crédit de la table de réemploi visé : ce multiple de ce qu'elle tient, plus le plancher
+/// (`Core::adjust_credit`). Au-dessus de la table, la marge où l'éviction avance encore.
+pub(super) const CREDIT_HEADROOM: u64 = 2;
+/// Baisse du crédit par relevé (`GC_CHECK_EVERY`) : 1/4096, divisé par deux en ~5 min. Le
+/// crédit reste au plus haut du régime établi : à 1/16 (moitié en ~1 s), la table le
+/// rattrapait toutes les ~2 s, la hausse baissait la limite de 10 à 20 Mio d'un coup, à
+/// évincer aussitôt, et les écritures attendaient une passe du GC (une taille, 1 Gio :
+/// p99.99 31 ms contre 2,2 ; MEMORY_ARCH.md §10.8).
+const CREDIT_DECAY_DIV: u64 = 4096;
 /// Éviction de fond `maxmemory` : tranche suivante tant que la cible n'est pas atteinte.
 const MAXMEM_AGAIN: Duration = Duration::from_millis(1);
 /// Nœuds visités et clés évincées au plus par tranche (de l'ordre de 50 µs).
@@ -995,6 +1004,8 @@ pub struct Core {
     oom_rejected: u64,
     /// Clés évincées (`evicted_keys`), depuis le démarrage.
     evicted_keys: u64,
+    /// Crédit de la table de réemploi en vigueur (`Core::recycle_credit`).
+    credit: u64,
     /// Écritures qui ont attendu la place sous `maxmemory` : nombre, somme et pire (µs).
     mem_waits: (u64, u64, u64),
     /// Une tranche d'éviction de fond est programmée.
@@ -1108,6 +1119,7 @@ impl Core {
         crate::exec::jobs::set_keys_limit(cfg.client_output_limit);
         crate::exec::set_strict(cfg.maxmemory > 0);
         radixox_lib::pages::set_cap(cfg.maxmemory);
+        radixox_lib::pool::set_recycle_budget(cfg.maxmemory);
         let n = cfg.max_conn as usize;
         let now = Instant::now();
         let mut timers = BinaryHeap::new();
@@ -1136,6 +1148,7 @@ impl Core {
             out_over_at: now,
             oom_rejected: 0,
             evicted_keys: 0,
+            credit: radixox_lib::pool::recycle_credit_bounds().0,
             mem_waits: (0, 0, 0),
             maxmem_armed: false,
             mem_wait_armed: false,
@@ -1541,6 +1554,7 @@ impl Core {
                     radixox_lib::pool::recycle_sweep();
                     self.out_check();
                     self.maxmem_step();
+                    self.adjust_credit();
                     self.gc_trigger();
                     self.timers.push(Reverse((self.now + GC_CHECK_EVERY, Timer::Gc)));
                 }
@@ -2008,7 +2022,7 @@ impl Core {
         let Some(limit) = self.strict_limit() else { return true };
         let need = |core: &Self| {
             (radixox_lib::pages::charged() + core.file_cache + core.conn_cost() + SLOT_BYTES)
-                .saturating_sub(limit + window::admission_reusable())
+                .saturating_sub(limit + window::admission_reusable(core.recycle_credit()))
         };
         if need(self) > 0 {
             radixox_lib::pool::release_for(need(self));
@@ -2593,8 +2607,32 @@ impl Core {
         let system_used = self.system_used().min(system);
         Some(
             (self.cfg.maxmemory + io_used.min(io_budget) + system_used)
-                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + save_mem + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes()),
+                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + save_mem + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes() + self.recycle_credit()),
         )
+    }
+
+    /// Crédit de la table de réemploi à l'admission (MEMORY_ARCH.md §10.8), retiré de la
+    /// limite des données : à tout instant, le registre reste sous la limite sans crédit,
+    /// quelle qu'en soit la valeur. Il laisse l'éviction avancer sans attendre le GC ; sans
+    /// éviction (`noeviction`), il ne ferait que retirer de la place : 0.
+    pub(super) fn recycle_credit(&self) -> u64 {
+        if self.cfg.maxmemory_policy == crate::exec::maxmem::Policy::NoEviction {
+            0
+        } else {
+            self.credit
+        }
+    }
+
+    /// Ajuste le crédit à ce que tient la table (`Timer::Gc`) : [`CREDIT_HEADROOM`] × la table
+    /// plus le plancher, entre le plancher et le plafond (`pool::recycle_credit_bounds`) ; monte
+    /// d'un coup, descend de `1 / CREDIT_DECAY_DIV` par relevé. Payé en densité tant que la
+    /// table reste sous lui : borné à ce qu'elle tient vraiment, une seule taille de valeur
+    /// (table petite) garde presque toute la place, des tailles mélangées (table pleine
+    /// d'emplacements d'autres classes) obtiennent la marge qui évite d'attendre le GC.
+    fn adjust_credit(&mut self) {
+        let (floor, max) = radixox_lib::pool::recycle_credit_bounds();
+        let target = (radixox_lib::pool::recyclable_bytes() * CREDIT_HEADROOM + floor).clamp(floor, max);
+        self.credit = if target >= self.credit { target } else { target.max(self.credit - self.credit / CREDIT_DECAY_DIV) };
     }
 
     /// Pire cas noyau d'une connexion ouverte : socket, réception pleine, file d'envoi
@@ -2816,7 +2854,7 @@ impl Core {
         let cow = self.art.last_save_cow();
         let _ = write!(
             out,
-            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nsave_reserve:{}\r\nsave_buffers:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_bytes:{}\r\nsave_cow_heavy:{}\r\nsave_cow_heavy_bytes:{}\r\nsave_cow_big_inline:{}\r\nsave_cow_big_stolen:{}\r\nsave_cow_detached:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
+            "# Maxmemory\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nmaxmemory_policies_available:{}\r\nused_memory:{}\r\nmem_reusable_bytes:{}\r\nmem_live_estimate:{}\r\nmaxmemory_data_limit:{}\r\nmaxmemory_recycle_credit:{}\r\nmaxmemory_recycle_held:{}\r\nsave_reserve:{}\r\nsave_buffers:{}\r\noom_rejected_commands:{}\r\nevicted_keys:{}\r\nmaxmemory_min_clients:{}\r\nconn_reserve:{}\r\nrejected_connections_oom:{}\r\naccepted_after_wait:{}\r\noutput_reserved:{}\r\noutput_reserve_unit:{}\r\noutput_reserve_waits:{}\r\nfile_write_buffers:{}\r\nmaxmemory_cap_violations:{}\r\nmaxmemory_cap_over_max:{}\r\nsave_cow_captures:{}\r\nsave_cow_leaves:{}\r\nsave_cow_bytes:{}\r\nsave_cow_heavy:{}\r\nsave_cow_heavy_bytes:{}\r\nsave_cow_big_inline:{}\r\nsave_cow_big_stolen:{}\r\nsave_cow_detached:{}\r\nsave_cow_capture_heap_bytes:{}\r\nsave_cow_capture_pool_bytes:{}\r\nsave_cow_heap_peak_bytes:{}\r\nsave_cow_charged_peak_bytes:{}\r\n\r\n",
             self.cfg.maxmemory,
             self.cfg.maxmemory_policy.name(),
             policies.join(","),
@@ -2824,6 +2862,8 @@ impl Core {
             self.mem_reusable(),
             self.live_estimate(),
             self.oom_limit().unwrap_or(0),
+            self.recycle_credit(),
+            radixox_lib::pool::recyclable_bytes(),
             self.cfg.save_reserve,
             crate::exec::merge::save_mem(self.cfg.maxmemory),
             self.oom_rejected,
@@ -2882,6 +2922,9 @@ impl Core {
         self.cfg.derive_min_clients();
         crate::exec::set_strict(bytes > 0);
         radixox_lib::pages::set_cap(bytes);
+        radixox_lib::pool::set_recycle_budget(bytes);
+        let (floor, max) = radixox_lib::pool::recycle_credit_bounds();
+        self.credit = self.credit.clamp(floor, max);
     }
 
     /// `maxmemory` à `max` laisse de la place aux données une fois les budgets d'entrée et

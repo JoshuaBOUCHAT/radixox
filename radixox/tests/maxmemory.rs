@@ -963,3 +963,78 @@ fn writes_keep_evicting_during_a_save() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Tailles de valeur mélangées sous éviction (95 % de 8 o à 1 Kio, 5 % de 1 à 16 Kio),
+/// clients pipelinés à plein débit, accès biaisé vers des clés chaudes : le registre ne
+/// passe jamais `maxmemory`. Avant le 2026-12-21, l'admission comptait toute la table de
+/// réemploi comme réutilisable, alors qu'une entrée ne sert que sa classe : jusqu'à
+/// 2 000 charges en infraction par passage à 64 Mio sous `allkeys-lru` (MEMORY_ARCH.md
+/// §10.8).
+#[cfg(feature = "eviction")]
+#[test]
+fn mixed_value_sizes_never_cross_the_cap() {
+    use std::io::{Read, Write};
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("mixed_sizes");
+    let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_MAXMEMORY_POLICY", "allkeys-lru")]);
+    // ~4 × les clés qui tiennent (valeur moyenne ~920 o)
+    const SPACE: u64 = 300_000;
+    // Frames RESP préparées d'avance (un client `redis` en debug n'atteint pas le débit
+    // qui déclenchait le dépassement) : `fill` = SET seuls, sinon moitié SET moitié GET.
+    let frames = |seed: u64, fill: bool| {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mut out = Vec::new();
+        for _ in 0..4096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let size = if x % 100 < 95 { 8 + (x >> 8) % 1017 } else { 1100 + (x >> 8) % 15_000 };
+            // biais vers les petites clés (u², comme un accès Zipf grossier)
+            let u = (x >> 32) as f64 / u32::MAX as f64;
+            let key = format!("key:{}", (u * u * SPACE as f64) as u64);
+            if fill || x % 2 == 0 {
+                out.extend_from_slice(format!("*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${size}\r\n", key.len()).as_bytes());
+                out.resize(out.len() + size as usize, b'v');
+                out.extend_from_slice(b"\r\n");
+            } else {
+                out.extend_from_slice(format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len()).as_bytes());
+            }
+        }
+        out
+    };
+    let clients: Vec<_> = (0..16u64)
+        .map(|t| {
+            let (fill, mixed) = (frames(2 * t + 1, true), frames(2 * t + 2, false));
+            std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+                let mut r = s.try_clone().unwrap();
+                // les réponses sont jetées : seul compte ce que le serveur tient
+                let drain = std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 1 << 16];
+                    while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
+                });
+                // remplissage, puis bascule : le moment où la table de réemploi est la
+                // plus pleine
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(6) {
+                    let chunk = if start.elapsed() < Duration::from_secs(2) { &fill } else { &mixed };
+                    if s.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let _ = drain.join();
+            })
+        })
+        .collect();
+    for t in clients {
+        t.join().unwrap();
+    }
+    let mut c = common::conn(PORT);
+    let m = info(&mut c);
+    assert!(num(&m, "evicted_keys") > 10_000, "le serveur doit évincer");
+    assert_eq!(num(&m, "maxmemory_cap_violations"), 0, "plus grand dépassement : {} o", num(&m, "maxmemory_cap_over_max"));
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mo", server.peak_anon());
+    let _ = std::fs::remove_dir_all(&dir);
+}

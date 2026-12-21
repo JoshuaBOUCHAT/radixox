@@ -107,6 +107,8 @@ struct MemBudget {
     /// (trous du pool, emplacements libres des slabs) est résident : une écriture peut ne
     /// pas tomber dedans, la garantie stricte le compte comme utilisé.
     reusable: u64,
+    /// Part de la table de réemploi comptée dans `reusable` au plus (`Core::recycle_credit`).
+    credit: u64,
     /// Coût déjà admis dans la fenêtre : il a pu consommer du réutilisable sans faire
     /// monter le registre (compté deux fois sinon : prudent).
     admitted: u64,
@@ -201,13 +203,21 @@ impl Core {
             let gate = self.window_gate();
             let save_draining = self.bgsave.as_ref().map_or(0, |b| b.draining(&self.art));
             let block_evict = self.block_evict_on();
-            let mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: admission_reusable(), admitted: 0, save_draining, now: self.now, block_evict, want_evict: false, waits: (0, 0, 0) });
+            let credit = self.recycle_credit();
+            let mut mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: 0, credit, admitted: 0, save_draining, now: self.now, block_evict, want_evict: false, waits: (0, 0, 0) });
             let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, .. } =
                 self;
             // Les frames ne bougent plus une fois découpées : l'AMAC garde des pointeurs
             // sur leurs champs (`Amac::field`).
             let mut frames: Fixed<Item<'_>> = Fixed::new();
             collect_frames(ins, bufs, picked, width, &mut frames, &mut plans);
+            // Après le découpage : il alloue les valeurs des SET, en partie dans la table de
+            // réemploi. Relevé avant, l'admission comptait encore réutilisables les
+            // emplacements qu'elles venaient de prendre (registre au-dessus de `maxmemory`
+            // en tailles mélangées).
+            if let Some(m) = &mut mem {
+                m.reusable = admission_reusable(m.credit);
+            }
             let mut exec = Exec {
                 art,
                 ins,
@@ -226,6 +236,7 @@ impl Core {
             exec.run(&mut frames, &gate, &mut outcome);
             want_evict = exec.mem.as_ref().is_some_and(|m| m.want_evict);
             if let Some(m) = &exec.mem {
+                self.credit = self.credit.max(m.credit);
                 self.mem_waits.0 += m.waits.0;
                 self.mem_waits.1 += m.waits.1;
                 self.mem_waits.2 = self.mem_waits.2.max(m.waits.2);
@@ -887,7 +898,14 @@ impl Exec<'_> {
         // réveil, elle évinçait encore (des rafales de centaines de milliers de clés quand
         // beaucoup attendent) ; elle attend le GC tant qu'il peut rendre la place, et
         // n'évince de nouveau que s'il ne le peut pas.
-        let waiting = self.outs[slot as usize].mem_wait_since.is_some() && radixox_lib::pool::gc_can_recover(need(mem, cover));
+        // Table au crédit : l'éviction ne ferait plus baisser le manque. Le crédit monte tout
+        // de suite (sans attendre `Core::adjust_credit`) : la limite baisse d'autant, le
+        // manque ne bouge pas, mais les tranches suivantes avancent de nouveau ; une écriture
+        // déjà en attente évince alors elle aussi.
+        let raised = !fits && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction && raise_credit(mem);
+        let waiting = !raised
+            && self.outs[slot as usize].mem_wait_since.is_some()
+            && radixox_lib::pool::gc_can_recover(need(mem, cover));
         if !fits
             && !waiting
             && !mem.block_evict
@@ -901,7 +919,7 @@ impl Exec<'_> {
                 let j = self.journal.as_mut().filter(|_| !gate.read_only);
                 let st = evict_round(self.art, j, self.cfg.maxmemory_policy, EVICT_FIRST_SCAN, EVICT_FIRST_KEYS);
                 *self.evicted_keys += st.evicted as u64;
-                mem.reusable = admission_reusable();
+                mem.reusable = admission_reusable(mem.credit);
                 cover = node_cover(self.art);
                 radixox_lib::pool::release_for(need(mem, cover));
                 if need(mem, cover) == 0 {
@@ -912,7 +930,7 @@ impl Exec<'_> {
                 // suivantes : ce qu'elles ont rendu n'est pas réutilisable sans le GC (trous
                 // hors de la table). Après [`EVICT_STALL_ROUNDS`] de suite, l'écriture
                 // l'attend plutôt que de vider la base.
-                if need(mem, cover) >= before {
+                if need(mem, cover) >= before && !raise_credit(mem) {
                     stalled += 1;
                 } else {
                     stalled = 0;
@@ -969,7 +987,7 @@ impl Exec<'_> {
             let journal = self.journal.as_mut().filter(|_| !gate.read_only);
             let evicted = evict_round(self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, 64).evicted as u64;
             *self.evicted_keys += evicted;
-            mem.reusable = admission_reusable();
+            mem.reusable = admission_reusable(mem.credit);
             radixox_lib::pool::release_for(need(mem, cover));
             fits = need(mem, cover) == 0;
             // La tranche a rendu des trous (table de réemploi pleine) que seul le GC reprend :
@@ -1007,11 +1025,28 @@ impl Exec<'_> {
     }
 }
 
+/// Monte le crédit de la table de réemploi (et baisse la limite d'autant) quand la table
+/// l'atteint : [`CREDIT_HEADROOM`](super::CREDIT_HEADROOM) × la table plus le plancher, au
+/// plus le plafond (`pool::recycle_credit_bounds`). `true` : il a monté.
+fn raise_credit(mem: &mut MemBudget) -> bool {
+    let (floor, max) = radixox_lib::pool::recycle_credit_bounds();
+    let held = radixox_lib::pool::recyclable_bytes();
+    if held < mem.credit || mem.credit >= max {
+        return false;
+    }
+    let to = (held * super::CREDIT_HEADROOM + floor).min(max);
+    mem.limit = mem.limit.saturating_sub(to - mem.credit);
+    mem.credit = to;
+    mem.reusable = admission_reusable(to);
+    true
+}
+
 /// Ce que l'admission stricte déduit du registre : suites sales du grand allocateur
-/// (rendues avant toute charge au-delà du plafond) et pages vides de la réserve du GC
-/// (déjà retirées de la limite, `Core::oom_limit`).
-pub(super) fn admission_reusable() -> u64 {
-    radixox_lib::large::dirty_bytes() + radixox_lib::pool::reserve_held_bytes() + radixox_lib::pool::recyclable_bytes()
+/// (rendues avant toute charge au-delà du plafond), pages vides de la réserve du GC
+/// (déjà retirées de la limite, `Core::oom_limit`) et la table de réemploi jusqu'à
+/// `credit` (`Core::recycle_credit`, retiré de la limite lui aussi).
+pub(super) fn admission_reusable(credit: u64) -> u64 {
+    radixox_lib::large::dirty_bytes() + radixox_lib::pool::reserve_held_bytes() + radixox_lib::pool::recyclable_bytes().min(credit)
 }
 
 /// Issue de l'admission `maxmemory` d'une écriture.
@@ -1027,8 +1062,10 @@ enum Admit {
 const EVICT_FLOOR_DIV: u64 = 4;
 
 /// Éviction à l'admission avec réemploi : tranches de [`EVICT_FIRST_KEYS`] clés, au plus
-/// [`EVICT_FIRST_ROUNDS`] par écriture.
-const EVICT_FIRST_ROUNDS: usize = 8;
+/// [`EVICT_FIRST_ROUNDS`] par écriture. 8 laissait des écritures attendre le GC (une passe
+/// entière, durée ∝ taille de la base) : 512 Mio, 7 046 attentes en 8 s contre 338 à 32 ;
+/// 64 Mio en tailles mélangées, p99.99 60–81 ms contre 6–8 (MEMORY_ARCH.md §10.8).
+const EVICT_FIRST_ROUNDS: usize = 32;
 /// Tranches de suite sans progrès (le manque ne baisse pas) avant que l'écriture attende
 /// le GC : 1 allongeait la queue avec des tailles mélangées (p99.9 ×1,5), 2 et 3 la
 /// ramènent au niveau d'avant et gardent la densité avec une seule taille.

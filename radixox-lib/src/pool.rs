@@ -132,13 +132,21 @@ const RECYCLE_EXACT_CLASSES: usize = RECYCLE_EXACT / 2;
 const RECYCLE_CLASSES: usize =
     RECYCLE_EXACT_CLASSES + ((BLOCK_SHIFT as usize + 1 - RECYCLE_EXACT.trailing_zeros() as usize) << RECYCLE_SUB_BITS);
 const _: () = assert!(RECYCLE_CLASSES <= 128, "masque u128");
-/// Entrées au plus par classe (table virtuelle : `RECYCLE_CLASSES × RECYCLE_CAP_MAX`
-/// entrées de [`RECYCLE_ENTRY`] octets, 7,5 Mio) ; le plafond servi se règle par
-/// `RADIXOX_RECYCLE_CAP` (0 : pas de réemploi). Rangées par profondeur
-/// (`i × RECYCLE_CLASSES + c`) : la table n'est écrite, donc comptée au registre, que
-/// jusqu'à la profondeur atteinte (~1 Mio mesuré sous churn, §10.8).
-const RECYCLE_CAP_MAX: usize = 4096;
-const RECYCLE_CAP: usize = RECYCLE_CAP_MAX;
+/// Entrées au plus par classe : chaque classe a sa région virtuelle de
+/// `RECYCLE_CAP_MAX × RECYCLE_ENTRY` octets (rangée par classe, `c × RECYCLE_CAP_MAX + i`),
+/// comptée au registre page par page, jusqu'à la profondeur atteinte par cette classe
+/// seule : une classe chargée ne fait pas payer les 119 autres.
+const RECYCLE_CAP_MAX: usize = 1 << 20;
+/// Plafond par classe sans `maxmemory`, et plancher avec.
+const RECYCLE_CAP: usize = 4096;
+/// Sous `maxmemory` : octets d'emplacements gardés par classe au plus, `maxmemory /
+/// RECYCLE_SLOTS_DIV`. L'éviction à l'admission rend des emplacements par rafales ; une
+/// table trop courte les laisse en trous que seul le GC reprend (écrivains en attente de
+/// ses passes, queue de latence proportionnelle à la taille de la base).
+const RECYCLE_SLOTS_DIV: u64 = 64;
+/// … et octets d'entrées par classe au plus, `maxmemory / RECYCLE_ENTRIES_DIV` (les
+/// petites classes : 16 o d'entrée pour quelques octets d'emplacement).
+const RECYCLE_ENTRIES_DIV: u64 = 256;
 /// Entrées regardées par classe (les plus récentes) avant la suivante.
 const RECYCLE_SCAN: usize = 16;
 /// Plus petit emplacement réemployable : en-tête court (4 o) + 1 octet, arrondi.
@@ -149,7 +157,25 @@ const RECYCLE_MIN: usize = 6;
 const KEEP_CLASS_SPAN: usize = 2;
 /// Entrée : `décalage << 16 | granules` (`u64`), puis la génération du bloc (`u32`).
 const RECYCLE_ENTRY: usize = 16;
-const RECYCLE_BYTES: usize = RECYCLE_CLASSES * RECYCLE_CAP_MAX * RECYCLE_ENTRY;
+const RECYCLE_CLASS_BYTES: usize = RECYCLE_CAP_MAX * RECYCLE_ENTRY;
+const RECYCLE_BYTES: usize = RECYCLE_CLASSES * RECYCLE_CLASS_BYTES;
+
+/// Plus petit emplacement de la classe `c` (inverse de [`recycle_class`]).
+fn recycle_class_min(c: usize) -> usize {
+    if c < RECYCLE_EXACT_CLASSES {
+        return (c * 2).max(RECYCLE_MIN);
+    }
+    let k = c - RECYCLE_EXACT_CLASSES;
+    let fl = RECYCLE_EXACT.trailing_zeros() as usize + (k >> RECYCLE_SUB_BITS);
+    (1 << fl) + ((k & ((1 << RECYCLE_SUB_BITS) - 1)) << (fl - RECYCLE_SUB_BITS as usize))
+}
+
+/// Plafond de la classe `c` sous `maxmemory` (voir [`RECYCLE_SLOTS_DIV`]).
+fn recycle_cap_for(maxmemory: u64, c: usize) -> usize {
+    let slots = maxmemory / RECYCLE_SLOTS_DIV / recycle_class_min(c) as u64;
+    let entries = maxmemory / RECYCLE_ENTRIES_DIV / RECYCLE_ENTRY as u64;
+    (slots.min(entries) as usize).clamp(RECYCLE_CAP, RECYCLE_CAP_MAX)
+}
 
 /// Classe de réemploi d'un emplacement de `size` octets (pair, ≤ [`BLOCK`]).
 #[inline]
@@ -365,15 +391,21 @@ pub struct Pool {
     block_gen: *mut u32,
     /// Table de réemploi ([`RECYCLE_ENTRY`], par profondeur).
     recycle: *mut u8,
-    recycle_len: [u16; RECYCLE_CLASSES],
+    recycle_len: [u32; RECYCLE_CLASSES],
     /// Anneau par classe : position physique de l'entrée la plus ancienne. Une classe
     /// pleine jette la plus ancienne pour garder la nouvelle (les restes inutiles vieillissent
     /// et sortent au lieu de boucher la classe).
-    recycle_start: [u16; RECYCLE_CLASSES],
+    recycle_start: [u32; RECYCLE_CLASSES],
     /// Bit `c` : la classe `c` a au moins une entrée.
     recycle_mask: u128,
-    /// Entrées au plus par classe (0 : pas de réemploi).
-    recycle_cap: usize,
+    /// Entrées au plus par classe.
+    recycle_cap: [u32; RECYCLE_CLASSES],
+    /// Table de réemploi active (`RADIXOX_RECYCLE_CAP` ≠ 0).
+    recycle_on: bool,
+    /// Plafond imposé (`RADIXOX_RECYCLE_CAP`), sinon d'après `maxmemory`.
+    recycle_fixed: bool,
+    /// Pages de la table comptées au registre, par classe.
+    recycle_pages: [crate::pages::Tranches; RECYCLE_CLASSES],
     recycle_stats: RecycleStats,
 }
 
@@ -469,7 +501,10 @@ impl Pool {
             recycle_len: [0; RECYCLE_CLASSES],
             recycle_start: [0; RECYCLE_CLASSES],
             recycle_mask: 0,
-            recycle_cap: RECYCLE_CAP,
+            recycle_cap: [RECYCLE_CAP as u32; RECYCLE_CLASSES],
+            recycle_on: true,
+            recycle_fixed: false,
+            recycle_pages: core::array::from_fn(|c| crate::pages::Tranches::new(maps[9].0 as usize + c * RECYCLE_CLASS_BYTES, crate::pages::PAGE)),
             recycle_stats: RecycleStats::default(),
         })
     }
@@ -959,7 +994,7 @@ impl Pool {
     /// réemploi si son bloc reste tenu.
     #[inline]
     pub unsafe fn free_short(&mut self, ptr: *mut u8, size: usize) {
-        if unsafe { self.free_kept(ptr, size) } && self.recycle_cap > 0 {
+        if unsafe { self.free_kept(ptr, size) } && self.recycle_on {
             self.recycle_push(ptr as usize, size);
         }
     }
@@ -969,7 +1004,7 @@ impl Pool {
     pub unsafe fn shrink_short(&mut self, ptr: *mut u8, old: usize, new: usize) {
         unsafe { self.shrink(ptr, old, new) };
         let b = ((ptr as usize - self.base) >> BLOCK_SHIFT) as u32;
-        if self.recycle_cap > 0 && old - new >= RECYCLE_MIN && !self.is_open(b) && !bit(self.marked, b) {
+        if self.recycle_on && old - new >= RECYCLE_MIN && !self.is_open(b) && !bit(self.marked, b) {
             self.recycle_push(ptr as usize + new, old - new);
         }
     }
@@ -989,7 +1024,7 @@ impl Pool {
 
     #[inline]
     fn recycle_entry(&self, c: usize, i: usize) -> (*mut u64, *mut u32) {
-        let k = (self.recycle_start[c] as usize + i) % self.recycle_cap * RECYCLE_CLASSES + c;
+        let k = c * RECYCLE_CAP_MAX + (self.recycle_start[c] as usize + i) % self.recycle_cap[c] as usize;
         unsafe {
             let e = self.recycle.add(k * RECYCLE_ENTRY);
             (e as *mut u64, e.add(8) as *mut u32)
@@ -1003,10 +1038,11 @@ impl Pool {
             return;
         }
         let c = recycle_class(size);
-        if self.recycle_len[c] as usize >= self.recycle_cap {
+        let cap = self.recycle_cap[c] as usize;
+        if self.recycle_len[c] as usize >= cap {
             // la plus ancienne redevient un simple trou
             let old = self.recycle_size_at(c, 0);
-            self.recycle_start[c] = ((self.recycle_start[c] as usize + 1) % self.recycle_cap) as u16;
+            self.recycle_start[c] = ((self.recycle_start[c] as usize + 1) % cap) as u32;
             self.recycle_len[c] -= 1;
             self.recycle_stats.entries -= 1;
             self.recycle_stats.bytes -= old as u64;
@@ -1015,14 +1051,14 @@ impl Pool {
         let n = self.recycle_len[c] as usize;
         let off = addr - self.base;
         let b = (off >> BLOCK_SHIFT) as u32;
-        let phys = (self.recycle_start[c] as usize + n) % self.recycle_cap;
-        self.meta_pages[8].ensure((phys + 1) * RECYCLE_CLASSES * RECYCLE_ENTRY);
+        let phys = (self.recycle_start[c] as usize + n) % cap;
+        self.recycle_pages[c].ensure((phys + 1) * RECYCLE_ENTRY);
         let (e, g) = self.recycle_entry(c, n);
         unsafe {
             *e = ((off as u64) << 16) | (size / 2) as u64;
             *g = *self.block_gen.add(b as usize);
         }
-        self.recycle_len[c] = n as u16 + 1;
+        self.recycle_len[c] = n as u32 + 1;
         self.recycle_mask |= 1 << c;
         self.recycle_stats.pushed += 1;
         self.recycle_stats.entries += 1;
@@ -1051,7 +1087,7 @@ impl Pool {
                 *g = *lg;
             }
         }
-        self.recycle_len[c] = last as u16;
+        self.recycle_len[c] = last as u32;
         if last == 0 {
             self.recycle_mask &= !(1 << c);
         }
@@ -1728,13 +1764,66 @@ pub(crate) fn init() -> Option<&'static mut Pool> {
             return None;
         };
         pool.nursery_on = env("RADIXOX_NURSERY", 1) != 0;
-        pool.recycle_cap = env("RADIXOX_RECYCLE_CAP", RECYCLE_CAP).min(RECYCLE_CAP_MAX);
+        if let Some(cap) = crate::sys::env("RADIXOX_RECYCLE_CAP").and_then(|v| v.parse::<usize>().ok()) {
+            pool.recycle_on = cap > 0;
+            pool.recycle_fixed = true;
+            pool.recycle_cap = [cap.clamp(1, RECYCLE_CAP_MAX) as u32; RECYCLE_CLASSES];
+        }
         if NO_THP {
             pool.set_no_thp();
         }
         pool.set_nursery_window(env("RADIXOX_NURSERY_WINDOW", NURSERY_WINDOW));
         (*&raw mut POOL).insert(pool).into()
     }
+}
+
+/// Crédit de la table de réemploi sous `maxmemory` (MEMORY_ARCH.md §10.8) : l'admission ne
+/// compte la table comme réutilisable que jusqu'à ce crédit, retiré de la limite des
+/// données. Une entrée ne sert que sa classe ; une écriture qui n'en trouve pas prend un
+/// bloc neuf. Sans borne, la table comptée entière laissait le registre passer `maxmemory`
+/// en tailles mélangées (jusqu'à 2 000 charges en infraction par passage à 64 Mio) ; borné
+/// et retiré de la limite, le registre ne dépasse jamais la limite sans crédit, quel que
+/// soit le taux de réussite de la table. Le crédit suit la table (`Core::adjust_credit`)
+/// entre un plancher, `min(RECYCLE_CREDIT_FLOOR, maxmemory / RECYCLE_CREDIT_MAX_DIV)`, et
+/// un plafond, `min(RECYCLE_CREDIT_BASE + maxmemory / RECYCLE_CREDIT_DIV, maxmemory /
+/// RECYCLE_CREDIT_MAX_DIV)` : le plafond fixe, mesuré, suffisait aux tailles mélangées
+/// jusqu'à 1 Gio, mais coûtait 5 à 11 % des clés avec une seule taille. Plancher à 2 Mio :
+/// 64 Mio en tailles mélangées perdait un tiers des clés (attentes du GC, p99.99 50 ms).
+const RECYCLE_CREDIT_FLOOR: u64 = 8 << 20;
+const RECYCLE_CREDIT_BASE: u64 = 16 << 20;
+const RECYCLE_CREDIT_DIV: u64 = 64;
+const RECYCLE_CREDIT_MAX_DIV: u64 = 8;
+static RECYCLE_CREDIT: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// (plancher, plafond) du crédit de la table de réemploi (voir [`RECYCLE_CREDIT_FLOOR`]) ;
+/// (0, 0) sans `maxmemory`.
+pub fn recycle_credit_bounds() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (RECYCLE_CREDIT[0].load(Relaxed), RECYCLE_CREDIT[1].load(Relaxed))
+}
+
+/// Plafonds de la table de réemploi d'après `maxmemory` (0 : sans limite, [`RECYCLE_CAP`]
+/// par classe). Un plafond qui change vide la table (l'anneau de chaque classe dépend de
+/// son plafond) : ses emplacements restent des trous, que le GC reprend.
+pub fn set_recycle_budget(maxmemory: u64) {
+    let most = maxmemory / RECYCLE_CREDIT_MAX_DIV;
+    RECYCLE_CREDIT[0].store(RECYCLE_CREDIT_FLOOR.min(most), core::sync::atomic::Ordering::Relaxed);
+    RECYCLE_CREDIT[1].store((RECYCLE_CREDIT_BASE + maxmemory / RECYCLE_CREDIT_DIV).min(most), core::sync::atomic::Ordering::Relaxed);
+    let Some(p) = global().or_else(init) else { return };
+    if p.recycle_fixed {
+        return;
+    }
+    let caps: [u32; RECYCLE_CLASSES] =
+        core::array::from_fn(|c| if maxmemory == 0 { RECYCLE_CAP } else { recycle_cap_for(maxmemory, c) } as u32);
+    if caps == p.recycle_cap {
+        return;
+    }
+    p.recycle_len = [0; RECYCLE_CLASSES];
+    p.recycle_start = [0; RECYCLE_CLASSES];
+    p.recycle_mask = 0;
+    p.recycle_stats.entries = 0;
+    p.recycle_stats.bytes = 0;
+    p.recycle_cap = caps;
 }
 
 /// Le pool global, s'il a déjà servi.
@@ -2202,7 +2291,7 @@ pub fn keep_class_fits(need: usize, slot: usize) -> bool {
 
 /// La table de réemploi sert (`RADIXOX_RECYCLE_CAP` > 0).
 pub fn recycle_on() -> bool {
-    global().is_some_and(|p| p.recycle_cap > 0)
+    global().is_some_and(|p| p.recycle_on)
 }
 
 /// Balaye la table de réemploi (relevé périodique).
