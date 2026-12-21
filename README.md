@@ -21,18 +21,19 @@ or [build it](#portable-and-static-builds).
 
 Against Valkey 9.2.1 on the same cores, with **15 million keys (7.9–9.3 GiB), 250 times the
 CPU's cache**, so nearly every access goes to DRAM as in production. Values of 64 to
-1,024 bytes, `GET`:`SET` 9:1, loopback, 2026-12-14 ([setup and details](#benchmarks)):
+1,024 bytes, `GET`:`SET` 9:1, loopback, 2026-12-14 (several cores, snapshots and restart:
+2026-12-21; [setup and details](#benchmarks)):
 
 | | RadixOx | Valkey 9.2.1 |
 |---|---|---|
 | Memory for 15M keys | **7.9 GiB** (567 B/key) | 9.3 GiB (665 B/key) |
 | 1 core, no pipeline | **262 k ops/s**, p99 0.29 ms | 178 k ops/s, p99 0.67 ms |
 | 1 core, pipeline 16 | **1.43 M ops/s**, p99 0.89 ms | 1.07 M ops/s, p99 1.52 ms |
-| 3 cores, no pipeline | **616 k ops/s**, p99 0.13 ms | 421 k ops/s, p99 0.18 ms |
-| 3 cores, pipeline 16 (another RadixOx setting) | **2.96 M ops/s**, p99 0.54 ms | 2.46 M ops/s, p99 0.44 ms |
-| `BGSAVE` under load: duration / extra memory | **30 s** / +8 % | 51 s / +31 % (fork, default); 54 s / ~0 (forkless, opt-in) |
-| Restart from the dump | **14.5 s** | 21.3 s |
-| Memory after deleting 63 % of the keys | **3.2 GiB** (−59 %) | 8.9 GiB (−4 %) |
+| 3 cores, no pipeline | **576 k ops/s**, p99 0.15 ms | 423 k ops/s, p99 0.19 ms |
+| 3 cores, pipeline 16 (another RadixOx setting) | **2.82 M ops/s**, p99 0.58 ms | 2.50 M ops/s, p99 0.50 ms |
+| `BGSAVE` under load: duration / extra memory | **35 s** / +0.4 % | 51 s / +31 % (fork, default); 54 s / ~0 (forkless, opt-in) |
+| Restart from the dump | **17.3 s** (read from disk) | 21.3 s (read from the page cache) |
+| Memory after deleting 63 % of the keys | **3.2 GiB** (−60 %) | 8.9 GiB (−4 %) |
 | `SCAN MATCH user:1234*` (11,111 matches) | **4 ms** | 1,970 ms |
 | 3M user profiles (hashes of 5 fields): memory / ops/s, pipeline 16 | **0.54 GiB** / **2.05 M** | 0.64 GiB / 1.17 M |
 | Leaderboard ZSet of 10M members: memory / ops/s | 0.55 GiB / **236 k** | 0.55 GiB / 178 k |
@@ -156,8 +157,9 @@ the server, 3 alternated runs, 2026-10-29):
   present during the whole scan is returned exactly once, even while the data changes.
 - **`UNLINK prefix*`**: the keys disappear at once, and the memory is freed in the
   background.
-- **Snapshots without `fork`, by default**: a copy-on-write barrier inside the process, with
-  no second process and no doubled pages (Valkey 9.2 has an opt-in equivalent, compared in
+- **Snapshots without `fork` or copy, by default**: a node about to be written is saved
+  first, so the save needs no second process and no copy of the data (+0.4 % of memory at
+  the peak for 8 GiB; Valkey 9.2 has an opt-in forkless save, compared in
   [Snapshots and restart](#snapshots-and-restart)).
 - **A strict `maxmemory`**: the limit covers the whole process (network buffers, AOF,
   replication backlog, allocator, and the kernel's socket buffers, reserved at their worst
@@ -228,20 +230,21 @@ key equally likely) or Zipf 0.99 (a hot set, as in a cache).
 Same dataset. RadixOx keeps a single data thread. Its extra cores go to the kernel:
 the SQPOLL thread that submits its I/O (`RADIXOX_SQPOLL_CPU`), or io-wq workers that run
 its sends (`RADIXOX_SEND_ASYNC=1 RADIXOX_IOWQ_CPUS=…`). Valkey uses `io-threads`. Uniform
-access, `GET`:`SET` 9:1.
+access, `GET`:`SET` 9:1. Measured on 2026-12-21 at `fbaf37e`, both servers the same day.
 
 | | no pipeline | p99 | pipeline 16 | p99 | pipeline 64 | p99 |
 |---|---|---|---|---|---|---|
-| RadixOx, 2 cores (SQPOLL) | **287,399** | **0.22 ms** | **2,411,470** | **0.44 ms** | **3,065,244** | 1.95 ms |
-| Valkey, 2 cores (`io-threads 2`) | 219,565 | 0.29 ms | 1,611,052 | 0.63 ms | 2,603,196 | **1.56 ms** |
-| RadixOx, 3 cores (sends on io-wq) | **616,146** | **0.13 ms** | 1,904,163 | 0.58 ms | 2,660,154 | 1.73 ms |
-| RadixOx, 3 cores (SQPOLL + sends on io-wq) | 297,062 | 0.26 ms | **2,955,483** | 0.54 ms | **2,944,081** | 1.97 ms |
-| Valkey, 3 cores (`io-threads 3`) | 420,919 | 0.18 ms | 2,459,922 | **0.44 ms** | 2,605,422 | **1.54 ms** |
+| RadixOx, 2 cores (SQPOLL) | **286,319** | **0.27 ms** | **2,289,430** | **0.56 ms** | **3,016,485** | 1.94 ms |
+| Valkey, 2 cores (`io-threads 2`) | 228,893 | 0.33 ms | 1,628,437 | 0.77 ms | 2,724,849 | **1.85 ms** |
+| RadixOx, 3 cores (sends on io-wq) | **575,830** | **0.15 ms** | 1,800,420 | 0.69 ms | 2,634,400 | 1.89 ms |
+| RadixOx, 3 cores (SQPOLL + sends on io-wq) | 294,113 | 0.28 ms | **2,823,718** | 0.58 ms | **2,954,498** | 1.97 ms |
+| Valkey, 3 cores (`io-threads 3`) | 422,707 | 0.19 ms | 2,500,178 | **0.50 ms** | 2,718,086 | **1.77 ms** |
 
-- Without pipelining, 3 cores give **616 k ops/s, +46 %** over Valkey: the sends leave the
+- Without pipelining, 3 cores give **576 k ops/s, +36 %** over Valkey: the sends leave the
   data thread.
-- Pipelined, RadixOx is ahead by 13 to 50 %, but its single data thread is the ceiling
-  (~3 M ops/s). Valkey's I/O threads scale and its p99 is lower at pipeline 64.
+- Pipelined, RadixOx is ahead by 9 to 41 %, but its single data thread is the ceiling
+  (~3 M ops/s). Valkey's I/O threads scale and its p99 is lower at pipeline 64, and at
+  pipeline 16 on 3 cores.
 - The best RadixOx setting depends on the load: sends on io-wq without pipelining, SQPOLL
   with it. One setting does not win both.
 
@@ -273,28 +276,34 @@ The same 15M keys, measured while the server runs:
 dump on a SATA SSD. RadixOx writes its files from an io_uring worker on CPU 1
 (`RADIXOX_FILE_CPUS=1`), the core Valkey's child uses, and without compression
 (`RADIXOX_SAVE_ZSTD=0`: memtier's values repeat from key to key, and zstd would shrink them
-30 times, which real data would not do).
+30 times, which real data would not do). RadixOx's row was measured on 2026-12-21 at
+`fbaf37e`, after the throughput runs; Valkey's on 2026-12-14.
 
 | | `BGSAVE` | Dump | ops/s during the save | Memory: before → peak | p99.99 over 90 s around it | Restart |
 |---|---|---|---|---|---|---|
-| RadixOx | **30 s** | 7.7 GiB | **224,731** (−14 %) | **7.9 → 8.6 GiB** (+8 %) | 1.21 ms | **14.5 s** |
+| RadixOx | **35 s** | 7.7 GiB | **226,130** (−15 %) | **8.1 → 8.1 GiB** (+0.4 %) | 0.93 ms | **17.3 s** |
 | Valkey, fork (default) | 51 s | 7.8 GiB | 167,692 (−6 %) | 9.2 → 12.1 GiB (+31 %) | **0.82 ms** | 21.3 s |
 | Valkey, forkless (opt-in) | 54 s | 7.8 GiB | 148,477 (−17 %) | 9.4 → 9.4 GiB (~0) | 2.32 ms | 21.2 s |
 
-- **No fork, by default.** RadixOx saves from its serving thread, in slices, behind a
-  copy-on-write barrier inside the process: only the values written during the save are
-  copied. By default, Valkey's child shares the parent's pages until they are written, and
-  every write copies a whole 4 KB page. Under this load that is +2.9 GiB at the peak: the
+- **No fork and no copy.** RadixOx saves from its serving thread, in slices. A write that
+  would change a node not saved yet first sends that node to disk (a second file, joined
+  to the first at the end), so no old value is kept in memory: +29 MiB at the peak. By
+  default, Valkey's child shares the parent's pages until they are written, and every
+  write copies a whole 4 KB page. Under this load that is +2.9 GiB at the peak: the
   9.2 GiB Valkey needed 12.1 GiB of RAM to save.
 - Valkey 9.2 added an opt-in forkless save (`forkless-infrastructure-enabled yes` at
   startup, then `forkless-policy prefer-forkless`). It costs nothing at save time but
   2 % more memory all the time (9.5 → 9.7 GiB loaded here), and under this load it was the
   slowest variant, with the highest tail.
-- The save costs RadixOx's serving thread 14 % of its throughput and some tail latency.
-  Valkey's child works on its own core.
-- RadixOx's row is a save started right after the load. Started after
-  the throughput runs, its peak (9.0 GiB) stayed below its size before the save (10.3 GiB):
-  the compaction pending from those writes ran during the save.
+- The save costs RadixOx's serving thread 15 % of its throughput (against the same run's
+  1-core figure, 266,932 ops/s). Valkey's child works on its own core.
+- **Restart: the two servers do not read from the same place.** RadixOx writes its dump
+  with direct I/O and drops from the page cache what it has read, so its restart reads
+  from the disk (8.2 GB at ~490 MB/s here, the SSD's speed). Valkey reads its dump back
+  from the page cache, where its save left it. Right after writing 16 GB (the `BGSAVE`
+  then a `SAVE`), this SATA SSD read at only ~200 MB/s and RadixOx's restart took 43 s.
+  The 17.3 s above is the load time the server reports, measured apart once the disk had
+  rested.
 
 ### Data types at scale
 
@@ -343,21 +352,25 @@ the size of the database.
   59–62 bytes per member; with 19-byte members, RadixOx 67 and Valkey 62.
 - **Random keys** (UUIDs, hashes) take 6 % more memory: a radix tree saves nothing on
   keys without a common prefix.
-- **Under sustained writes of changing sizes**, RadixOx grows up to 22 % above its loaded
-  size before compacting, 5 % above Valkey until the load drops.
-- **During a `BGSAVE`**, RadixOx's serving thread loses 14 % of its throughput and its
-  p99.99 rises to 1.2 ms. Valkey pays in memory instead, with a child on another core.
+- **Under a small `maxmemory`** (64 MiB), Valkey holds nearly twice as many keys: RadixOx's
+  fixed reserves weigh more there (see [A strict limit at every size](#a-strict-limit-at-every-size)).
+- **During a `BGSAVE`**, RadixOx's serving thread loses 15 % of its throughput and its
+  p99.99 is 0.93 ms against 0.82 ms. Valkey pays in memory instead, with a child on
+  another core.
 - **Pipelined loads on several cores**: one data thread is the ceiling (~3 M ops/s here).
   Valkey's I/O threads scale and keep a lower p99 at pipeline 64.
-- **`appendfsync always` without pipelining**: Valkey is 64 % faster with a much lower tail
+- **`appendfsync always` without pipelining**: Valkey is 47 % faster with a lower tail
   (below).
 - No `MULTI`/`EXEC`, Lua, cluster, TLS or ACLs (see [Status](#status)).
 
 ### Smaller measurements
 
-The following sections use 1M keys of 100 bytes and were measured on 2026-10-29 with
-RadixOx at `e1fff74` and Valkey 9.1.2, same machine and placement
-(`DIR=<directory on disk> scripts/readme_bench.sh`).
+The following sections use 1M keys of 100 bytes, same machine and placement
+(`DIR=<directory on disk> scripts/readme_bench.sh`, `scripts/evict_scale.sh`). RadixOx's
+rows were measured on 2026-12-21 at `fbaf37e`, machine idle. Valkey's are older: Valkey
+9.1.2 on 2026-10-29, and Valkey 9.2.1 on 2026-12-17 for [A strict limit at every
+size](#a-strict-limit-at-every-size). Compare throughputs across these dates with care:
+the same machine moves by a few percent from one day to another.
 
 **Blocking commands.** 60 connections wait in `BRPOP` on one shared queue, and 20 producer
 connections `LPUSH` 100-byte items into it as fast as they can (no pipeline). Every item
@@ -365,8 +378,8 @@ pushed was consumed by the end (queue empty for both servers).
 
 | | Items handed over per second | `LPUSH` p50 | p99 | p99.9 |
 |---|---|---|---|---|
-| RadixOx | **133,397** | **0.14 ms** | **0.26 ms** | 0.93 ms |
-| Valkey | 75,549 | 0.23 ms | 0.44 ms | **0.47 ms** |
+| RadixOx | **135,442** | **0.14 ms** | **0.23 ms** | **0.29 ms** |
+| Valkey | 75,549 | 0.23 ms | 0.44 ms | 0.47 ms |
 
 When a client is waiting, RadixOx's `LPUSH` hands it the item directly, and the item is
 never stored in the list.
@@ -378,19 +391,19 @@ servers.
 
 | | pipeline 1 | p99.9 | pipeline 16 | p99.99 |
 |---|---|---|---|---|
-| RadixOx, no AOF | 242,209 | 0.40 ms | 1,973,813 | 0.86 ms |
-| RadixOx, `everysec` | **247,193** | **0.57 ms** | **1,667,585** | **80 ms** |
+| RadixOx, no AOF | 269,175 | 0.39 ms | 2,242,660 | 0.85 ms |
+| RadixOx, `everysec` | **245,755** | **0.57 ms** | **1,346,308** | **159 ms** |
 | Valkey, `everysec` | 172,685 | 6.72 ms | 663,070 | 193 ms |
-| RadixOx, `always` | 31,237 | 52 ms | **355,074** | 72 ms |
+| RadixOx, `always` | 34,853 | 12.1 ms | **307,087** | 129 ms |
 | Valkey, `always` | **51,242** | **6.0 ms** | 227,872 | **64 ms** |
 
-- With `everysec`, RadixOx loses nothing without pipelining and keeps 84 % of its pipelined
-  throughput, 2.5× Valkey's.
+- With `everysec`, RadixOx loses 9 % without pipelining and keeps 60 % of its pipelined
+  throughput, 2.0× Valkey's.
 - With `always`, every reply waits for the fsync that covers it (group commit). Without
-  pipelining, **Valkey is ahead (+64 %) and has a much lower tail**. RadixOx is ahead from
+  pipelining, **Valkey is ahead (+47 %) and has half the tail**. RadixOx is ahead from
   pipeline 16 on.
-- Both have tail spikes of tens of milliseconds under a pipelined write flood. That is the
-  SSD's fsync, not the event loop.
+- Both have tail spikes of tens to a hundred milliseconds under a pipelined write flood.
+  That is the SSD's fsync, not the event loop.
 
 #### `maxmemory`
 
@@ -398,35 +411,38 @@ servers.
 
 | | Keys kept | Process RSS once full | Next `SET` |
 |---|---|---|---|
-| RadixOx, `noeviction` | 1,261,227 | **160 MB** | `-OOM` |
+| RadixOx, `noeviction` | 1,321,060 | **158 MB** | `OK` (see below) |
 | Valkey, `noeviction` | **1,472,451** | 224 MB | `-OOM` |
-| RadixOx, `allkeys-lru` | 1,174,302 | **162 MB** | `OK` |
+| RadixOx, `allkeys-lru` | 1,351,931 | **178 MB** | `OK` |
 | Valkey, `allkeys-lru` | **1,468,766** | 225 MB | `OK` |
 
 **The two limits do not mean the same thing.** RadixOx's covers the whole process: buffers,
 AOF, backlog, allocator and its reserves. It keeps a thirty-second each for input and output
-buffers (2 to 64 MB), and checks the cost of a write before running it. With 200 MB set, the process
-stays at 160 MB. Valkey counts its dataset, and the process ends 12 % above the figure set.
-Valkey keeps more keys, and RadixOx stores more keys per MB of RSS (7,900 against 6,600).
+buffers (2 to 64 MB), and checks the cost of a write before running it. With 200 MB set, the
+process peaks at 158 to 180 MB. Valkey counts its dataset, and the process ends 12 % above
+the figure set. Valkey keeps more keys, and RadixOx stores more keys per MB of RSS (7,600 to
+8,400 against 6,500 to 6,600). Under `noeviction`, RadixOx refused the fill with `-OOM` past
+1.32M keys; the single `SET` sent once the fill was over still found room.
 
 #### Eviction (LRU / LFU)
 
 A cache under pressure: Zipf 0.99 accesses over 3M keys, 1:4 SET:GET, no pipeline, 6 s of
 warm-up and then 8 s of measurement. The limits were chosen so that **both processes end at
-the same RSS, about 42 MB** (RadixOx `maxmemory 48mb`, Valkey `24mb`).
+the same RSS, 42–43 MB** (RadixOx `maxmemory 64mb`, Valkey `24mb`).
 
 | | GET hit rate | ops/s | p99 | Keys held |
 |---|---|---|---|---|
-| RadixOx `allkeys-random` | 67.1 % | 276,765 | 0.33 ms | 114 k |
-| RadixOx `allkeys-lru` (CLOCK) | 71.2 % | **269,528** | **0.34 ms** | 110 k |
-| RadixOx `allkeys-lfu` (Morris counter) | 70.3 % | 241,825 | 0.34 ms | 92 k |
-| Valkey `allkeys-lru` | **71.9 %** | 246,259 | 0.53 ms | **169 k** |
+| RadixOx `allkeys-random` | 71.5 % | **273,555** | **0.24 ms** | 187 k |
+| RadixOx `allkeys-lru` (CLOCK) | 73.4 % | 270,583 | 0.26 ms | 181 k |
+| RadixOx `allkeys-lfu` (Morris counter) | **73.5 %** | 265,969 | 0.27 ms | **232 k** |
+| Valkey `allkeys-lru` | 71.9 % | 246,259 | 0.53 ms | 169 k |
 
-- LRU and LFU beat random eviction by 3–4 points.
-- At the same footprint, the hit rate is within a point of Valkey's, with a lower p99.
-- With so small a dataset, RadixOx's fixed reserves (I/O budgets, compaction reserve) make
-  it hold fewer keys than Valkey. With 1M keys it is the other way round (see
-  [Throughput and latency](#throughput-and-latency)).
+- LRU beats random eviction by 2 points.
+- At the same footprint, RadixOx holds more keys than Valkey (181 k against 169 k with
+  LRU), and its hit rate is 1.5 points higher, with half the p99.
+- In this window LFU evicted nothing: its 232 k keys still fitted under the limit, so its
+  row does not show its eviction choices. Under a `SET`-only fill at the same limit, it
+  evicts as LRU does (8.5M keys in 6 s, against 9.2M).
 - `volatile-*` policies and `volatile-ttl` exist as well. The random and TTL policies are in
   every build, LRU and LFU need `--features eviction`.
 
@@ -437,51 +453,50 @@ RadixOx runs with `maxmemory` set to that size. Valkey runs with the largest `ma
 whose real peak still fits (the cgroup's `memory.peak`, everything counted), found by trial
 and error: what one would have to set in production. Load: a pipelined fill of 1.2 × the
 capacity in 100-byte values, then Zipf 0.99 over 4 × the capacity, 1:4 SET:GET, 60 clients
-without pipeline, 10 s of warm-up then 8 s of measurement (`scripts/evict_scale.sh`).
-RadixOx's peak and keys were measured again after it stopped reserving room for clients
-that are not connected (`RX_ONLY=1`); its hit rate, ops/s and p99 are from the first run (a
-side-by-side run at 1 GiB showed them unchanged, on a machine too busy to compare with
-Valkey's figures).
+without pipeline, 10 s of warm-up then 8 s of measurement (`scripts/evict_scale.sh`;
+RadixOx alone with `RX_ONLY=1`).
 
 | Size | Server, `maxmemory` | Peak | Keys held | GET hits | ops/s | p99 |
 |---|---|---|---|---|---|---|
-| 64 MiB | RadixOx, 64 MiB | **54 MiB** | 284 k | 76.1 % | **236,993** | **0.49 ms** |
+| 64 MiB | RadixOx, 64 MiB | **58 MiB** | 202 k | 75.7 % | **293,133** | **0.32 ms** |
 | | Valkey, 54 MiB | 63 MiB | **390 k** | **77.2 %** | 213,446 | 0.54 ms |
-| 256 MiB | RadixOx, 256 MiB | **229 MiB** | 1.35 M | 70.7 % | 196,997 | **0.43 ms** |
-| | Valkey, 238 MiB | 253 MiB | **1.76 M** | **72.4 %** | **207,226** | 0.54 ms |
-| 512 MiB | RadixOx, 512 MiB | **469 MiB** | 2.96 M | 68.6 % | **220,359** | **0.46 ms** |
-| | Valkey, 486 MiB | 509 MiB | **3.60 M** | **70.0 %** | 205,734 | 0.56 ms |
-| 1 GiB | RadixOx, 1 GiB | **949 MiB** | 6.17 M | 67.2 % | **248,591** | **0.35 ms** |
-| | Valkey, 983 MiB | 1,022 MiB | **7.30 M** | **67.9 %** | 208,665 | 0.54 ms |
-| 4 GiB | RadixOx, 4 GiB | **3,960 MiB** | 26.3 M | 62.9 % | **230,718** | **0.41 ms** |
-| | Valkey, 3,896 MiB | 4,035 MiB | **28.9 M** | **63.5 %** | 204,933 | 0.56 ms |
+| 256 MiB | RadixOx, 256 MiB | **229 MiB** | 1.27 M | 71.8 % | **276,821** | **0.33 ms** |
+| | Valkey, 238 MiB | 253 MiB | **1.76 M** | **72.4 %** | 207,226 | 0.54 ms |
+| 512 MiB | RadixOx, 512 MiB | **465 MiB** | 2.89 M | **70.2 %** | **279,166** | **0.28 ms** |
+| | Valkey, 486 MiB | 509 MiB | **3.60 M** | 70.0 % | 205,734 | 0.56 ms |
+| 1 GiB | RadixOx, 1 GiB | **945 MiB** | 6.09 M | **68.0 %** | **280,614** | **0.27 ms** |
+| | Valkey, 983 MiB | 1,022 MiB | **7.30 M** | 67.9 % | 208,665 | 0.54 ms |
+| 4 GiB | RadixOx, 4 GiB | **3,957 MiB** | 26.3 M | **63.6 %** | **279,126** | **0.28 ms** |
+| | Valkey, 3,896 MiB | 4,035 MiB | **28.9 M** | 63.5 % | 204,933 | 0.56 ms |
 
 The same 512 MiB run with 7 slow clients added (they send `GET`s on hot keys non-stop and
 read 32 KiB/s each), same settings:
 
 | | Peak | Keys held | GET hits | ops/s | p99 |
 |---|---|---|---|---|---|
-| RadixOx, 512 MiB | **469 MiB** | **2.96 M** | 67.5 % | **235,708** | **0.38 ms** |
+| RadixOx, 512 MiB | **465 MiB** | **2.89 M** | **68.7 %** | **272,743** | **0.34 ms** |
 | Valkey, 486 MiB | 797 MiB | 1.82 M | 67.5 % | 179,628 | 1.13 ms |
 
 - **RadixOx never goes over its limit**, and the limit needs no tuning. Each charge is
   admitted against everything the process holds: not one charge over the cap in these runs.
-- **Valkey holds 10 to 37 % more keys**, but only once its limit has been tuned under the
-  real budget, which it overshoots by 9 MiB to 4 % (fragmentation, buffers). The gap
-  narrows with size: the rest comes from the I/O budgets and from the tree's nodes on
-  these sparse numeric keys (dense keys favour RadixOx, see
-  [Throughput and latency](#throughput-and-latency)).
-- The price of the guarantee: RadixOx leaves 3 to 16 % of its limit unused, reserved for
+- **Valkey holds 10 to 39 % more keys from 256 MiB on**, and nearly twice as many at
+  64 MiB, but only once its limit has been tuned under the real budget, which it
+  overshoots by 9 MiB to 4 % (fragmentation, buffers). The gap narrows with size: the rest
+  comes from the I/O budgets and from the tree's nodes on these sparse numeric keys
+  (dense keys favour RadixOx, see [A dataset larger than the
+  caches](#a-dataset-larger-than-the-caches)).
+- The price of the guarantee: RadixOx leaves 3 to 11 % of its limit unused, reserved for
   the worst case (the open clients' kernel buffers full, the compaction reserve, the I/O
   budgets). Under an eviction policy, a client that connects to a full server makes room
   by evicting, instead of having it reserved in advance.
-- The hit rate stays within 0.6 to 1.7 points of Valkey's, with a p99 9 to 35 % lower.
+- The hit rate is Valkey's from 512 MiB on (within 0.2 points), 0.6 and 1.5 points lower
+  at 256 and 64 MiB, with a p99 40 to 50 % lower.
 - **Slow readers**: Valkey's output buffers are unbounded by default and count in its
   `maxmemory`. It ends 56 % above its limit, evicts half of the dataset to make room, and
   its p99 doubles. RadixOx bounds each client's output: nothing changes for the others.
 - Weak point: a pipelined fill once the limit is reached waits for the compacting GC to
-  free room (RadixOx's pool does not reuse holes in place, like jemalloc does). At 4 GiB it
-  takes 103 s, against 42 s for Valkey.
+  free room. At 4 GiB it takes 81 s, against 42 s for Valkey, and ~1,900 of its writes
+  were refused with `-OOM` along the way.
 
 #### Replication
 
@@ -489,7 +504,7 @@ Primary on CPU 0, replica on CPU 1, 1M keys, then a load on the primary:
 
 | | Full sync of 1M keys | pipeline 1 | pipeline 32 |
 |---|---|---|---|
-| RadixOx | **248 ms** | **299,813 ops/s** (−4 %) | **2,558,777 ops/s** (−17 %) |
+| RadixOx | **713 ms** | **259,995 ops/s** (−4 %) | **3,047,659 ops/s** (−5 %) |
 | Valkey | 2,535 ms | 182,713 ops/s (−5 %) | 1,743,568 ops/s (−19 %) |
 
 The percentages compare with the same server without a replica. After the load, the
