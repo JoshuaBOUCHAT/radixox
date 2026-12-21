@@ -154,14 +154,22 @@ pub fn forget_cache<Fd: rustix::fd::AsFd>(fd: Fd, off: u64, len: u64) {
     let _ = rustix::fs::fadvise(fd, off, core::num::NonZeroU64::new(len), rustix::fs::Advice::DontNeed);
 }
 
+/// Lecture séquentielle : le cache de ce qui a déjà été lu quitte la mémoire, et seulement
+/// lui. Tout le fichier (`len` 0) jetterait aussi la lecture anticipée du noyau : chaque
+/// lecture repartirait du disque, en attente synchrone (redémarrage 13 → 40 s sur SATA).
+fn forget_read<Fd: rustix::fd::AsFd>(fd: Fd) {
+    if let Ok(pos @ 1..) = rustix::fs::seek(&fd, rustix::fs::SeekFrom::Current(0)) {
+        forget_cache(fd, 0, pos);
+    }
+}
+
 impl oxidart::Source for FdSource {
     fn read_some(&mut self, buf: &mut [u8]) -> core::result::Result<usize, oxidart::LoadError> {
         loop {
             match rustix::io::read(&self.0, &mut *buf) {
                 Err(Errno::INTR) => {}
                 r => {
-                    // lecture séquentielle : ce qui précède ne sert plus
-                    forget_cache(&self.0, 0, 0);
+                    forget_read(&self.0);
                     return r.map_err(|e| oxidart::LoadError::Os(e.into()));
                 }
             }
@@ -194,7 +202,7 @@ impl BufReader {
                         Ok(0) => break,
                         Ok(n) => {
                             got += n;
-                            forget_cache(&self.fd, 0, 0);
+                            forget_read(&self.fd);
                         }
                         Err(Errno::INTR) => {}
                         Err(e) => return Err(e),
@@ -205,7 +213,7 @@ impl BufReader {
                     Ok(0) => break,
                     Ok(n) => {
                         (self.pos, self.end) = (0, n);
-                        forget_cache(&self.fd, 0, 0);
+                        forget_read(&self.fd);
                     }
                     Err(Errno::INTR) => continue,
                     Err(e) => return Err(e),
