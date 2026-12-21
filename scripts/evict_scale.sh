@@ -55,7 +55,7 @@ peak_mib() {
 info() { redis-cli -p $PORT INFO | tr -d '\r' | awk -F: -v k="$1" '$1 == k {print $2}'; }
 mt() {
   taskset -c $CLIENT_CPUS memtier_benchmark -s 127.0.0.1 -p $PORT --protocol=redis -d 100 --key-prefix 'key:' \
-    --distinct-client-seed --randomize --hide-histogram "$@" 2>/dev/null
+    --distinct-client-seed --randomize --hide-histogram "$@" 2>>"$DIR/mt.err"
 }
 
 # une passe : rx|vk taille_Mio maxmemory_Mio → ligne de résultat (et PEAK, HITS globaux)

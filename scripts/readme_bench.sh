@@ -6,6 +6,7 @@
 #   DIR=~/aofbench scripts/readme_bench.sh                    # ~8 min, tout
 #   DIR=~/aofbench SECTIONS="aof repl" scripts/readme_bench.sh
 #   DIR=~/aofbench KEYS=100000 TEST_TIME=3 scripts/readme_bench.sh   # essai rapide
+#   DIR=~/aofbench SERVERS=rx scripts/readme_bench.sh        # RadixOx seul
 #
 # Sections : aof (SET seul, everysec / always), maxmemory (borne stricte, clés gardées
 # sous la même limite), evict (taux de succès en Zipf sous maxmemory), repl (synchro
@@ -21,6 +22,7 @@ export RADIXOX_SAVE=""   # pas de save automatique (Valkey : --save "")
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${DIR:?DIR=<dossier sur disque>}"
 SECTIONS="${SECTIONS:-aof maxmemory evict repl blocking}"
+SERVERS="${SERVERS:-rx vk}"   # SERVERS=rx : RadixOx seul (Valkey inchangé)
 KEYS="${KEYS:-1000000}"
 TEST_TIME="${TEST_TIME:-8}"
 RX_BIN="${RX_BIN:-$ROOT/target/release/radixox}"
@@ -60,6 +62,7 @@ spid() { ss -ltnp | grep ":$1 " | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2; 
 rss() { awk '/VmRSS/ {printf "%d", $2 / 1024}' "/proc/$(spid "$1")/status"; }
 hwm() { awk '/VmHWM/ {printf "%d", $2 / 1024}' "/proc/$(spid "$1")/status"; }
 info() { redis-cli -p "$1" INFO | tr -d '\r' | awk -F: -v k="$2" '$1 == k {print $2}'; }
+want() { [[ " $SERVERS " == *" $1 "* ]]; }
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
 # RadixOx : port [VAR=val…] ; 1 cœur sauf RADIXOX_IOWQ_CPUS / FILE_CPUS donnés
@@ -93,7 +96,7 @@ sec_aof() {
   say "== aof : SET seul, 100 o, AOF sur disque, 2e cœur pour les fichiers"
   local sets=(--ratio 1:0 --key-pattern R:R --key-minimum 1 --key-maximum "$KEYS" --test-time "$TEST_TIME")
   for c in "rx off" "rx everysec" "vk everysec" "rx always" "vk always"; do
-    set -- $c; fresh $P1
+    set -- $c; want "$1" || continue; fresh $P1
     case "$1 $2" in
       "rx off") rx $P1 ;;
       rx*) rx $P1 RADIXOX_APPENDONLY=yes RADIXOX_APPENDFSYNC="$2" RADIXOX_FILE_CPUS=1 ;;
@@ -112,6 +115,7 @@ sec_maxmemory() {
   say "== maxmemory $MAXMEM : écriture de $n clés de 100 o (pipeline 64), pic de RSS du processus"
   for pol in noeviction allkeys-lru; do
     for srv in rx vk; do
+    want $srv || continue
       fresh $P1
       if [ $srv = rx ]; then BIN=$RX_EVICT_BIN rx $P1 RADIXOX_MAXMEMORY=$MAXMEM RADIXOX_MAXMEMORY_POLICY=$pol
       else vk $P1 0,1 "${VK1[@]}" --maxmemory $MAXMEM --maxmemory-policy $pol; fi
@@ -133,7 +137,7 @@ sec_evict() {
   say "== evict : maxmemory $EVICT_MEM (Valkey $VK_EVICT_MEM), Zipf 0,99 sur $n clés, 1:4 SET:GET, sans pipeline (chauffe 6 s puis mesure)"
   local z=(--ratio 1:4 --key-pattern Z:Z --key-zipf-exp 0.99 --key-minimum 1 --key-maximum "$n")
   for c in "rx allkeys-random" "rx allkeys-lru" "rx allkeys-lfu" "vk allkeys-lru" "vk allkeys-lfu"; do
-    set -- $c; fresh $P1
+    set -- $c; want "$1" || continue; fresh $P1
     if [ $1 = rx ]; then BIN=$RX_EVICT_BIN rx $P1 RADIXOX_MAXMEMORY=$EVICT_MEM RADIXOX_MAXMEMORY_POLICY=$2
     else vk $P1 0,1 "${VK1[@]}" --maxmemory $VK_EVICT_MEM --maxmemory-policy $2; fi
     mt $P1 1 "${z[@]}" --test-time 6 >/dev/null
@@ -147,6 +151,7 @@ sec_evict() {
 sec_repl() {
   say "== repl : primaire CPU 0, réplica CPU 1, $KEYS clés"
   for srv in rx vk; do
+    want $srv || continue
     fresh $P1; fresh $P2
     if [ $srv = rx ]; then rx $P1; CPU=1 rx $P2
     else vk $P1 0 --server-cpulist 0; vk $P2 1 --server-cpulist 1; fi
@@ -173,6 +178,7 @@ sec_blocking() {
   say "== blocking : 60 consommateurs BRPOP, 20 producteurs LPUSH de 100 o, 1 cœur"
   local pre=(--key-prefix '' --key-minimum 1)
   for srv in rx vk; do
+    want $srv || continue
     fresh $P1
     if [ $srv = rx ]; then rx $P1; else vk $P1 0,1 "${VK1[@]}"; fi
     local q=("${pre[@]}" --key-maximum 1 --pipeline 1 -d 100

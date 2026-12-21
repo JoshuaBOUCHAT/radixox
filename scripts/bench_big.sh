@@ -51,6 +51,7 @@ cargo build -q --release --manifest-path "$ROOT/scripts/uuidload/Cargo.toml"
 UUIDLOAD="$ROOT/scripts/uuidload/target/release/uuidload"
 
 say() { echo "$*" | tee -a "$SUM"; }
+want() { [[ " $SERVERS " == *" $1 "* ]]; }
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 stop() {
   systemctl --user stop "$UNIT.scope" 2>/dev/null || true
@@ -205,11 +206,11 @@ sec_churn() {
 cores_runs() { for p in 1 16 64; do run "$1 uniforme" $p "${KV[@]}" --ratio 1:9 --key-pattern R:R --key-minimum 1 --key-maximum "$KEYS"; done; }
 sec_cores() {
   say "== cores : même jeu, 2 cœurs (CPU 0–1) et 3 cœurs (CPU 0–2)"
-  fresh; rx RADIXOX_SQPOLL_CPU=1; kv_fill "rx 2c sqpoll"; cores_runs "rx 2c sqpoll"
-  fresh; vk 0-1 --io-threads 2 --server-cpulist 0-1; kv_fill "vk 2c"; cores_runs "vk 2c io-threads 2"
-  fresh; rx RADIXOX_SEND_ASYNC=1 RADIXOX_IOWQ_WORKERS=2 RADIXOX_IOWQ_CPUS=1,2; kv_fill "rx 3c envois"; cores_runs "rx 3c envois io-wq"
-  fresh; rx RADIXOX_SQPOLL_CPU=1 RADIXOX_SEND_ASYNC=1 RADIXOX_IOWQ_WORKERS=1 RADIXOX_IOWQ_CPUS=2; kv_fill "rx 3c sqpoll+envois"; cores_runs "rx 3c sqpoll+envois"
-  fresh; vk 0-2 --io-threads 3 --server-cpulist 0-2; kv_fill "vk 3c"; cores_runs "vk 3c io-threads 3"
+  want rx && { fresh; rx RADIXOX_SQPOLL_CPU=1; kv_fill "rx 2c sqpoll"; cores_runs "rx 2c sqpoll"; }
+  want vk && { fresh; vk 0-1 --io-threads 2 --server-cpulist 0-1; kv_fill "vk 2c"; cores_runs "vk 2c io-threads 2"; }
+  want rx && { fresh; rx RADIXOX_SEND_ASYNC=1 RADIXOX_IOWQ_WORKERS=2 RADIXOX_IOWQ_CPUS=1,2; kv_fill "rx 3c envois"; cores_runs "rx 3c envois io-wq"; }
+  want rx && { fresh; rx RADIXOX_SQPOLL_CPU=1 RADIXOX_SEND_ASYNC=1 RADIXOX_IOWQ_WORKERS=1 RADIXOX_IOWQ_CPUS=2; kv_fill "rx 3c sqpoll+envois"; cores_runs "rx 3c sqpoll+envois"; }
+  want vk && { fresh; vk 0-2 --io-threads 3 --server-cpulist 0-2; kv_fill "vk 3c"; cores_runs "vk 3c io-threads 3"; }
   stop
 }
 
