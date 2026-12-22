@@ -1324,23 +1324,33 @@ impl Pool {
 
     /// Un bloc libre, marqué ouvert : de la page active trouée la plus occupée, sinon d'une
     /// page vide (la plus récente), rendue, puis neuve. `None` : plage pleine.
+    ///
+    /// Dans une page trouée, un bloc encore compté passe avant un bloc rendu (`gone`, à
+    /// recharger). Au plafond du registre (`maxmemory`), recharger un bloc rendu le
+    /// franchirait alors que des blocs libres comptés attendent ailleurs (rendus bloc par
+    /// bloc par `release_blocks` près du plafond) : d'abord ceux d'une autre page trouée,
+    /// puis une page vide. Sans ça, 2 charges de 64 Kio au-delà du plafond à 1 Gio
+    /// (petites valeurs volatiles + grosses chaudes, 2026-12-22).
     fn take_block(&mut self) -> Option<u32> {
-        if self.by_free_mask != 0 {
-            let n = self.by_free_mask.trailing_zeros() as usize;
-            let p = self.by_free[n];
-            self.list_remove(p, n);
-            let ps = &mut self.pages[p as usize];
-            let bit = ps.free_mask.trailing_zeros();
-            ps.free_mask &= !(1 << bit);
-            if ps.gone & (1 << bit) != 0 {
-                ps.gone &= !(1 << bit);
-                self.gone_blocks -= 1;
-                crate::pages::charge(BLOCK);
-            }
-            if n > 1 {
-                self.list_insert(p);
-            }
-            return Some(self.open_block(p * BLOCKS_PER_PAGE + bit));
+        let mut tight = crate::pages::over_cap(BLOCK);
+        if tight {
+            // comme le tas des grands objets avant de charger du neuf : ses suites sales
+            // (au registre, que l'admission compte réutilisables pour une grande valeur)
+            // sont rendues ; sans ça, une passe du GC chargeait ses destinations au-delà
+            // du plafond quand la réserve était entamée (2026-12-22)
+            crate::large::release_now();
+            tight = crate::pages::over_cap(BLOCK);
+        }
+        let tight = tight && self.gone_blocks > 0;
+        if tight && let Some((p, bit)) = self.charged_free_block() {
+            return Some(self.take_bit(p, bit));
+        }
+        if self.by_free_mask != 0 && !(tight && !self.empty_pages.is_empty()) {
+            let p = self.by_free[self.by_free_mask.trailing_zeros() as usize];
+            let ps = &self.pages[p as usize];
+            let charged = ps.free_mask & !ps.gone;
+            let bit = if charged != 0 { charged } else { ps.free_mask }.trailing_zeros();
+            return Some(self.take_bit(p, bit));
         }
         let p = if let Some((p, _)) = self.empty_pages.pop_back() {
             p
@@ -1368,6 +1378,43 @@ impl Pool {
         ps.free_mask = !1;
         self.list_insert(p);
         Some(self.open_block(p * BLOCKS_PER_PAGE))
+    }
+
+    /// Bloc libre encore au registre dans une page trouée, la plus occupée d'abord. O(pages) :
+    /// seulement au plafond ([`Self::take_block`]).
+    fn charged_free_block(&self) -> Option<(u32, u32)> {
+        let mut m = self.by_free_mask;
+        while m != 0 {
+            let mut p = self.by_free[m.trailing_zeros() as usize];
+            m &= m - 1;
+            while p != NONE {
+                let ps = &self.pages[p as usize];
+                let charged = ps.free_mask & !ps.gone;
+                if charged != 0 {
+                    return Some((p, charged.trailing_zeros()));
+                }
+                p = ps.next;
+            }
+        }
+        None
+    }
+
+    /// Prend le bloc libre `bit` de la page trouée `p` (rechargé s'il était rendu).
+    fn take_bit(&mut self, p: u32, bit: u32) -> u32 {
+        let n = self.free_count(p);
+        self.list_remove(p, n);
+        let ps = &mut self.pages[p as usize];
+        debug_assert!(ps.free_mask & (1 << bit) != 0, "bloc pris non libre");
+        ps.free_mask &= !(1 << bit);
+        if ps.gone & (1 << bit) != 0 {
+            ps.gone &= !(1 << bit);
+            self.gone_blocks -= 1;
+            crate::pages::charge(BLOCK);
+        }
+        if n > 1 {
+            self.list_insert(p);
+        }
+        self.open_block(p * BLOCKS_PER_PAGE + bit)
     }
 
     /// Tables par bloc (`live`, `open`, `marked`, `handled`, `fill`) jusqu'au dernier bloc
@@ -2353,6 +2400,31 @@ mod tests {
         let c = p.lend_page().unwrap();
         assert_eq!(crate::pages::charged(), charged);
         unsafe { p.take_back(c) };
+    }
+
+    /// Au plafond du registre, un bloc libre encore compté (autre page) passe avant le
+    /// rechargement d'un bloc rendu, même dans la page la plus occupée.
+    #[test]
+    fn take_block_prefers_charged_blocks_at_the_cap() {
+        let mut p = pool(4);
+        p.set_no_thp();
+        let blocks: Vec<u32> = (0..BLOCKS_PER_PAGE + 3).map(|_| p.take_block().unwrap()).collect();
+        let b = |page: u32, bit: u32| blocks[(page * BLOCKS_PER_PAGE + bit) as usize];
+        assert_eq!(b(1, 0), BLOCKS_PER_PAGE, "seconde page entamée");
+        // page 0 : seul libre, le bloc 7, rendu ; page 1 : bloc 1 libre et compté
+        p.release_block(b(0, 7));
+        assert_eq!(p.release_blocks(BLOCK as u64), BLOCK as u64);
+        assert!(p.pages[0].gone & (1 << 7) != 0, "le bloc 7 rendu");
+        p.release_block(b(1, 1));
+        let charged = crate::pages::charged();
+        crate::pages::set_cap(charged);
+        let got = p.take_block();
+        crate::pages::set_cap(0);
+        assert_eq!(got, Some(b(1, 1)), "le bloc compté de la page 1");
+        assert_eq!(crate::pages::charged(), charged, "rien de rechargé au plafond");
+        // hors plafond : le bloc rendu de la page la plus occupée se recharge
+        assert_eq!(p.take_block(), Some(b(0, 7)));
+        assert_eq!(crate::pages::charged(), charged + BLOCK as u64);
     }
 
     #[test]
