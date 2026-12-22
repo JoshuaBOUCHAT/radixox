@@ -185,6 +185,32 @@ du premier octet.
   d'annulation** sur erreur à l'exécution, `WATCH` = clés marquées modifiées à chaque
   écriture, test d'un drapeau « un WATCH actif » d'abord pour ne rien coûter au chemin
   chaud). Un `EXEC` part dans le flux AOF / réplication en un seul bloc.
+
+  **Précisé le 2026-12-22** (session avec l'utilisateur, rien d'implémenté) :
+  - **Ce qu'est l'atomicité ici** : aucun autre client ne s'intercale entre les commandes
+    du bloc ; pas d'annulation (une commande en erreur à l'exécution n'empêche pas les
+    autres). Le mono-thread la donne : exécuter la file sans rendre la main.
+  - **La file** : les octets RESP bruts des commandes, validées à la mise en file (nom +
+    arité, table du PARSE_PLAN §5.3), dans une mémoire déplaçable bornée et comptée dans
+    `maxmemory` ; reparse à l'`EXEC` (`parse_into`, PARSE_PLAN §5.4). Pas d'enum
+    « possédée » doublant les commandes. **Chemin rapide** : presque tous les clients
+    envoient `MULTI … EXEC` d'un coup ; si l'`EXEC` est dans le même tampon que le `MULTI`,
+    exécuter depuis le tampon, sans copie. Prérequis réel : PARSE_PLAN 5.3 et 5.4.
+  - **Admission mémoire** : on ne peut pas attendre le GC (`Admit::Wait`) au milieu d'un
+    `EXEC` : admettre le coût du bloc entier (somme des `write_cost`) avant d'exécuter,
+    sinon `-OOM` pour tout le bloc.
+  - **Commandes particulières dans un `EXEC`** : bloquantes → non bloquantes (Redis) ;
+    commandes en tranches (`KEYS`, `UNLINK prefix*`, libération de `FLUSHDB`) : d'un bloc
+    ou refusées, **à trancher** (proposition v1 : refusées) ; réponses écrites par le cœur
+    après la fenêtre (`INFO`, `CONFIG`, `LASTSAVE`) : à leur place dans le tableau
+    (cf. d0aaf58).
+  - **`WATCH`** : conception complète en ROOTS_DESIGN.md §7 (D13–D15) : bit « intérêt »
+    dans l'octet de tag de chaque valeur (wrapper `TagByte`, aucun octet de plus), feuille
+    `Tag::Phantom` pour une clé absente, registre `WATCHED` dans l'arbre, notification
+    synchrone qui supprime l'entrée et remet le bit à 0, `WATCH` barrière de fenêtre AMAC.
+  - **Ordre proposé** : PARSE_PLAN 5.3/5.4 → `MULTI`/`EXEC`/`DISCARD` sans `WATCH` →
+    `TagByte` + `Phantom` + `WATCH`/`UNWATCH` (puis le même bit pour les bloqués et
+    CLIENT TRACKING).
 - **La syntaxe `MULTI ATOMIC` de TX_DESIGN.md est abandonnée** au profit de **commandes
   custom en Rust, liées statiquement** (le serveur est une lib : `radixox::server`), en
   trois niveaux : une fonction (tout-ou-rien, voir ci-dessous), un parcours filtré fourni (l'utilisateur ne donne que le filtre),

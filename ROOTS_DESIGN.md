@@ -33,6 +33,9 @@
 | D10 | SUBSCRIBE accepté au-delà de `maxmemory`, l'éviction libère la place (§5.7) | **Décidé** |
 | D11 | PUBLISH en tranches au-delà d'un seuil en octets, file FIFO globale des PUBLISH pour garder l'ordre (§5.8) | **Décidé** (principe) |
 | D12 | Croissance des listes : memcpy actuel (`rep movsb`) ; écritures non temporelles et `prefetchw` mesurées, rejetées (§5.2) | mesuré |
+| D13 | Octet de tag des valeurs : wrapper `TagByte(u8)`, bits 0–3 = type (`Tag` inchangé, 12 valeurs + `Phantom`), bits 4–7 = drapeaux ; **bit 7 = intérêt** (« quelqu'un veut savoir quand cette clé est écrite » : WATCH, et plus tard TRACKING et bloqués) ; aucun octet de plus (§7.1) | **Décidé** (2026-12-22) |
+| D14 | Clé absente surveillée : feuille **`Tag::Phantom`** + bit intérêt dans l'arbre des clés, invisible pour les données ; pas de compteur global (une connexion zombie ferait payer toutes les créations) (§7.2) | **Décidé** (2026-12-22) |
+| D15 | Notification **synchrone** à l'exécution de l'écriture ; au déclenchement, entrée `WATCHED[clé]` supprimée et bit remis à 0 (§7.3) | **Décidé** (2026-12-22) |
 
 ---
 
@@ -510,6 +513,12 @@ un nœud fantôme qu'EXISTS, TYPE, DBSIZE et SCAN devraient ignorer partout. Le 
 est donc à part. Il est petit et éphémère, mais une attente avec timeout 0 dure sans fin :
 §1 impose qu'il soit déplaçable, d'où la racine `BLOCKED`.
 
+> **2026-12-22 : à revoir avec WATCH (§7).** Le nœud fantôme écarté ici est retenu pour
+> WATCH (`Tag::Phantom`, D14) avec un bit « intérêt » dans le tag (D13). Une fois en place,
+> les bloqués pourront s'en servir aussi : l'écriture d'une clé sans le bit ne consulte
+> plus `BLOCKED`, alors qu'aujourd'hui toute écriture le fait dès qu'un client est bloqué
+> quelque part (§7.6). Le registre `BLOCKED` reste à part ; seul le filtre change.
+
 ### 6.2 Structure
 
 - `BLOCKED[clé]` → `Waiters` : liste de `u64` `(slot << 32) | epoch`, même forme que
@@ -546,12 +555,115 @@ simple, aucune règle de fenêtre à étendre. §10, Q5.
 
 ## 7. WATCH (avec MULTI/EXEC)
 
-Même schéma que §6 : `WATCHED[clé]` → bloc des `(slot, epoch)` qui surveillent ;
-`BY_CONN[slot·w·clé]` pour EXEC / DISCARD / UNWATCH / fermeture. Toute écriture d'une clé
-surveillée marque les connexions « sale » (un bit dans `ConnOut`). Test « racine vide »
-avant toute recherche. La clé surveillée peut ne pas exister (`WATCH k`, puis quelqu'un
-crée `k` : EXEC échoue). À détailler avec MULTI/EXEC (COMMANDS_PLAN.md) ; ce document
-réserve seulement la racine et le format.
+> Conception du 2026-12-22 (session avec l'utilisateur), rien d'implémenté. Sémantique et
+> reste de MULTI/EXEC : COMMANDS_PLAN.md §6 ; parse de la file : PARSE_PLAN.md §4 bis.
+
+**Sémantique (Redis)** : `WATCH k1 k2 …` surveille des **clés exactes** (pas de motif), en
+s'ajoutant aux précédentes, sans limite par connexion. Toute écriture qui touche la clé
+compte, même à valeur identique, ainsi que DEL, expiration, éviction, RENAME (source et
+destination), FLUSHDB. Une clé absente peut être surveillée : sa création compte. Si une
+clé surveillée a été touchée entre le WATCH et l'EXEC, l'EXEC rend nil et n'exécute rien.
+EXEC, DISCARD, UNWATCH et la fermeture retirent toutes les surveillances de la connexion.
+
+### 7.1 Le bit « intérêt » dans le tag (D13)
+
+`Tag` (`oxidart/src/value.rs`) est un `u8` à 12 valeurs (0..=11) : 4 bits servent. Chaque
+valeur de l'arbre a son octet de tag quelle que soit la forme (`Node.tag` pour la valeur
+propre, `tags[]` des cellules petites et larges, tag dans la page en `VeryLarge`,
+`Leaf.tag`). `ValUnion` n'a pas de bit libre commun (`integer` et `cont` prennent les
+64 bits) : le tag est le seul endroit uniforme.
+
+- Stockage : `TagByte(u8)` au lieu de `Tag` aux emplacements ci-dessus. `.tag()` masque
+  (`& 0x0F`) et convertit (sûr : toutes les valeurs de base existent) ; `.interest()`,
+  `.set_interest()`, `.clear_interest()`. Un `enum` ne peut pas porter le drapeau (Rust ne
+  range pas un champ dans les bits libres du discriminant ; doubler les variantes alourdit
+  tous les `match`). L'enum `Tag` et les comparaisons restent tels quels.
+- Disposition : bits 0–3 = type (16 valeurs, 13 prises avec `Phantom`), bit 7 = intérêt,
+  bits 4–6 libres (§7.6).
+- Coût : à l'écriture, l'octet est déjà chargé (l'ancien type est lu) : un test `& 0x80`
+  presque jamais pris, bien prédit. À la lecture : un `and` avant le `match`. Redis, lui,
+  fait une recherche dans une table de hachage à chaque écriture dès qu'un WATCH existe
+  quelque part.
+- **Risque principal** : le bit doit suivre la valeur dans tous les remaniements (découpe,
+  fusion, recompression, passage d'une forme à l'autre, `into_parts`, `update_leaf`, GC et
+  compactage des nœuds). Copier l'octet le garde ; reconstruire le tag depuis l'enum le
+  perd. Audit de ces endroits + test différentiel contre l'oracle (oxidart-legacy,
+  `test_diff`) avec des clés surveillées.
+- Save et chargement : le bit n'est pas écrit (masqué), un fantôme n'est pas sauvegardé.
+
+### 7.2 Clé absente : feuille `Phantom` (D14)
+
+`Tag::None + intérêt` ne marche pas : dans une cellule, `None` veut dire « entrée = enfant »
+(invariant vérifié, `node.rs` : `tag incohérent`). D'où un type dédié, `Tag::Phantom = 12` :
+
+- pour la **structure**, c'est une feuille (tag ≠ `None`, l'invariant des cellules tient) ;
+- pour les **données**, elle est absente : un seul prédicat `TagByte::is_data()` imposé à
+  tous les lecteurs de l'arbre des clés (GET, EXISTS, TYPE, TTL, RANDOMKEY, SCAN, KEYS,
+  KRANGE, recensement, save, éviction, expiration) plutôt que des tests dispersés ;
+- `key_count` / DBSIZE ne la comptent pas ; écrire une vraie valeur sur un fantôme
+  incrémente le compteur ;
+- la recompression la garde tant qu'elle porte le bit, la retire et refusionne sinon.
+
+Cycle : `WATCH k` (absente) → feuille `Phantom | intérêt` + `WATCHED[k]`. Une écriture qui
+crée `k` tombe sur la feuille, voit le bit, notifie (§7.3) et écrit la valeur. Si le
+dernier surveillant part (UNWATCH, EXEC, DISCARD, fermeture) sans création, la feuille est
+retirée. Une connexion zombie garde ses fantômes jusqu'à sa fermeture (comme Redis) ; ils
+comptent dans maxmemory (quelques octets par clé).
+
+**Écarté** : un compteur global `absent_watched` consulté à chaque création. Une seule
+connexion qui fait WATCH sur une clé absente sans jamais EXEC ferait payer une descente
+dans `WATCHED` à toutes les créations du serveur.
+
+### 7.3 Registre et notification (D15)
+
+- `WATCHED[clé]` → bloc de `u64` `(slot << 32) | epoch`, même forme que `Subs` (§5.2) ;
+  l'epoch évite de notifier la connexion qui a repris un slot.
+- `BY_CONN[slot·w·clé]` → position, pour EXEC / DISCARD / UNWATCH / fermeture.
+- Drapeau « sale » : un bit dans `ConnOut`, testé à l'EXEC. Une connexion sale le reste
+  jusqu'à son EXEC / DISCARD / UNWATCH.
+- **Notification synchrone**, à l'exécution de l'écriture : si le bit vaut 1, descente
+  dans `WATCHED[clé]`, toutes les connexions marquées sales, **entrée supprimée, bit remis
+  à 0**. Les surveillants déclenchés ne servent plus (leur EXEC échouera quoi qu'il
+  arrive), et les écritures suivantes de la clé ne coûtent plus rien. Un nouveau WATCH
+  recrée l'entrée et remet le bit.
+- `BY_CONN` peut garder des entrées périmées après un déclenchement : le nettoyage d'une
+  connexion tolère une entrée `WATCHED` absente ou qui ne la contient plus.
+- Pourquoi pas différé à la fin de la fenêtre : il faudrait garantir qu'aucun EXEC ne
+  passe entre l'écriture et la notification. Synchrone, c'est correct par construction ;
+  le coût (quelques défauts de cache, descente non préchargée) ne touche que l'écriture
+  d'une clé réellement surveillée.
+- Point d'accroche : dans les primitives de mutation d'oxidart (là où l'ancien tag est
+  lu), pas dans `produced_key` qui ne voit qu'une clé par commande. oxidart (no_std) lève
+  un drapeau « clé d'intérêt touchée » avec la clé ; le cœur fait la notification. Ainsi
+  MSET, DEL multiple, RENAME, les `…STORE`, l'éviction et l'expiration sont couverts
+  d'office.
+
+### 7.4 Suppressions en masse
+
+FLUSHDB et `UNLINK prefix*` détachent des sous-arbres sans visiter les feuilles :
+- FLUSHDB marque sales **toutes** les connexions qui surveillent quelque chose (Redis fait
+  de même) et vide `WATCHED` ;
+- `UNLINK prefix*` cherche dans `WATCHED` (petit) les clés sous le préfixe et les déclenche.
+
+### 7.5 Fenêtre AMAC
+
+AMAC n'entrelace que les descentes (lecture) ; l'exécution reste dans l'ordre, et le bit
+est lu à l'exécution dans un nœud déjà en cache. WATCH lève un bit (forme inchangée) sauf
+pour une clé absente (insertion d'un fantôme + `WATCHED`) : **WATCH est une barrière de
+fenêtre** (`stops_window`) en v1, comme les autres commandes rares.
+
+### 7.6 Autres usages du bit et drapeaux à venir
+
+- Le bit s'appelle **intérêt** et pas « watched » : trois mécanismes ont la même forme
+  (« prévenir quand cette clé est écrite ») : WATCH (`Watched = 5`), CLIENT TRACKING
+  (`Tracking = 6`, invalidation côté client), clients bloqués (`Blocked = 4`). Un seul bit
+  filtre les trois ; on pourra prendre 2–3 bits pour dire lesquels consulter. Le fantôme
+  sert aussi aux bloqués (un BLPOP attend une clé absente) : §6.1.
+- Bits 4–6 libres. Candidats : un bit de référence CLOCK pour l'éviction (vaut pour tous
+  les types, alors que le `lfu` n'existe que dans l'en-tête des `SharedByte` ; ne l'écrire
+  que s'il vaut 0 pour ne pas salir la ligne à chaque GET, à mesurer) ; un marqueur pour
+  le chantier de la famine des grosses valeurs chaudes (à voir alors).
+- Pas besoin du tag : TTL (`ttl_map` par nœud), save sans COW (mécanisme propre).
 
 ---
 
