@@ -7,6 +7,12 @@
 > métier encode dans son tampon et ne transmet que des pointeurs, arguments sans copie,
 > valeurs écrites par les workers). Le **métier reste mono-thread** : une seule base,
 > atomicité totale ; le réseau, le parse et l'assemblage des envois sortent de son thread.
+>
+> **2026-12-22 : v1 mise en attente** (complexité jugée trop forte par l'utilisateur :
+> mémoire partagée, pointeurs en vol, jalons). Alternative notée en **§17** : des
+> agrégateurs qui multiplexent les clients sur deux connexions par agrégateur (pipeline
+> ordinaire + commandes étiquetées `TAG`), sans mémoire partagée. Rien n'est décidé ni
+> implémenté ; prochaine étape = prototype de mesure (§17.7).
 
 Liens : RUNTIME_ARCH §6.2 quinquies (modèle d'envoi actuel, mesures Pub/Sub, plafond à
 3 cœurs), CUSTOM_CMDS_DESIGN (commandes Rust), DURABILITY_DESIGN §3 (journal),
@@ -589,3 +595,103 @@ Reste, à mesurer plutôt qu'à décider :
    plutôt qu'écrire un banc à part.
 5. Placement des cœurs : métier seul sur son cœur physique (aucun worker sur son frère
    SMT) ; à valider à la mesure.
+
+---
+
+## 17. Alternative : agrégateurs et commandes étiquetées (2026-12-22, non décidée)
+
+Idée de l'utilisateur, notée à la place de la v1 mise en attente. Au lieu de partager la
+mémoire entre threads (§4, §5), des **agrégateurs** reçoivent les connexions des clients
+(TCP, souvent sans pipeline) et les multiplexent vers RadixOx sur peu de connexions
+pipelinées (AF_UNIX en local). On copie, on ne partage rien.
+
+### 17.1 Pourquoi
+
+- Sans pipeline, le métier passe **94 % de son temps dans le noyau** (§1.2 : 272 k ops/s,
+  `io_send` surtout) ; en pipeline 64 il fait ~3,2 M ops/s. Agrégé, il ne voit plus que
+  des pipelines profonds : son meilleur régime.
+- Le travail réseau passe aux agrégateurs (~270 k ops/s par cœur, comme aujourd'hui le
+  métier sans pipeline) : même nombre de cœurs que la v1 (§14).
+- **Disparaît** : arguments sans copie, mémoire prêtée et allocateur injectable, `Ack`
+  cumulés et jalons, threads `clone3` sans std et garde d'allocation, sonnettes et
+  attente adaptative. Un agrégateur qui plante ne fait pas tomber la base ; il s'écrit et
+  se teste seul (std possible).
+- Côté RadixOx : écoute AF_UNIX, commande `TAG`, parcage virtuel (§17.3). Le cœur sans
+  I/O (`uring/core`) ne change pas de modèle.
+
+### 17.2 Deux connexions par agrégateur
+
+| connexion | contenu | ordre |
+|---|---|---|
+| **rapide** | pipeline RESP ordinaire : commandes courtes, atomiques, sans état de connexion (GET, SET, HSET, INCR…), blocs `MULTI`…`EXEC` | réponses dans l'ordre, appariées en FIFO par l'agrégateur |
+| **étiquetée** | `TAG <id> <commande…>` : bloquantes (`BLPOP`, `BRPOP`, `BLMOVE`, `BZPOPMIN`…), grosses ou longues (`KEYS`, `SCAN`, jobs par tranches) | réponses dans le désordre, appariées par l'étiquette |
+
+Le choix se fait dans l'agrégateur par une table des noms de commande. Un `HGETALL` sur un
+très gros hash reste sur la voie rapide et retarde les autres clients de l'agrégateur :
+même coût qu'une connexion pipelinée aujourd'hui, accepté en v1.
+
+### 17.3 Format : rester en RESP valide
+
+- Requête : une vraie commande, `TAG 12 BLPOP liste 0` : parse et dispatch normaux (comme
+  `EXEC`, qui porte d'autres commandes).
+- Réponse : `*2\r\n:12\r\n<réponse>` : l'agrégateur lit l'en-tête et l'entier, recopie la
+  suite telle quelle ; le client reçoit des octets identiques. (Pas de préfixe hors RESP
+  du genre `DATA 12` : un état de plus dans les deux parseurs.)
+- Une commande `TAG` bloquée **ne parque pas la connexion** (aujourd'hui une bloquée parque
+  toute sa connexion) : elle se parque comme un client virtuel (connexion, étiquette) et
+  la connexion continue d'être lue. Les jobs par tranches peuvent garder la voie étiquetée
+  jusqu'à leur fin (attente entre grosses commandes seulement).
+
+### 17.4 Règles d'ordre dans l'agrégateur, par client
+
+1. **Bascule** : un client ne change de connexion (rapide ↔ étiquetée) que s'il n'a plus
+   rien en vol sur l'autre. Sinon `SET k` (rapide) puis `KEYS *` (étiquetée) pourraient
+   être lus par RadixOx dans l'ordre inverse (deux sockets). Un aller-retour, à la
+   bascule seulement.
+2. **Barrière** : tant qu'un client a une commande étiquetée en vol, ses commandes
+   suivantes restent en file chez l'agrégateur (sémantique d'une connexion Redis : un
+   `GET` après un `BLPOP` attend sa fin).
+3. **`MULTI`…`EXEC`** : tamponné entier par l'agrégateur puis envoyé d'un seul tenant sur
+   la voie rapide : rien ne s'intercale, l'atomicité tient.
+
+### 17.5 Hors v1, limites
+
+- `WATCH` : état de connexion, logique du client entre `WATCH` et `EXEC` → connexion
+  dédiée par client, plus tard.
+- Pub/Sub : troisième voie plus tard ; un message part **une fois par agrégateur** avec la
+  liste des abonnés, l'agrégateur fait le fan-out (gros gain sur le fan-out, §6).
+- `AUTH`, inactivité, limites par client : chez l'agrégateur. `CLIENT LIST` ne montre que
+  les agrégateurs : à documenter.
+- Coûts : un saut de plus (latence d'une connexion seule : le critère « ≤ 1,5 × », ~20 µs,
+  §13.2, est probablement juste ou raté, à mesurer) ; CPU total de la machine plus élevé
+  (copies, saut AF_UNIX amorti par les lots) mais hors du métier, qui est le goulot.
+- Les clients **déjà pipelinés ne gagnent rien** : le métier garde parse (19 %), encodage
+  (6 %) et réseau côté utilisateur (10 %, §1.2). Évolution naturelle : l'agrégateur
+  envoie des commandes déjà parsées (format binaire sur la voie étiquetée).
+
+### 17.6 Existant
+
+- Proxys Redis qui multiplexent (twemproxy, Codis, predixy, Envoy) : faits pour le
+  sharding ; sans étiquette côté serveur (ni RESP2 ni RESP3 n'en ont), ils refusent
+  bloquantes, `MULTI`, Pub/Sub. L'étiquette est exactement ce qui leur manque.
+- **AWS ElastiCache, « Enhanced I/O multiplexing » (Redis 7, 2023)** : des threads I/O
+  regroupent les commandes de milliers de clients en lots multi-clients vers le moteur,
+  sur autant de canaux que de threads ; jusqu'à +72 % de requêtes/s (5 200 clients,
+  r6g.xlarge, contre Redis 6). En 7.1, ces threads font aussi parse et encodage. Dans le
+  processus, pas en processus séparés ; rien de publié sur les bloquantes.
+- Clients multiplexés (StackExchange.Redis, Lettuce) : une connexion pipelinée partagée,
+  bloquantes interdites, Pub/Sub sur sa propre connexion : la même séparation en voies.
+- memcached, protocole « meta » : champ *opaque* `O` renvoyé dans la réponse (l'étiquette
+  existe) ; mcrouter s'en sert.
+
+### 17.7 Prototype de mesure (avant toute décision)
+
+~1 jour :
+1. RadixOx écoute aussi sur une socket AF_UNIX (`ring.rs` sait déjà les sockets).
+2. Agrégateur minimal, GET/SET seulement, voie rapide sans étiquette.
+3. memtier 200 clients sans pipeline → 2 à 4 agrégateurs → RadixOx ; comparer à 272 k
+   ops/s et aux critères §13.2 (×2 sans pipeline, latence d'une connexion ≤ 1,5 ×).
+
+Si le gain est là : protocole `TAG`, parcage virtuel, règles §17.4. Variante ensuite
+possible : mêmes agrégateurs en threads du processus reliés par des anneaux d'octets
+(copie, sans durées de vie partagées), comme ElastiCache, pour supprimer le saut AF_UNIX.
