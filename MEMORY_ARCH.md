@@ -1563,8 +1563,10 @@ backlog (déjà dans `system_budget`), mais `raw = 0` est faux (les valeurs du t
 non `pool_slot`, ne sont pas couvertes) ; à reprendre à part.
 
 **Reste** : des attentes jusqu'à 200 ms pendant le remplissage pipeliné (hors mesure) ; une passe du GC parcourt tout l'arbre et les octets libérés dans
-un bloc marqué ne reviennent qu'en fin de passe (27 % des libérations à 512 Mio) : rendre
-chaque bloc dès qu'il est évacué raccourcirait les attentes ; le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ;
+un bloc marqué ne reviennent qu'en fin de passe (27 % des libérations à 512 Mio). Rendre
+chaque bloc dès qu'il est évacué n'y changerait presque rien : la passe suit l'arbre, pas
+les blocs, les survivants d'un bloc sont répartis sur toute la passe et il ne se vide
+qu'à la fin ; le levier serait des passes plus courtes ou ciblées (pas mûr) ; le GC recopie encore ~1,1 Go par run sous `maxmemory` (à comprendre) ;
 `write_cost` surestime un SET (~660 o admis pour ~240 réels) ; blocs par classe de taille pour les petites valeurs (supprime la
 perte interne de l'arrondi, à mesurer sur un banc de petites valeurs).
 

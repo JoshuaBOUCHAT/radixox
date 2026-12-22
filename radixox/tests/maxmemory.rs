@@ -964,6 +964,65 @@ fn writes_keep_evicting_during_a_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// BGSAVE sur une base pleine pendant que les écritures évincent : la mémoire de la save
+/// est retirée de la limite des données en permanence (`save_mem`, `save_reserve`), le
+/// registre oscille autour de cette limite, BGSAVE démarre donc toujours. Avant le
+/// 2026-12-21, il exigeait le registre sous la limite des données (réserve comptée deux
+/// fois) et répondait au hasard « not enough free memory for the save reserve ».
+#[test]
+fn bgsave_starts_on_a_full_base_under_writes() {
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("save-full");
+    let server = spawn(
+        PORT,
+        &dir,
+        &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random"), ("RADIXOX_SAVE_ZSTD", "0")],
+    );
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..4)
+        .map(|w| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut c = common::conn(PORT);
+                let val = vec![b'v'; 200];
+                let mut b = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut p = redis::pipe();
+                    for i in 0..1000 {
+                        p.cmd("SET").arg(format!("w{w}:{}", (b * 1000 + i) % 2_000_000)).arg(&val).ignore();
+                    }
+                    let _ = p.query::<()>(&mut c);
+                    b += 1;
+                }
+            })
+        })
+        .collect();
+    let mut c = common::conn(PORT);
+    while num(&info(&mut c), "evicted_keys") == 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for round in 0..8 {
+        let reply: redis::RedisResult<String> = redis::cmd("BGSAVE").query(&mut c);
+        assert_eq!(reply.as_deref(), Ok("Background saving started"), "BGSAVE n° {round} sur base pleine");
+        while info(&mut c)["rdb_bgsave_in_progress"] != "0" {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(info(&mut c)["rdb_last_bgsave_status"], "ok");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for w in writers {
+        w.join().unwrap();
+    }
+    // une réserve qui ne tient pas sous la limite reste refusée
+    let reply: redis::RedisResult<String> = redis::cmd("BGSAVE").arg("RESERVE").arg(32 * MB).query(&mut c);
+    assert!(reply.is_err_and(|e| e.to_string().contains("not enough free memory")), "réserve de 32 Mo sur base pleine");
+    assert_eq!(num(&info(&mut c), "maxmemory_cap_violations"), 0);
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mo", server.peak_anon());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Tailles de valeur mélangées sous éviction (95 % de 8 o à 1 Kio, 5 % de 1 à 16 Kio),
 /// clients pipelinés à plein débit, accès biaisé vers des clés chaudes : le registre ne
 /// passe jamais `maxmemory`. Avant le 2026-12-21, l'admission comptait toute la table de

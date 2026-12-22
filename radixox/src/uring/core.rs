@@ -2599,7 +2599,7 @@ impl Core {
         let reserve = if self.art.save_busy() { 0 } else { self.cfg.save_reserve };
         // mémoire du BGSAVE (tampons, puis fusion) : gardée libre hors save, au registre
         // pendant (l'arène y est comptée tant qu'elle vit)
-        let save_mem = if self.bgsave.is_some() || !self.bgsave_dead.is_empty() { 0 } else { crate::exec::merge::save_mem(self.cfg.maxmemory) as u64 };
+        let save_mem = self.save_mem_held();
         // comme l'E/S : ce que le système tient déjà est au registre, seul le reste du
         // budget est retiré (sinon compté deux fois : avec AOF et réplica, plus rien ne
         // tenait sous 48 Mo et l'éviction vidait la base)
@@ -2829,10 +2829,28 @@ impl Core {
         ((self.gc.evict_rate * self.gc.evict_dur * EVICT_LEAD) as u64).min(limit / EVICT_LEAD_MAX_DIV)
     }
 
-    /// `n` octets libres sous `maxmemory`, en plus de ce qui est utilisé (toujours vrai sans
-    /// limite).
-    fn mem_free_for(&self, n: u64) -> bool {
-        self.oom_limit().is_none_or(|limit| self.used_memory() + n <= limit + self.cfg.save_reserve)
+    /// Mémoire du BGSAVE gardée hors de la limite des données (tampons, puis fusion) : 0
+    /// pendant une save (elle est alors au registre) et tant qu'une save morte n'est pas
+    /// libérée.
+    fn save_mem_held(&self) -> u64 {
+        if self.bgsave.is_some() || !self.bgsave_dead.is_empty() { 0 } else { crate::exec::merge::save_mem(self.cfg.maxmemory) as u64 }
+    }
+
+    /// La mémoire d'une save est libre, avec `reserve` octets pour ses copies (`BGSAVE
+    /// RESERVE`) : les données restent dans ce que l'admission leur laisse (la limite des
+    /// données plus [`STRICT_GRAIN`], mesurées comme elle, `window::admit_memory`), donc la
+    /// part que cette limite garde pour la save (`save_reserve`, `save_mem_held`) est
+    /// intacte ; la part de `reserve` au-delà de `save_reserve` doit être libre sous la
+    /// limite (au grain près). Toujours vrai sans limite. Faux surtout après un `CONFIG SET
+    /// maxmemory` à la baisse, tant que l'éviction n'a pas rattrapé. Avant le 2026-12-21, le
+    /// registre devait être sous la limite des données (réserve comptée deux fois) : sous
+    /// éviction il oscille autour, et BGSAVE était refusé au hasard sur une base pleine.
+    fn save_room_free(&self, reserve: u64) -> bool {
+        self.oom_limit().is_none_or(|limit| {
+            let used = (radixox_lib::pages::charged() + self.file_cache).saturating_sub(window::admission_reusable(self.recycle_credit()));
+            let extra = reserve.saturating_sub(self.cfg.save_reserve);
+            used <= limit + STRICT_GRAIN + self.cfg.save_reserve + self.save_mem_held() && (extra == 0 || used + extra <= limit + STRICT_GRAIN)
+        })
     }
 
     /// Au démarrage, après le chargement : les données tiennent dans `maxmemory`.
@@ -3417,7 +3435,7 @@ impl Core {
             After::BgSaveReserve(n) => {
                 let frame = if self.bgsave.is_some() || self.art.save_busy() {
                     Frame::Error("ERR Background save already in progress".into())
-                } else if !self.mem_free_for(n) {
+                } else if !self.save_room_free(n) {
                     Frame::Error(format!("ERR not enough free memory for a save reserve of {n} bytes (maxmemory)"))
                 } else {
                     match self.start_bgsave() {
@@ -3438,7 +3456,7 @@ impl Core {
                     Frame::Error("ERR AOF is disabled (RADIXOX_APPENDONLY=yes)".into())
                 } else if self.bgsave.is_some() || self.art.save_busy() {
                     Frame::Error("ERR Background save already in progress".into())
-                } else if !self.mem_free_for(self.cfg.save_reserve) {
+                } else if !self.save_room_free(0) {
                     Frame::Error("ERR not enough free memory for the save reserve (maxmemory)".into())
                 } else {
                     match self.start_bgsave() {
