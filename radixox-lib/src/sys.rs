@@ -327,6 +327,45 @@ fn load_env() {
     ENV_LEN.store(n, Ordering::Relaxed);
 }
 
+/// Environnement donné par le noyau au point d'entrée (binaire sans libc) : plus besoin de
+/// `/proc/self/environ`, illisible sans `/proc` ou quand le processus n'est pas « dumpable »
+/// (binaire avec `setcap`, ou sans droit de lecture). Toute la configuration, mot de passe
+/// compris, y était alors ignorée en silence. Sans effet si l'environnement est déjà lu.
+///
+/// # Safety
+/// `sp` : pile initiale du processus (`argc`, `argv`, 0, `envp`, 0), jamais réécrite.
+pub unsafe fn init_env_from_stack(sp: *const usize) {
+    if ENV_STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire).is_err() {
+        return;
+    }
+    // SAFETY: repris de l'appelant.
+    let block = unsafe { env_block(sp) };
+    ENV_PTR.store(block.as_ptr() as usize, Ordering::Relaxed);
+    ENV_LEN.store(block.len(), Ordering::Relaxed);
+    ENV_STATE.store(2, Ordering::Release);
+}
+
+/// Bloc `NOM=valeur\0…` de la pile initiale : le noyau pose les chaînes bout à bout.
+///
+/// # Safety
+/// Comme [`init_env_from_stack`].
+unsafe fn env_block(sp: *const usize) -> &'static [u8] {
+    // SAFETY: disposition de l'ABI, garantie par l'appelant.
+    unsafe {
+        let mut e = sp.add(1 + *sp + 1) as *const *const core::ffi::c_char;
+        let first = *e;
+        if first.is_null() {
+            return &[];
+        }
+        let mut end = first;
+        while !(*e).is_null() {
+            end = (*e).add(core::ffi::CStr::from_ptr(*e).count_bytes() + 1);
+            e = e.add(1);
+        }
+        core::slice::from_raw_parts(first.cast(), end as usize - first as usize)
+    }
+}
+
 fn environ() -> &'static [u8] {
     loop {
         match ENV_STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
@@ -373,6 +412,19 @@ mod tests {
         assert!(env("PATH").is_some_and(|p| !p.is_empty()));
         assert_eq!(env("RADIXOX_SURELY_UNSET_VARIABLE"), None);
         assert_eq!(env_parse("RADIXOX_SURELY_UNSET_VARIABLE", 7u32), 7);
+    }
+
+    /// Environnement lu sur la pile initiale (binaire sans libc) : `argc`, `argv`, 0, `envp`, 0.
+    #[test]
+    fn env_block_from_initial_stack() {
+        let strings = b"radixox\0-x\0A=1\0RADIXOX_PORT=7000\0EMPTY=\0";
+        let at = |i: usize| strings.as_ptr() as usize + i;
+        let stack = [2, at(0), at(8), 0, at(11), at(15), at(33), 0];
+        // SAFETY: même disposition que la pile donnée par le noyau.
+        assert_eq!(unsafe { env_block(stack.as_ptr()) }, &strings[11..]);
+        let empty = [1, at(0), 0, 0];
+        // SAFETY: idem.
+        assert!(unsafe { env_block(empty.as_ptr()) }.is_empty());
     }
 
     #[test]
