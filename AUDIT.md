@@ -1,0 +1,140 @@
+# Audit RadixOx du 2026-12-24 (base a664d33)
+
+60 bugs et défauts : 50 ont un correctif, 10 n'en ont pas. Audit arrêté faute de temps : il ne prouve pas l'absence d'autres bugs.
+
+- **Statut « intégré »** : vérifié par l'agent principal, dans la branche `audit`. **« branche »** : corrigé par un agent sur sa branche, pas revérifié
+  ni fusionné. **« ouvert »** : pas de correctif.
+- Sauf mention, chaque bug a été reproduit par l'agent. Origines : fichier:ligne sur a664d33. Détails et preuves : `audit/<agent>.md`.
+- `src/` = `radixox/src/`, `lib/` = `radixox-lib/src/`.
+
+## 1. Le serveur tombe ou se fige
+| # | Gravité | Bug | Origine | Correctif |
+|---|---|---|---|---|
+| 1 | critique | Pipeline ordinaire sur un gros ZSet à scores égaux (DEL, ZADD, ZADD) : SIGSEGV | oxidart/src/zset/btree.rs:708 `insert_finger` : lit les membres d'une feuille notée par AMAC avant de vérifier qu'elle vit | **intégré** 5b5040f |
+| 2 | critique | `BLPOP k 1e19` (toutes les bloquantes) : panic | src/uring/core/block.rs:123 `Duration::from_secs_f64` ; lib/cmd.rs:1033 ne borne pas | branche input 5809d75 |
+| 3 | haute | `CONFIG GET ****…b` : serveur figé | src/exec/maxmem.rs:105 `glob` : récursion exponentielle | branche input 0a0151d (doublon maxmem 1541d59) |
+| 4 | haute | maxmemory et peu de slots : panic « slot libre » | src/uring/core.rs:1983, 2106 : accepts en attente non décomptés | branche loop 93daae7 |
+| 5 | haute | `BLPOP` à 100 000 clés : figé 10,7 s | src/uring/core/block.rs:113 : dédoublonnage quadratique | branche input 2f0de8e |
+| 6 | haute | 400 000 GET derrière un BLPOP : plus de 50 s | src/uring/conn.rs:112 : tampon décalé en entier à chaque frame | branche input 152792f |
+| 7 | moyenne | EAGAIN passager du noyau : arrêt sans save | src/server.rs:477, 485, 601, 609, 618 : toute erreur de soumission est fatale | branche loop efd7081 |
+| 8 | dev seulement | Binaire sans libc en debug : plante au démarrage | radixox-mem/src/lib.rs `memset` : `[b; 8]` compilé en appel à lui-même | **intégré** 1cc9629 |
+
+## 2. Données perdues, fausses, ou redémarrage impossible
+| # | Gravité | Bug | Origine | Correctif |
+|---|---|---|---|---|
+| 9 | critique | List avec TTL modifiée pendant un BGSAVE puis expirée : panic au démarrage sur un dump valide | oxidart/src/load.rs:904, 982 (panic en 1037) : ses trous passent à la clé suivante | branche save cd0ccc9 |
+| 10 | critique | Même cas avec Hash ou Set (sessions) : dump valide refusé | oxidart/src/load.rs:1187 `skip_terms` : cardinal partiel dans le condensé | branche save 21a8dda |
+| 11 | critique | SAVE répond OK, un ZSet d'environ 930 membres est relu vide | oxidart/src/zset/btree.rs:1825 `header_of` (utilisé en 1910) : table racine → en-tête périmée entre deux tranches de compactage | branche gc d1c3923 |
+| 12 | critique | Des bits écrits après T0 entrent dans le dump, sommes de contrôle justes | oxidart/src/bitset/save.rs:39 : une seule position pour deux sérialiseurs | branche save 0cc4bf0 (essai serveur à rejouer) |
+| 13 | critique | `SPOP k` d'un grand membre absent de l'AOF et du réplica : il revit | src/exec/journal.rs:228 : lit le membre dans `out`, qui n'a que l'en-tête des grandes valeurs (exec/mod.rs:132) | branche aof 18b92b9 |
+| 14 | critique | `SPOP` de plus de 1 048 574 membres : l'AOF empêche de redémarrer | src/exec/journal.rs:228 : un seul SREM, au-delà de la limite du parseur (cmd.rs:629) | branche aof 3d857a8 |
+| 15 | critique | maxmemory : commandes jouées deux fois et réponses décalées derrière une écriture en attente | src/uring/core/window.rs:657 : la branche AMAC ignore `aof_stopped` | branche aof 6bed2a9 |
+| 16 | haute | maxmemory + AOF sur XFS : chaque arrêt propre perd la fin de l'AOF | src/exec/aof.rs:997 `flush_sync` : `pwrite` non aligné sur un fichier O_DIRECT | branche crash 7c49241 |
+| 17 | haute | SHUTDOWN refusé (disque plein), puis le serveur ne redémarre plus | src/exec/aof.rs:995 : blocs oubliés avant l'écriture | branche crash 7c49241 |
+| 18 | haute | fsync raté (EIO) effacé par une réécriture : écritures reprises après un trou | src/exec/aof.rs:676 : la base publiée efface toute erreur | branche crash 05d4ac1 (doublon aof 9dd074a) |
+| 19 | haute | fsync raté refait par la rotation, réussi à tort, puis coupure : refus de démarrer | src/exec/aof.rs:887 | branche crash 05d4ac1 |
+| 20 | haute, rare | `always`, EIO, relance sans reboot : écritures accusées perdues à la coupure suivante (49 sur 49) | src/exec/aof.rs:299 `recover` : relit le cache de pages, pas le disque (fsyncgate) | branche crash f0cb7cc |
+| 21 | haute | Zone abîmée au milieu du dernier segment : toute la suite est jetée et détruite (306 écritures accusées sur 400) | src/exec/aof.rs:308, 330 : tout bloc invalide est pris pour une fin coupée | **ouvert**, décision 1 |
+| 22 | haute | Réplica du milieu d'une chaîne promu : ses cibles gardent des données fausses | src/uring/core/repl.rs:1036 : replid changé sans prévenir les cibles (cause lue) | **ouvert**, décision 3 |
+| 23 | haute | Réplica promu puis tué aussitôt : reprend sur un état divergent (suite déduite) | src/uring/core/repl.rs:1036, src/exec/aof.rs:681 | branche aof 7be0a52 |
+| 24 | haute | Rotation ratée puis réussie : écritures refusées (MISCONF) | src/exec/aof.rs:658 : l'erreur n'est levée que par `write_done` | branche aof 41279b5 |
+| 25 | haute, rare | Horloge qui recule pendant la save : dump refusé | oxidart/src/save.rs:281, 291 : conteneur expiré à T0 relié à tort | branche save 41f9fff |
+| 26 | moyenne | `everysec` : si un fsync traîne, la perte n'est plus bornée à 1 s (442 écritures en 9 s) | src/exec/aof.rs:730 : aucune limite sur l'écrit non fsyncé | **ouvert**, décision 2 |
+| 27 | moyenne | Dump abîmé ou hostile : panic ou grosse prise de mémoire | oxidart/src/load.rs:286 `refill`, ordre des clés non vérifié | branche save fa4386b |
+| 28 | moyenne | `WAIT` compte un réplica qui charge encore | repl.rs:762 : cible en ligne dès le dump envoyé, marque 0 | branche aof e6ebd1c |
+| 29 | moyenne, rare | Frame d'environ 1 Gio : la suite de l'AOF est jetée (lu, non reproduit avant correctif) | src/exec/journal.rs:301 `MAX_PAYLOAD` | branche aof 07c941d |
+| 30 | faible | Rotation réessayée après un fsync de dossier raté : segment cité supprimé | src/exec/aof.rs:606 | branche crash 92c1265 |
+
+## 3. `maxmemory` dépassé
+| # | Gravité | Bug (pic mesuré) | Origine | Correctif |
+|---|---|---|---|---|
+| 31 | haute | Une seule lecture dépasse la limite : MGET 512 Mio pour 128 ; pour 64 : MGET 240, HMGET 242, SRANDMEMBER négatif 412, GETRANGE à 12 clients 112 | src/exec/mod.rs:459, 843, hash.rs:164, sset.rs:99, string.rs:257 : réponse construite d'un bloc, hors admission | **ouvert**, décision 4 |
+| 32 | haute | Écritures mal estimées, pour 64 Mio : BITOP 1 013, SETRANGE 386, RENAME 202, SUBSCRIBE 183, APPEND 104, SETBIT 99 ; ZUNIONSTORE | src/uring/core.rs:4782 `write_cost` : ne regarde que la frame ; cmd.rs:2150 `may_grow` ; window.rs:866 | branche maxmem bb9dfdd |
+| 33 | moyenne | EXPIRE sur 2 M de petites clés : 74 Mio pour 64 | lib/cmd.rs:2150 : EXPIRE absent de `may_grow` | **ouvert**, décision 4 |
+| 34 | faible | HSCAN à COUNT énorme : 1,3 Mio au-delà du registre | réponse construite d'un bloc | **ouvert**, avec 31 |
+| 35 | moyenne | Bitset clairsemé 4 fois trop gros (33,7 Mio au lieu de 8,7) | lib/large.rs:807 `CLASSES` : pas de classe de 1 024 o | branche maxmem a9d795b |
+
+## 4. Connexions
+| # | Gravité | Bug | Origine | Correctif |
+|---|---|---|---|---|
+| 36 | haute | Connexions neuves fermées quand d'autres coupent (~80 % sous rafale) | src/server.rs:291, 405 : un close en file ferme la connexion qui reprend le slot | branche loop ef4fa01 |
+| 37 | haute | Configuration ignorée en silence, **mot de passe compris**, si /proc/self/environ est illisible | lib/sys.rs:303 | branche loop a61e476 |
+| 38 | haute | Clients bloqués qui continuent d'envoyer : les autres sont fermés en -OOM | src/uring/core.rs:2299 `account_rx` | branche maxmem fcc5c60 |
+| 39 | haute | Connexion muette pour toujours après suspension puis KEYS / HGETALL | src/uring/core.rs:3804 `park` change l'époque | branche loop 6db4e10 (doublon maxmem 677d3d0) |
+| 40 | moyenne | Connexion plus jamais lue après une annulation tardive | src/uring/core.rs:2229 : ECANCELED reçu après la reprise | branche loop 88182ca |
+| 41 | moyenne | Interblocage : le LPUSH qui débloquerait un BLPOP n'est jamais lu | src/uring/core.rs:3256 | branche loop 81154a2 |
+| 42 | moyenne | SUBSCRIBE appliqué à un client déjà coupé : le client suivant ne reçoit rien | src/uring/core.rs:3423 | branche input a372408 (doublon loop 117ab85) |
+| 43 | moyenne | Connexions fantômes : client bloqué et suspendu qui coupe, élément suivant perdu | src/uring/core.rs (throttle) : départ invisible, recv annulé | **ouvert**, décision 5 |
+| 44 | moyenne | Après un crash, port pris plus de 100 s et RAM saturée (le quasi-gel du PC) | lib/sys.rs:19 : ~390 Gio réservés, poussés dans le core dump | branche loop 7a8d31d |
+| 45 | moyenne | Erreur contenant un CR/LF du client : réponse coupée, client désynchronisé | shared_frame.rs:125 | branche input 6a10598 |
+| 46 | faible | RADIXOX_TIMEOUT ferme abonnés et clients bloqués | src/uring/core.rs:1602 | branche loop 5790695 |
+| 47 | faible | Un minuteur gardé en mémoire par BLPOP servi | src/uring/core/block.rs:397 | branche loop 834aafd |
+
+## 5. Résultats faux
+| # | Gravité | Bug | Origine | Correctif |
+|---|---|---|---|---|
+| 48 | moyenne | `DECRBY k -9223372036854775808` écrit une valeur fausse | lib/cmd.rs:1438, oxidart/src/counter.rs:57 | branche input bc43800 |
+| 49 | moyenne | SCAN sans fin si la clé vide existe | oxidart/src/krange.rs:475, 525 | branche struct 8da176e |
+| 50 | moyenne | SRANDMEMBER / HRANDFIELD : 241 membres sur 1 000 jamais tirés | valart/src/set.rs:752, hash.rs:773 | branche struct b39528e |
+| 51 | faible | SPOP : même biais (lu) | valart/src/set.rs:720 | **ouvert**, décision 7 |
+| 52 | moyenne | ZSCAN oublie un membre présent dont le score baisse | oxidart/src/zcommand.rs:900 | **ouvert**, décision 6 |
+| 53 | faible | PTTL / PEXPIRETIME négatifs | src/exec/string.rs:81, 159, 400 | branche input f8f031f |
+| 54 | faible | INCR / HINCRBY acceptent "007", "+5", "-0" | oxidart/src/value.rs:549, 664, hcommand.rs:362 | branche struct f193d41, **ne pas intégrer avant la décision 8** |
+| 55 | faible | `BITCOUNT k -5 -10` rend 1 au lieu de 0 | oxidart/src/bcommand.rs:94 | branche struct 2c5f345 |
+| 56 | faible | `SPOP k 0` / `SPOP k 1` : mauvais format de réponse | oxidart/src/scommand.rs:185 | branche struct f0daaf8 |
+
+## 6. Latents et perf
+| # | Type | Problème | Origine | Correctif |
+|---|---|---|---|---|
+| 57 | latent | Compactage après `deln` pendant une save : plantage ; aucun appelant côté serveur | oxidart/src/compact.rs:165, 181 | branche gc bb90173 |
+| 58 | latent | Flux des correctifs de save illisible ; non atteignable d'après la lecture | oxidart/src/save.rs:936 `drain_big` | branche save c9b55be |
+| 59 | perf | maxmemory sous 256 Mio : 30 Mio de réponse en 14,5 s au lieu de 0,03 s (loopback) | src/server.rs:751 `sock_buf_maxmem` : tampon d'envoi trop petit | **ouvert**, décision 9 |
+| 60 | perf | maxmemory + AOF : une relecture disque bloquante par écriture | src/direct.rs:164 : fin d'un fichier fermé gardée sous le même descripteur | branche crash d61c238 |
+
+## Pannes noyau et disque, contre Valkey 9.2.1 (même banc)
+| Scénario | RadixOx (avec correctifs) | Valkey |
+|---|---|---|
+| Kernel panic ou arrêt brutal de la VM sous écritures | tenu : `always` 17 coupures, 0 perte ; `everysec` 7, au plus 643 ms | tenu : 0 perte ; 687 ms |
+| Coupure de courant simulée (ext4, XFS, btrfs) | tenu : `always` 2 050 états, 0 mauvais ; `everysec` 995 ms au plus | `always` bon ; `everysec` refuse de démarrer dans 28 états sur 400 |
+| EIO sur fsync | non tenu sur a664d33 (18, 19, 20), tenu ensuite | `always` : même faiblesse que 20 |
+| Disque plein | tenu en service ; bug 17 à l'arrêt | pas testé |
+| Panne pendant le rename, la réécriture ou la reprise | tenu (simulation) | rename et réécriture vérifiés ; reprise pas testée |
+| Octets abîmés au milieu de l'AOF | **non tenu** (21) | refuse de démarrer |
+| fsync très lent en `everysec` | **non tenu** (26) | fait attendre les clients |
+| Coupure pendant la synchro d'un réplica | pas testé | pas testé |
+
+L'instant exact du fsync n'a pas été visé : les paniques tombaient au hasard sous écritures continues.
+
+## Ce qui est vrai ou non sur a664d33
+| Affirmation | Verdict | Après correctifs |
+|---|---|---|
+| Le dump est l'état à T0 et se recharge | **faux** (9 à 12, 25) | aucun écart trouvé, pas prouvé |
+| Aucun pointeur ou idx périmé | **faux** (1, 11) | arbre pas fini |
+| La RAM ne dépasse jamais maxmemory | **faux** (31 à 34) | encore faux : lectures et EXPIRE |
+| Rejeu AOF et réplica = maître | **faux** (13 à 15) | tenu en test, sauf 22 |
+| `always` ne perd rien d'accusé | tenu sur disque sain | reste 21 |
+| AMAC = exécution une par une | **faux** (1, 15) | pas fini : une divergence à éclaircir |
+| Aucun client ne peut arrêter le serveur | **faux** (1 à 6) | plus de cas connu, sauf la mémoire (31) |
+| Structures = leur modèle | **faux** (1, 48 à 52) | tenu en test, sauf 51 et 52 ; TTL pas fini |
+
+## Décisions
+1. **AOF abîmé au milieu** (21) : copier la fin avant de tronquer, refuser de démarrer si un bloc valide suit (comme Valkey), ou noter l'offset durable (change le format).
+2. **fsync lent** (26) : faire attendre les écrivains après 2 s, comme Valkey.
+3. **Promotion en chaîne** (22) : couper les cibles (resynchronisation complète) ou étendre le protocole.
+4. **Réponses et EXPIRE sous maxmemory** (31, 33, 34) : flux par tranches, refus au-delà d'un plafond, ou envoi par référence. Et : RENAME vers un nom plus long peut maintenant répondre -OOM (bb9dfdd), à confirmer.
+5. **Connexions fantômes** (43) : surveiller la coupure par POLL_ADD, une opération io_uring de plus.
+6. **ZSCAN** (52) : parcourir par hash, ou corriger la doc.
+7. **SPOP biaisé** (51) : payer une remontée de feuille par tirage, ou documenter.
+8. **INCR sur "007"** (54) : un ancien AOF qui en contient répondra une erreur au rejeu.
+9. **Tampon d'envoi** (59) : plancher de 64 Kio, à vérifier sur un vrai réseau.
+
+## Avant de fusionner
+- Fusionner à la main dans core.rs : `loop`, `maxmem` et `input` touchent les mêmes endroits. Doublons : 3, 18, 39, 42.
+- Chaque branche se fusionne seule avec `audit` sans conflit ; les branches entre elles n'ont pas été essayées.
+- Relancer la suite complète, l'intégration sur le binaire sans libc (release et debug) et les deux builds no_std. Non vérifié : d4337dd.
+- Mesurer le débit après 15, 11 et 32 (chemins chauds).
+
+## Pas couvert
+TTL (script de test faux, aucun verdict), politiques LRU / LFU, AMAC avec éviction, SQPOLL, Miri sauf SmallVec, save sous éviction répétée,
+coupure pendant une synchro. Un crash du différentiel ZSet (graine 32) n'a pas de cause établie ; le bug 1 est l'hypothèse. La seconde
+vague prévue (chasse libre dans le code fouillis, contre-vérification croisée entre agents) n'a pas eu lieu.
