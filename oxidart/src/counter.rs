@@ -54,7 +54,8 @@ impl OxidArt {
     /// Decrements the integer value of a key by `delta`.
     #[inline]
     pub fn decrby(&mut self, key: SharedByte, delta: i64) -> Result<i64, CounterError> {
-        self.incrby(key, delta.wrapping_neg())
+        let delta = delta.checked_neg().ok_or(CounterError::Overflow)?;
+        self.incrby(key, delta)
     }
 }
 
@@ -102,6 +103,13 @@ mod tests {
             Value::String(SharedByte::from_str("100")),
         );
         assert_eq!(tree.incrby(SharedByte::from_str("counter"), 50), Ok(150));
+    }
+
+    #[test]
+    fn decrby_min_overflows() {
+        let mut tree = OxidArt::new();
+        assert_eq!(tree.decrby(SharedByte::from_str("counter"), i64::MIN), Err(CounterError::Overflow));
+        assert!(tree.get(b"counter").is_none());
     }
 
     #[test]

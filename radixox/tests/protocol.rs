@@ -76,3 +76,11 @@ fn huge_blocking_timeout_is_refused() {
         assert_eq!(reply(b"PING\r\n", 7), "+PONG\r\n", "{cmd}");
     }
 }
+
+/// `-i64::MIN` n'existe pas : la valeur était enroulée et rangée fausse.
+#[test]
+fn decrby_min_is_refused() {
+    let r = "+OK\r\n-ERR decrement would overflow\r\n-ERR decrement would overflow\r\n$1\r\n0\r\n";
+    let req = b"SET hostile:n 0\r\nDECRBY hostile:n -9223372036854775808\r\nDECRBY hostile:absent -9223372036854775808\r\nGET hostile:n\r\n";
+    assert_eq!(reply(req, r.len()), r);
+}
