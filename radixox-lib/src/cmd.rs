@@ -1029,6 +1029,18 @@ fn side(s: &[u8]) -> Result<bool, CmdError> {
     }
 }
 
+/// Argument de DECRBY : `i64::MIN` n'a pas d'opposé (refusé, comme Redis).
+fn decrement(s: &[u8]) -> Result<i64, CmdError> {
+    match int(s)? {
+        i64::MIN => Err(CmdError::Msg("ERR decrement would overflow")),
+        n => Ok(n),
+    }
+}
+
+/// Plus grand timeout accepté, en secondes : en millisecondes, il tient dans un `i64` (borne
+/// de Redis). Au-delà, l'échéance déborderait `Duration` ou l'horloge (panique).
+const TIMEOUT_MAX_SECS: f64 = (i64::MAX / 1000) as f64;
+
 /// Timeout des commandes bloquantes, en secondes (0 = sans fin).
 fn timeout(s: &[u8]) -> Result<f64, CmdError> {
     let t = arg_f64(s)
@@ -1036,6 +1048,9 @@ fn timeout(s: &[u8]) -> Result<f64, CmdError> {
         .ok_or(CmdError::Msg("ERR timeout is not a float or out of range"))?;
     if t < 0.0 {
         return Err(CmdError::Msg("ERR timeout is negative"));
+    }
+    if t > TIMEOUT_MAX_SECS {
+        return Err(CmdError::Msg("ERR timeout is out of range"));
     }
     Ok(t)
 }

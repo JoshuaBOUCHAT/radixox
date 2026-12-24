@@ -59,3 +59,20 @@ fn protocol_error_replies_then_closes() {
     let out = until_close(b"ECHO \"abc\r\n");
     assert_eq!(out, "-ERR Protocol error: unbalanced quotes in request\r\n");
 }
+
+/// Un timeout que ni `Duration` ni l'horloge ne représentent était un panic : serveur arrêté.
+#[test]
+fn huge_blocking_timeout_is_refused() {
+    let r = "-ERR timeout is out of range\r\n";
+    for t in ["1e30", "18446744073709551000", "1e300", "9223372036854780"] {
+        for cmd in ["BLPOP hostile:l", "BRPOP hostile:l", "BRPOPLPUSH hostile:l hostile:d", "BZPOPMIN hostile:z"] {
+            assert_eq!(reply(format!("{cmd} {t}\r\n").as_bytes(), r.len()), r, "{cmd} {t}");
+        }
+    }
+    // Le plus grand accepté, et WAIT, qui compte en millisecondes sur 64 bits : attendent.
+    for cmd in ["BLPOP hostile:l 9223372036854775", "WAIT 1 18446744073709551615"] {
+        let mut waiting = conn();
+        waiting.write_all(format!("{cmd}\r\n").as_bytes()).unwrap();
+        assert_eq!(reply(b"PING\r\n", 7), "+PONG\r\n", "{cmd}");
+    }
+}
