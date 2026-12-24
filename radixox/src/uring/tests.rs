@@ -1229,7 +1229,7 @@ fn slot_table_grows_lazily_and_shrinks() {
 
 // ── Aléatoire contre un oracle ───────────────────────────────────────────────
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -1239,13 +1239,13 @@ impl Rng {
         self.0
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
 /// Une commande aléatoire sur les clés de la connexion `n`, en RESP ou inline.
-fn random_cmd(rng: &mut Rng, n: usize) -> Vec<u8> {
+pub(super) fn random_cmd(rng: &mut Rng, n: usize) -> Vec<u8> {
     let key = format!("c{n}:k{}", rng.below(6));
     let val = format!("v{}", rng.below(1000));
     let args: Vec<String> = match rng.below(10) {
@@ -1273,7 +1273,7 @@ fn random_cmd(rng: &mut Rng, n: usize) -> Vec<u8> {
 
 /// Réponses attendues : les commandes de la connexion exécutées seules, dans
 /// l'ordre (clés disjointes entre connexions : l'entrelacement ne change rien).
-fn oracle(stream: &[u8]) -> Vec<u8> {
+pub(super) fn oracle(stream: &[u8]) -> Vec<u8> {
     let mut art = OxidArt::new();
     let mut client = Client::new();
     let mut out = Vec::new();
@@ -3265,7 +3265,7 @@ fn out_of_order_expiries_on_one_key() {
 }
 
 /// Octets d'un `SENDMSG` : l'en-tête doit pointer sur les iovecs, au plus `IOV_MAX`.
-fn gather_iov(core: &Core, slot: Slot) -> Vec<u8> {
+pub(super) fn gather_iov(core: &Core, slot: Slot) -> Vec<u8> {
     let iov = core.pending_iov(slot);
     assert!(iov.len() > 1 && iov.len() <= super::conn::IOV_MAX, "sendmsg à {} iovecs", iov.len());
     // SAFETY: en-tête tenu par le cœur jusqu'au CQE.

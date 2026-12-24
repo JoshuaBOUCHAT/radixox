@@ -4645,10 +4645,11 @@ impl Core {
                 assert!(i.spans.is_empty(), "slot {s} parqué (AOF) : l'anneau ne doit pas être retenu");
                 assert!(self.aof_waiting.contains(&(s as Slot)), "slot {s} parqué (AOF) hors liste");
             }
-            if o.job_pending {
+            // coupée : sa lecture en flux est abandonnée avant la fermeture
+            if o.job_pending && self.live(s as Slot) {
                 assert!(i.spans.is_empty(), "slot {s} parqué : l'anneau ne doit pas être retenu");
                 assert!(
-                    self.conn_jobs.iter().any(|&(js, je, _)| js as usize == s && je == o.epoch),
+                    self.conn_jobs.iter().chain(&self.stream_wait).any(|&(js, je, _)| js as usize == s && je == o.epoch),
                     "slot {s} parqué sans job"
                 );
             }

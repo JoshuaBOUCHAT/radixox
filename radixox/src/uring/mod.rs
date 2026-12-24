@@ -13,6 +13,9 @@ mod core;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fuzz;
 #[cfg(test)]
 mod bench;
 
