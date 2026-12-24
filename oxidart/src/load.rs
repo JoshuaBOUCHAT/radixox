@@ -881,7 +881,7 @@ impl OxidArt {
         let now = self.now;
         let mut stats = LoadStats::default();
         // Termes des clés sautées (expirées depuis la save), pour le condensé.
-        let mut skipped = Digest::default();
+        let mut skipped = Skipped::default();
         // v9 : List à trous (clé, trous) et morceaux des blocs vidés, assemblés à la fin
         let mut holed: Vec<(Vec<u8>, Vec<ListHole>)> = Vec::new();
         let mut list_parts: BTreeMap<u32, VecDeque<SharedByte>> = BTreeMap::new();
@@ -901,7 +901,7 @@ impl OxidArt {
                     let exp = rd.t0.saturating_add(ttl);
                     if exp < now {
                         let v = rd.value(head.ty)?;
-                        skip_terms(&mut skipped, rd.key(), exp, &v, rd.version, &rd.holes);
+                        skipped.record(rd.key(), exp, &v, rd.version, &rd.holes);
                         rd.holes.clear(); // pas à la clé gardée suivante
                         stats.expired += 1;
                         continue;
@@ -977,10 +977,9 @@ impl OxidArt {
                     if exp < now {
                         let v = rd.value(head.ty)?;
                         if is_part(head.ty) {
-                            // les entrées seules : la tête est comptée avec son enregistrement
-                            crate::digest::entry_terms(&mut skipped, rd.key(), Some(exp), &v);
+                            skipped.part(rd.key(), exp, &v);
                         } else {
-                            skip_terms(&mut skipped, rd.key(), exp, &v, rd.version, &rd.holes);
+                            skipped.record(rd.key(), exp, &v, rd.version, &rd.holes);
                             rd.holes.clear(); // pas à la clé gardée suivante
                             stats.expired += 1;
                         }
@@ -1052,7 +1051,7 @@ impl OxidArt {
         // un autre code que le DFS de la save qui l'a calculé.
         if let Some(want) = rd.footer_digest {
             let mut got = self.content_digest_v(0, rd.version);
-            got.merge(skipped);
+            got.merge(skipped.finish());
             if got.value() != want {
                 return Err(DumpError("condensé du contenu invalide : l'arbre rechargé diffère de l'arbre sauvé").into());
             }
@@ -1184,14 +1183,46 @@ fn is_part(ty: u8) -> bool {
     matches!(ty, format::T_HASH_PART | format::T_SET_PART | format::T_ZSET_PART | format::T_BITSET_PART)
 }
 
-/// Termes d'une clé sautée au reload (expirée depuis la save) ; une List v9 compte ses
-/// trous par leurs sommes.
-fn skip_terms(d: &mut Digest, key: &[u8], exp: u64, v: &Value, version: u8, holes: &[ListHole]) {
-    match v {
-        Value::List(vals) if version >= format::VERSION_9 => {
-            crate::digest::list_terms(d, key, Some(exp), vals.iter().map(|b| b.as_slice()), holes)
+/// Clés sautées au reload (expirées depuis la save), pour le condensé.
+#[derive(Default)]
+struct Skipped {
+    terms: Digest,
+    /// Hash et Set sautés : type, échéance, entrées lues. Leur terme de tête est leur
+    /// cardinal T0, réparti entre leur enregistrement et leurs morceaux (nœuds vidés
+    /// pendant la save) : connu à la fin seulement.
+    cards: HashMap<Vec<u8>, (u8, u64, u64)>,
+}
+
+impl Skipped {
+    /// Enregistrement d'une clé ; une List v9 compte ses trous par leurs sommes.
+    fn record(&mut self, key: &[u8], exp: u64, v: &Value, version: u8, holes: &[ListHole]) {
+        match v {
+            Value::List(vals) if version >= format::VERSION_9 => {
+                crate::digest::list_terms(&mut self.terms, key, Some(exp), vals.iter().map(|b| b.as_slice()), holes)
+            }
+            Value::Hash(_) | Value::Set(_) => self.part(key, exp, v),
+            _ => value_terms(&mut self.terms, key, Some(exp), v, version),
         }
-        _ => value_terms(d, key, Some(exp), v, version),
+    }
+
+    /// Entrées d'un morceau, sans la tête (comptée avec l'enregistrement de la clé, ou à
+    /// la fin pour un Hash ou un Set).
+    fn part(&mut self, key: &[u8], exp: u64, v: &Value) {
+        crate::digest::entry_terms(&mut self.terms, key, Some(exp), v);
+        let (ty, n) = match v {
+            Value::Hash(f) => (format::T_HASH, f.len()),
+            Value::Set(m) => (format::T_SET, m.len()),
+            _ => return,
+        };
+        self.cards.entry_ref(key).or_insert((ty, exp, 0)).2 += n as u64;
+    }
+
+    /// Somme de tous les termes.
+    fn finish(mut self) -> Digest {
+        for (key, (ty, exp, n)) in &self.cards {
+            self.terms.add(crate::digest::head_term(key, *ty, Some(*exp), *n));
+        }
+        self.terms
     }
 }
 

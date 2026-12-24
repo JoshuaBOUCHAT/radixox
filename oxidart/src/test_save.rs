@@ -2271,3 +2271,28 @@ fn bitset_walk_paused_while_another_leaves_the_stack() {
     let back = reload_file(&file, 1_000);
     assert!(expected(&back) == expect, "bitset postérieur à T0 dans le dump");
 }
+
+/// Conteneurs expirés au rechargement dont un nœud a été vidé pendant la save : leurs
+/// entrées sont en deux endroits (enregistrement de tête, morceaux), leur cardinal est
+/// celui de T0 dans le condensé. Le dump doit rester accepté.
+#[test]
+fn expired_containers_with_flushed_nodes_keep_the_digest_valid() {
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    fill_containers(&mut art, 0);
+    for t in ["h", "s", "z", "l", "b"] {
+        art.expire(sb(&format!("c:{t}0")), Duration::from_secs(5));
+    }
+    art.set(sb("x"), Value::from_str("vivante"));
+    let file = save_two_streams(&mut art, 8, 4096, |a, n| {
+        if n == 0 {
+            a.cmd_hset(b"c:h0", &[(sb("f1"), sb("neuf"))], None).unwrap();
+            a.cmd_srem(b"c:s0", &[sb("m0-1")]).unwrap();
+            a.cmd_zadd(sb("c:z0"), &[(-1.0, sb("zm0-5"))], None).unwrap();
+            a.cmd_lset(b"c:l0", 3, sb("neuf")).unwrap();
+            a.cmd_setbit(b"c:b0", 3, false).unwrap();
+        }
+    });
+    let back = reload_file(&file, 2_000);
+    assert_eq!(expected(&back), [(b"x".to_vec(), crate::save::reference::DumpVal::Str(b"vivante".to_vec()), None)]);
+}
