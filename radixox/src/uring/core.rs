@@ -3423,6 +3423,12 @@ impl Core {
 
     fn finish_frame(&mut self, slot: Slot, after: After) {
         let s = slot as usize;
+        // Connexion fermée par une commande d'avant dans la même fenêtre (abonné trop lent d'un
+        // `PUBLISH`) : son état est déjà défait, parfois son slot déjà libre. Seul reste à faire
+        // ce qui ne dépend pas d'elle.
+        if matches!(self.outs[s].mode, Mode::Draining | Mode::Free) && !matches!(after, After::Background(_)) {
+            return;
+        }
         match after {
             After::Continue => {}
             After::Barrier => self.outs[s].stop_turn = self.turn,
