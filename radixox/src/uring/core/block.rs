@@ -110,8 +110,10 @@ impl Blocked {
         // externes : vivent hors de l'arbre, le GC ne les voit pas (MEMORY_ARCH.md §16.9)
         let mut keys: SmallVec<2, SharedByte> = SmallVec::new();
         for k in b.keys {
-            // BLPOP k k : une seule entrée (le compte des vivantes en dépend)
-            if keys.iter().any(|x| *x == k) {
+            // BLPOP k k : une seule entrée (le compte des vivantes en dépend). Déjà
+            // inscrit = dernier de la file, sans comparer aux autres clés de la commande
+            // (quadratique : 100 000 clés gelaient le serveur 10 s).
+            if self.by_key.get(&k).is_some_and(|q| q.ids.back() == Some(&id)) {
                 continue;
             }
             let k = k.into_external();

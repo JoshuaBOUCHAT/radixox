@@ -125,3 +125,12 @@ fn error_replies_do_not_echo_line_breaks() {
     let out = until_close(&[b"*1\r\n", &bulk(&long)[..], b"QUIT\r\n"].concat());
     assert!(out.len() < 1000, "{} octets", out.len());
 }
+
+/// Dédoublonner les clés d'un BLPOP en les comparant deux à deux gelait le serveur
+/// (100 000 clés : 10 s en release).
+#[test]
+fn blocking_pop_on_many_keys_answers() {
+    let keys: String = (0..100_000).map(|i| format!("$6\r\nm{i:05}\r\n$6\r\nm{i:05}\r\n")).collect();
+    let req = format!("*200002\r\n$5\r\nBLPOP\r\n{keys}$4\r\n0.01\r\n");
+    assert_eq!(reply(req.as_bytes(), 5), "*-1\r\n");
+}
