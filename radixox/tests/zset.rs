@@ -344,3 +344,34 @@ fn zscan_large_form_returns_every_member() {
     assert_eq!(seen.len(), 2000);
     assert_eq!(seen["m123"], 23.0);
 }
+
+/// Une fenêtre AMAC qui supprime un grand ZSet, le recrée puis y ajoute un membre : la
+/// feuille trouvée par le préchargement n'existe plus, ses membres non plus (ex-aequo).
+#[test]
+fn zadd_after_del_in_the_same_pipeline() {
+    let port = common::free_port();
+    common::start_server(port);
+    let mut c = common::conn(port);
+    const OLD: usize = 500;
+    const NEW: usize = 200;
+    let add = |p: &mut redis::Pipeline, n: usize| {
+        let c = p.cmd("ZADD").arg("k");
+        for i in 0..n {
+            c.arg(7).arg(format!("m{i:04}"));
+        }
+        c.ignore();
+    };
+    for i in 0..OLD {
+        let mut p = redis::pipe();
+        p.cmd("DEL").arg("k").ignore();
+        add(&mut p, OLD);
+        p.exec(&mut c).unwrap();
+        let mut p = redis::pipe();
+        p.cmd("DEL").arg("k").ignore();
+        add(&mut p, NEW);
+        p.cmd("ZADD").arg("k").arg(7).arg(format!("m{i:04}x"));
+        p.cmd("ZCARD").arg("k");
+        let r: (usize, usize) = p.query(&mut c).expect("serveur parti");
+        assert_eq!(r, (1, NEW + 1), "membre {i}");
+    }
+}

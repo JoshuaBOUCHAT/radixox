@@ -714,12 +714,14 @@ impl BTree {
         if n >= L {
             return false;
         }
-        let pos = search(&lf.scores, &lf.handles, n, s, false, |e| key_cmp(tie, h, e));
-        if pos == 0 || pos >= n {
-            return false;
-        }
+        // la feuille vit encore, dans cet arbre : avant toute comparaison, qui lit les membres
+        // (une feuille rendue plus tôt dans la fenêtre garde des poignées libérées)
         let mut path = [(NONE, 0usize); MAX_H];
         if !self.path_up(l, (s, h), &mut path, &mut None) {
+            return false;
+        }
+        let pos = search(&lf.scores, &lf.handles, n, s, false, |e| key_cmp(tie, h, e));
+        if pos == 0 || pos >= n {
             return false;
         }
         for &(p, ci) in &path[..self.height as usize] {
@@ -1697,6 +1699,28 @@ mod tests {
             t.free_all();
             other.free_all();
         }
+    }
+
+    /// Doigt sur une feuille rendue avec ses membres (DEL plus tôt dans la fenêtre) :
+    /// refusé sans comparer ses ex-aequo, dont les poignées sont libérées.
+    #[test]
+    fn finger_on_a_freed_leaf_reads_no_dead_member() {
+        let tie = tie();
+        const N: u32 = 10 * L as u32;
+        DEAD.with(|d| d.borrow_mut().clear());
+        let (mut old, mut t) = (BTree::new(), BTree::new());
+        for h in 0..N {
+            old.insert(7, h, &tie);
+            t.insert(7, N + h, &tie);
+        }
+        let stale = old.select(N / 2).unwrap().leaf;
+        old.free_all();
+        DEAD.with(|d| d.borrow_mut().extend(0..N));
+        set_finger(NONE, stale);
+        t.insert_fingered(7, 2 * N, &tie);
+        assert_eq!(t.len(), N + 1);
+        t.verify(&tie).unwrap();
+        t.free_all();
     }
 
     /// Insertions croissantes : split 90/10, feuilles remplies à ~88 %.
