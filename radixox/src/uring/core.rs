@@ -2226,7 +2226,13 @@ impl Core {
                     }
                 }
             }
-            e if e == -ECANCELED => {}
+            // Annulation demandée par une suspension (`throttle`) levée entre-temps : personne
+            // d'autre ne réarmerait. Encore suspendue : `arm_recv` ne fait rien.
+            e if e == -ECANCELED => {
+                if self.outs[s].mode == Mode::Normal && !self.ins[s].broken {
+                    self.arm_recv(slot);
+                }
+            }
             _ => self.drain(slot),
         }
         self.maybe_close(slot);

@@ -3285,3 +3285,49 @@ fn pending_bytes(core: &Core, slot: Slot) -> Vec<u8> {
     if core.send_is_msg(slot) { gather_iov(core, slot) } else { core.pending_send(slot).to_vec() }
 }
 
+
+// ── Audit de la boucle (2026-12-24) ─────────────────────────────────────────
+
+/// Commande RESP.
+fn cmd(args: &[&str]) -> Vec<u8> {
+    resp(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+}
+
+/// Avance l'horloge de `ms`, déclenche les minuteurs (relevé de 100 ms compris) et tourne
+/// jusqu'au repos.
+fn advance(f: &mut Fake, ms: u64) {
+    f.clock += Duration::from_millis(ms);
+    f.core.set_now(f.clock);
+    f.core.fire_timers();
+    f.settle();
+}
+
+/// Réception suspendue puis reprise avant que l'annulation du recv n'aboutisse : le CQE
+/// `ECANCELED` arrive sur une connexion qui n'est plus suspendue, son recv repart.
+#[test]
+fn recv_cancelled_after_resume_is_rearmed() {
+    let mut f = Fake::new(Config { max_conn: 8, input_budget: 30_000, ..Config::default() });
+    // une autre tient déjà une grande part du budget
+    let (other, c) = (f.connect(), f.connect());
+    f.send(other, &cmd(&["SET", "o", &"y".repeat(15_000)])[..13_000]);
+    f.settle();
+    let set = cmd(&["SET", "k", &"x".repeat(12_000)]);
+    let (bid, off, cut) = (f.ring[0], f.k_off, 10_000);
+    f.core.bufs_mut().kernel_write(bid, off, &set[..cut]);
+    f.k_off += cut as u32;
+    f.core.set_now(f.clock);
+    f.core.complete(Completion::Recv { slot: c, res: cut as i32, bid: Some(bid), buf_more: true, more: true });
+    f.core.run_batch();
+    f.core.flush();
+    // relevé avant le CQE de l'annulation : relancée pour finir sa frame
+    f.clock += Duration::from_millis(200);
+    f.core.set_now(f.clock);
+    f.core.fire_timers();
+    f.core.take_ops(&mut f.ops);
+    assert!(f.ops.contains(&Op::CancelRecv { slot: c }), "pas suspendue : {:?}", f.ops);
+    f.send(c, &set[cut..]);
+    f.settle();
+    advance(&mut f, 200);
+    assert_eq!(f.take(c), "+OK\r\n");
+}
+
