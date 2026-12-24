@@ -120,6 +120,9 @@ pub struct ConnIn {
     pub broken: bool,
     /// Taille de `rx` déjà comptée dans le total d'entrée du cœur (`account_rx`).
     pub rx_counted: usize,
+    /// `rx_counted` est compté dans `Core::rx_held` : la connexion attend le serveur (parquée,
+    /// ou frame complète en tête), pas la suite d'une frame.
+    pub rx_held: bool,
     /// Réception suspendue par le budget global d'entrée (RUNTIME_ARCH.md §5.3) : pas
     /// réarmée tant que le total n'est pas redescendu.
     pub throttled: bool,

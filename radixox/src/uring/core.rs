@@ -1014,6 +1014,9 @@ pub struct Core {
     out_stats: OutStats,
     /// Total de `rx` compté par écart (`account_rx`), resynchronisé par `out_check`.
     rx_total: usize,
+    /// Part de `rx_total` tenue par des connexions qui attendent le serveur (parquées,
+    /// frames complètes en tête) : `ConnIn::rx_held`.
+    rx_held: usize,
     /// Connexions dont la réception est suspendue par le budget d'entrée (slot, époque).
     throttled: Vec<(Slot, u32)>,
     /// Connexions refusées par `maxmemory` au-delà de `min_clients`, depuis le démarrage.
@@ -1154,6 +1157,7 @@ impl Core {
             mem_wait_armed: false,
             out_stats: OutStats::default(),
             rx_total: 0,
+            rx_held: 0,
             throttled: Vec::new(),
             accept_oom_rejected: 0,
             pending: [(-1, now); ACCEPT_PENDING_MAX],
@@ -2296,13 +2300,18 @@ impl Core {
     /// Avant le 2026-12-17, seules les connexions à ≥ 64 Kio étaient suspendues : 2 000
     /// connexions à 60 Ko de frame coupée tenaient 120 Mo sous un budget de 4,8 Mo.
     /// Reprise et fermetures au relevé (`input_progress`) (RUNTIME_ARCH.md §5.3).
+    ///
+    /// Les frames coupées et ce que tiennent les connexions qui attendent le serveur
+    /// (parquées, frames complètes en tête : `rx_held`) ont chacun leur seuil. Comptés
+    /// ensemble, quatre clients bloqués dans `BLPOP` qui continuaient d'envoyer, ou des
+    /// écrivains arrêtés par une save, dépassaient le budget à eux seuls, et c'étaient les
+    /// autres clients qui étaient fermés (`-OOM`), à la première frame à cheval sur deux
+    /// tampons de réception, fût-ce un `PING`.
     fn account_rx(&mut self, slot: Slot) {
         let s = slot as usize;
-        let i = &mut self.ins[s];
-        let n = i.rx.len();
-        self.rx_total = self.rx_total - i.rx_counted + n;
-        i.rx_counted = n;
-        if self.rx_total <= self.input_soft() || n == 0 {
+        let n = self.count_rx(s);
+        let group = if self.ins[s].rx_held { self.rx_total } else { self.rx_total - self.rx_held };
+        if group <= self.input_soft() || n == 0 {
             return;
         }
         // relancée pour finir sa frame : pas suspendue, mais ses en-têtes peuvent annoncer
@@ -2313,7 +2322,7 @@ impl Core {
         if pausable && self.big_frame(s) == Some(true) {
             return;
         }
-        if self.rx_total > self.cfg.input_budget
+        if self.rx_total - self.rx_held > self.cfg.input_budget
             && self.outs[s].mode == Mode::Normal
             && !self.outs[s].link
             && !self.ins[s].oversize
@@ -2327,6 +2336,23 @@ impl Core {
         if pausable && !self.ins[s].let_through {
             self.throttle(slot);
         }
+    }
+
+    /// Met à jour `rx_total` et `rx_held` pour la connexion `s`, rend la taille de son `rx`.
+    fn count_rx(&mut self, s: usize) -> usize {
+        let n = self.ins[s].rx.len();
+        let waits = n > 0 && (self.outs[s].parked() || self.ins[s].rx_ready > 0 || self.waits_on_output(s as Slot));
+        let i = &mut self.ins[s];
+        self.rx_total = self.rx_total - i.rx_counted + n;
+        self.rx_held -= if i.rx_held { i.rx_counted } else { 0 };
+        // La frame de tête n'est regardée qu'au-delà du seuil (chemin froid).
+        let held = waits
+            || n > 0
+                && self.rx_total > self.cfg.input_budget / 3 * 2
+                && !matches!(radixox_lib::cmd::frame_len(&i.rx), radixox_lib::cmd::FrameLen::Incomplete);
+        self.rx_held += if held { n } else { 0 };
+        (i.rx_counted, i.rx_held) = (n, held);
+        n
     }
 
     /// Seuil de suspension : 2/3 du budget d'entrée. Le reste couvre ce que chaque
@@ -2386,6 +2412,7 @@ impl Core {
     /// Avant de remplacer `ins[s]` (accept, fermeture) : son `rx` sort du total.
     fn forget_rx(&mut self, s: usize) {
         self.rx_total -= self.ins[s].rx_counted;
+        self.rx_held -= if self.ins[s].rx_held { self.ins[s].rx_counted } else { 0 };
     }
 
     fn try_recycle(&mut self, bid: Bid) {
@@ -3135,13 +3162,17 @@ impl Core {
     /// chaque écriture dans `out` : ses écritures sont partout, et le budget n'a pas
     /// besoin d'être exact à l'octet.
     fn out_check(&mut self) {
-        let (mut total, mut max, mut input, mut with_out) = (0, 0, 0, 0);
+        let (mut total, mut max, mut with_out) = (0, 0, 0);
         let mut released = 0;
+        // resynchronise le compte par écart (une écriture dans `rx` ou un parquage pas suivis
+        // de `account_rx` ne font qu'un écart d'au plus un relevé)
+        for s in 0..self.ins.len() {
+            if self.ins[s].rx_counted > 0 || !self.ins[s].rx.is_empty() {
+                self.count_rx(s);
+            }
+        }
+        let input = self.rx_total;
         for (o, i) in self.outs.iter_mut().zip(self.ins.iter_mut()) {
-            // resynchronise le compte par écart (une écriture dans `rx` pas suivie de
-            // `account_rx` ne fait qu'un écart d'au plus un relevé)
-            i.rx_counted = i.rx.len();
-            input += i.rx.len();
             if o.mode == Mode::Free {
                 continue;
             }
@@ -3168,7 +3199,6 @@ impl Core {
             max = max.max(n);
             with_out += (n > 0) as usize;
         }
-        self.rx_total = input;
         // Frames trop grosses pour la mémoire libre : `-OOM`, puis fin propre (la frame
         // incomplète n'est jamais exécutée).
         let refused: Vec<Slot> = self
@@ -3188,6 +3218,16 @@ impl Core {
         if input <= self.input_soft() / 10 * 9 {
             for (slot, epoch) in core::mem::take(&mut self.throttled) {
                 self.resume(slot, epoch);
+            }
+        } else if input - self.rx_held <= self.input_soft() / 10 * 9 {
+            // la place est tenue par des connexions qui attendent : elles seules restent
+            // suspendues
+            for (slot, epoch) in core::mem::take(&mut self.throttled) {
+                if self.outs[slot as usize].epoch == epoch && (self.ins[slot as usize].rx_held || self.ins[slot as usize].refused) {
+                    self.throttled.push((slot, epoch));
+                } else {
+                    self.resume(slot, epoch);
+                }
             }
         } else if !self.throttled.is_empty() || input > self.input_soft() {
             self.input_progress();
@@ -3293,7 +3333,7 @@ impl Core {
         }
         cands.sort_unstable();
         // restes cumulés dans la moitié de ce qui reste sous le budget (au budget, fermeture)
-        let mut room = self.cfg.input_budget.saturating_sub(self.rx_total) / 2;
+        let mut room = self.cfg.input_budget.saturating_sub(self.rx_total - self.rx_held) / 2;
         let mut first = true;
         for (rest, slot, epoch) in cands {
             let s = slot as usize;
