@@ -8,16 +8,17 @@ Lire d'abord [`../AUDIT.md`](../AUDIT.md) : les 60 défauts, leur origine, les d
   des agents mais ni revérifiés par l'agent principal ni fusionnés, 10 sans correctif.
 - `audit` au code de 5b5040f : suite complète glibc debug 784/784 ; intégration no_std release 210/211 (l'échec est
   `writes_keep_evicting_during_a_save`, test trop faible en release, réécrit dans 2228966, pas fusionné).
-- Rien n'est poussé, `main` n'a pas bougé.
+- `main` n'a reçu que ces documents : **aucun correctif**. Les branches `audit` et `audit-*` sont sur `origin`.
 
 ## Où est quoi
 | Quoi | Où |
 |---|---|
-| Synthèse, rapports, scripts de reproduction | branche `audit`, `AUDIT.md` et `audit/` (worktree `~/rust/radixox-audit/integ`) |
-| Correctifs | branches locales `audit-{save,gc,maxmem,aof,input,struct,loop,crash}`, worktrees `~/rust/radixox-audit/<agent>` |
+| Synthèse, rapports, scripts de reproduction | `main` et branche `audit` : `AUDIT.md` et `audit/` |
+| Correctifs | branches `origin/audit-{save,gc,maxmem,aof,input,struct,loop,crash}` ; les 2 intégrés sont dans `origin/audit` |
 | Règles des agents, limiteur `cap`, garde-fou | `audit/scripts/commun/` |
 
-Ces branches n'existent que sur cette machine. Ne pas supprimer les worktrees ni les branches avant la fusion. Les dossiers `.target` (~24 Gio)
+Pour un agent externe : `git fetch origin`, partir de `origin/audit`, puis suivre la liste ci-dessous. Ne pas supprimer ces branches avant la
+fusion. Sur la machine d'origine, les worktrees sont dans `~/rust/radixox-audit/`. Les dossiers `.target` (~24 Gio)
 sont des builds, supprimables, sauf `crash/.target/crashvm` (images des VM). Les scripts ont été copiés tels quels depuis des dossiers temporaires : chemins et ports à adapter, copie non
 testée. Les images disque et noyaux des VM n'ont pas été copiés.
 
