@@ -716,7 +716,7 @@ impl Exec<'_> {
             return;
         }
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
-            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, raw, self.art.now);
+            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref(), raw, self.art.now);
         }
         if let Some(v) = tail {
             o.push_tail(v);
@@ -786,7 +786,7 @@ impl Exec<'_> {
         let cont = matches!(after, After::Continue);
         out.afters.push((slot, after));
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
-            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, raw, self.art.now);
+            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref(), raw, self.art.now);
         }
         if let Some(v) = tail {
             o.push_tail(v);

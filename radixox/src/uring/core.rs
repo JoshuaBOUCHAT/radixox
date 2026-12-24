@@ -4637,11 +4637,12 @@ fn journal_finish(
     held: &mut Vec<Slot>,
     slot: Slot,
     o: &mut ConnOut,
+    tail: Option<&SharedByte>,
     raw: &[u8],
     now: u64,
 ) {
     let mark = stream.end_mark();
-    journal::finish(plan, &o.out[start..], raw, now, stream);
+    journal::finish(plan, &o.out[start..], tail.map(|t| t.as_slice()), raw, now, stream);
     if stream.end_mark() != mark {
         o.write_mark = stream.end_mark();
     }

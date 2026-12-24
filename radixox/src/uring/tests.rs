@@ -3285,3 +3285,7 @@ fn pending_bytes(core: &Core, slot: Slot) -> Vec<u8> {
     if core.send_is_msg(slot) { gather_iov(core, slot) } else { core.pending_send(slot).to_vec() }
 }
 
+
+/// Audit du flux de commandes : tout ce qui change l'arbre y est, une fois, dans l'ordre.
+#[path = "tests/journal_audit.rs"]
+mod journal_audit;
