@@ -691,6 +691,9 @@ impl AofWriter {
                     Some(m) => self.manifest = m,
                     None => self.uncited = Some(name),
                 }
+                // Rien n'attend forcément d'être écrit : sans ça, l'erreur d'un premier essai
+                // restait, et les écritures refusées ne pouvaient plus la lever.
+                self.files_ok();
                 let rot = self.rotation.take().expect("rotation en cours");
                 debug_assert_eq!(self.written, rot.boundary);
             }
@@ -884,6 +887,11 @@ impl AofWriter {
         self.done += n;
         self.file_end += n as u64;
         self.written += n as u64;
+        self.files_ok();
+    }
+
+    /// Une opération sur les fichiers vient de réussir : lève l'erreur d'écriture.
+    fn files_ok(&mut self) {
         if self.write_err.take().is_some() {
             rx_eprintln!("[aof] écriture rétablie");
             self.retry_at = None;
@@ -926,7 +934,9 @@ impl AofWriter {
                 radixox_lib::sys::exit(1);
             }
             rx_eprintln!("[aof] fsync en échec : {e} ; écritures refusées jusqu'à la prochaine réécriture réussie");
-            self.fsync_err = Some((format!("fsync : {e}"), self.written));
+            // écriture en vol comprise : ses pages ont pu être du lot perdu
+            let upto = self.written + (self.writing.len() - self.done) as u64;
+            self.fsync_err = Some((format!("fsync : {e}"), upto));
             if let Some(rot) = &mut self.rotation {
                 // La rotation continue sans fsync (`next_op`).
                 rot.sync_sent = false;
