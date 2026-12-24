@@ -92,3 +92,10 @@ fn far_expiry_stays_positive() {
     let req = b"SET hostile:far x\r\nPEXPIREAT hostile:far 9223372036854775807\r\nPEXPIRETIME hostile:far\r\n";
     assert_eq!(reply(req, r.len()), r);
 }
+
+/// `CONFIG GET` avec beaucoup d'étoiles : coût exponentiel, serveur figé.
+#[test]
+fn config_get_with_many_stars_answers() {
+    let r = "*0\r\n+PONG\r\n";
+    assert_eq!(reply(format!("CONFIG GET {}!\r\nPING\r\n", "*".repeat(5000)).as_bytes(), r.len()), r);
+}
