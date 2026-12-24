@@ -1387,6 +1387,11 @@ impl Core {
         !self.fs_jobs.is_empty()
     }
 
+    /// Une écriture ou un fsync du segment de l'AOF est en vol : l'arrêt les attend aussi.
+    pub fn aof_op_in_flight(&self) -> bool {
+        self.aof.as_ref().is_some_and(|w| w.op_in_flight())
+    }
+
     /// Des suites de la file `Aof` sont en cours (segments, manifeste).
     fn aof_files_busy(&self) -> bool {
         self.fs_jobs.iter().any(|j| j.lane == Lane::Aof)
