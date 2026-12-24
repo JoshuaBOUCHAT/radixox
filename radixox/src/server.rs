@@ -162,6 +162,8 @@ struct Server {
     direct: crate::direct::Direct,
     /// Signal d'arrêt reçu (`true` : save à l'arrêt) : traité en fin de récolte.
     stop: Option<bool>,
+    /// Un `close` de slot a été écrit en SQ depuis le dernier [`Server::settle_closes`].
+    close_queued: bool,
 }
 
 /// Échec passager d'`io_uring_enter` : signal, CQ débordée, ou mémoire du noyau qui manque
@@ -295,6 +297,7 @@ impl Server {
                     // Accept classique (§4.1) : réglages sur le fd, puis le socket
                     // passe dans la table des fichiers enregistrés et le fd est fermé.
                     tune_socket(fd);
+                    self.settle_closes()?;
                     let res = self.ring.register_files_update(slot, &[fd]);
                     close(fd);
                     if let Err(e) = res {
@@ -336,7 +339,10 @@ impl Server {
                 }
                 Op::CancelRecv { slot } => Sqe::cancel(ud(K_RECV, slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CANCEL, slot)),
                 Op::CancelSend { slot } => Sqe::cancel(ud(K_SEND, slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CANCEL, slot)),
-                Op::Close { slot } => Sqe::close(Target::Fixed(slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CLOSE, slot)),
+                Op::Close { slot } => {
+                    self.close_queued = true;
+                    Sqe::close(Target::Fixed(slot)).flags(sqf::SKIP_SUCCESS).user_data(ud(K_CLOSE, slot))
+                }
                 // Numéro du BGSAVE dans le champ slot du user_data.
                 Op::FileWrite { fd, off, save, lane } => {
                     // Le tampon reste intact jusqu'au CQE (invariant du BGSAVE) ; aligné et
@@ -409,6 +415,7 @@ impl Server {
                         }
                     };
                     tune_socket(fd);
+                    self.settle_closes()?;
                     let res = self.ring.register_files_update(slot, &[fd]);
                     close(fd);
                     if let Err(e) = res {
@@ -480,6 +487,19 @@ impl Server {
             Err(e) if !transient(e) => Err(e.into()),
             _ => Ok(()),
         }
+    }
+
+    /// Avant de poser un fichier dans un slot : les `close` écrits en SQ sont exécutés. La
+    /// pose est immédiate (`register`), un `close` du même slot encore en file (connexion
+    /// finie puis accept dans la même récolte) fermerait la nouvelle connexion.
+    fn settle_closes(&mut self) -> Result<()> {
+        if self.close_queued {
+            while !self.ring.sq_is_empty() {
+                self.submit()?;
+            }
+            self.close_queued = false;
+        }
+        Ok(())
     }
 
     /// Place pour `n` SQE consécutives (une chaîne liée) sans soumission entre.
@@ -1274,6 +1294,7 @@ pub fn main() -> Result<()> {
         connects: Default::default(),
         direct: Default::default(),
         stop: None,
+        close_queued: false,
     };
     server.run()
 }

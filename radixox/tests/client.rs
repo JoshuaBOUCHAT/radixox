@@ -159,3 +159,48 @@ fn redis_cli_works() {
     };
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "PONG");
 }
+
+/// Connexions coupées (RST) et ouvertes sans arrêt : un `close` encore en file dans l'anneau
+/// ne ferme pas la connexion neuve qui reprend son slot.
+#[test]
+fn new_connections_survive_reset_churn() {
+    const RUN: std::time::Duration = std::time::Duration::from_secs(2);
+    let port = common::free_port();
+    common::start_server(port);
+    let reset = |s: TcpStream| {
+        let l = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: fd ouvert, structure de la bonne taille.
+        let r = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&s),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const l).cast(),
+                size_of::<libc::linger>() as u32,
+            )
+        };
+        assert_eq!(r, 0);
+    };
+    let end = std::time::Instant::now() + RUN;
+    std::thread::scope(|sc| {
+        for _ in 0..3 {
+            sc.spawn(|| {
+                while std::time::Instant::now() < end {
+                    let conns: Vec<_> = (0..20).filter_map(|_| TcpStream::connect(("127.0.0.1", port)).ok()).collect();
+                    for mut s in conns {
+                        let _ = s.write_all(b"SET a b\r\n");
+                        reset(s);
+                    }
+                }
+            });
+        }
+        while std::time::Instant::now() < end {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"PING\r\n").unwrap();
+            let mut got = [0; 7];
+            s.read_exact(&mut got).expect("connexion neuve servie");
+            assert_eq!(&got, b"+PONG\r\n");
+            reset(s);
+        }
+    });
+}
