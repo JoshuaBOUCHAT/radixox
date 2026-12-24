@@ -102,13 +102,30 @@ pub fn parse_size(s: &str) -> Option<u64> {
 }
 
 /// Motif de `CONFIG GET` : `*` et `?`, sans classes (comme les noms de paramètres).
+/// Itératif, au plus `motif × nom` pas : seul le dernier `*` est rejoué.
 pub fn glob(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|i| glob(rest, &name[i..])),
-        Some((&c, rest)) => name
-            .split_first()
-            .is_some_and(|(&n, tail)| (c == b'?' || c.eq_ignore_ascii_case(&n)) && glob(rest, tail)),
+    let (mut p, mut n) = (0, 0);
+    // (suite du dernier `*`, position du nom où elle a été essayée)
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, n));
+            }
+            None if n == name.len() => return true,
+            Some(&c) if n < name.len() && (c == b'?' || c.eq_ignore_ascii_case(&name[n])) => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star {
+                Some((sp, sn)) if sn < name.len() => {
+                    star = Some((sp, sn + 1));
+                    (p, n) = (sp, sn + 1);
+                }
+                _ => return false,
+            },
+        }
     }
 }
 
@@ -150,5 +167,19 @@ mod tests {
         assert!(glob(b"MAXMEMORY", b"maxmemory"));
         assert!(glob(b"max?emory", b"maxmemory"));
         assert!(!glob(b"maxmemory", b"maxmemory-policy"));
+        assert!(glob(b"*mem*pol*", b"maxmemory-policy"));
+        assert!(glob(b"*y", b"maxmemory-policy"));
+        assert!(!glob(b"*z*", b"maxmemory-policy"));
+        assert!(glob(b"**", b""));
+        assert!(!glob(b"?", b""));
+    }
+
+    #[test]
+    fn glob_with_many_stars_is_not_exponential() {
+        let mut p = vec![b'*'; 1 << 20];
+        assert!(glob(&p, b"maxmemory-policy"));
+        p.push(b'!');
+        assert!(!glob(&p, b"maxmemory-policy"));
+        assert!(!glob(&b"*?".repeat(1000), b"maxmemory-policy"));
     }
 }
