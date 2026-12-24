@@ -39,6 +39,11 @@ debug = false
 [profile.dev]
 panic = "abort"
 
+# memcpy, memset... du binaire sans libc : sans optimisation, le compilateur y met des appels à
+# ces mêmes fonctions (récursion sans fin au démarrage).
+[profile.dev.package.radixox-mem]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

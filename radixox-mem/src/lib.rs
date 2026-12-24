@@ -153,6 +153,9 @@ pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 
     d
 }
 
+/// Multiplier un octet par ce mot le recopie dans les huit.
+const BYTE_LANES: u64 = u64::MAX / u8::MAX as u64;
+
 /// `memset(3)`.
 ///
 /// # Safety
@@ -185,7 +188,8 @@ pub unsafe extern "C" fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8 {
         return d;
     }
     let b = c as u8;
-    let w = u64::from_ne_bytes([b; 8]);
+    // pas `[b; 8]` : sans optimisation, il est compilé en appel à `memset`, donc à soi-même
+    let w = b as u64 * BYTE_LANES;
     unsafe {
         if n <= 64 {
             if n >= 32 {
