@@ -1119,57 +1119,144 @@ fn a_slow_subscriber_is_closed_early_under_maxmemory() {
 /// parcours, ou attendent qu'il en règle d'autres, au lieu de recevoir `-OOM` ; jamais
 /// au-dessus du plafond (évincer dans des nœuds intacts les vidait dans les correctifs :
 /// 12,7 Mio au-dessus de 64 Mio) ; le dump est la vue T0.
-#[test]
-fn writes_keep_evicting_during_a_save() {
+///
+/// En release une save dure ~80 ms et la base au repos (cible de l'éviction de fond :
+/// limite − 2 %, dépassée d'une tranche) absorbe ~8 000 écritures avant la première
+/// éviction : une seule save n'exerçait presque rien. La marge est donc consommée juste
+/// avant chaque T0, et les saves se suivent jusqu'à `enough` écritures (une suffit en debug).
+fn save_under_eviction(name: &str, max_mb: u64, share: &str, enough: u64) {
+    use std::io::{Read, Write};
     #[allow(non_snake_case)]
     let PORT = common::free_port();
-    let dir = test_dir("save-evict");
+    const MAX_ROUNDS: usize = 16;
+    let dir = test_dir(name);
+    let max = format!("{max_mb}mb");
     let server = spawn(
         PORT,
         &dir,
-        &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random"), ("RADIXOX_SAVE_ZSTD", "0")],
+        &[
+            ("RADIXOX_MAXMEMORY", max.as_str()),
+            ("RADIXOX_MAXMEMORY_POLICY", "allkeys-random"),
+            ("RADIXOX_SAVE_ZSTD", "0"),
+            ("RADIXOX_SAVE_CPU_SHARE", share),
+        ],
     );
     let mut c = common::conn(PORT);
     let val = vec![b'v'; 200];
-    fill(&mut c, 400, |p, i| {
+    // ~2,5 fois les clés qui tiennent
+    fill(&mut c, 400 * max_mb as usize / 64, |p, i| {
         p.cmd("SET").arg(format!("k{i}")).arg(&val).ignore();
     });
-    let m = settle(&mut c);
-    let t0_keys: u64 = redis::cmd("DBSIZE").query(&mut c).unwrap();
-    assert!(num(&m, "evicted_keys") > 0, "base pleine avant la save");
-    let (oom0, ev0) = (num(&m, "oom_rejected_commands"), num(&m, "evicted_keys"));
-    let reply: String = redis::cmd("BGSAVE").query(&mut c).unwrap();
-    assert_eq!(reply, "Background saving started");
-    let mut during = 0;
-    for b in 0.. {
-        let mut p = redis::pipe();
-        for i in 0..1000 {
-            p.cmd("SET").arg(format!("n{}", b * 1000 + i)).arg(&val).ignore();
-        }
-        let _ = p.query::<()>(&mut c);
-        during += 1000;
-        if info(&mut c)["rdb_bgsave_in_progress"] == "0" {
+    assert!(num(&settle(&mut c), "evicted_keys") > 0, "base pleine avant la save");
+    // écritures et évictions pendant les saves, écritures qui ont consommé les marges
+    let (mut during, mut oom, mut evicted, mut slack) = (0, 0, 0, 0);
+    for round in 0..MAX_ROUNDS {
+        if during >= enough {
             break;
         }
-        assert!(b < 2000, "save trop longue");
+        // La marge laissée par l'éviction de fond est consommée : la base est à sa limite.
+        let ev = num(&info(&mut c), "evicted_keys");
+        for b in 0u64.. {
+            let mut p = redis::pipe();
+            for i in 0..100 {
+                p.cmd("SET").arg(format!("k{round}:{b}:{i}")).arg(&val).ignore();
+            }
+            p.query::<()>(&mut c).unwrap();
+            slack += 100;
+            if num(&info(&mut c), "evicted_keys") > ev {
+                break;
+            }
+            assert!(b < 400 * max_mb, "la base ne se remplit pas");
+        }
+        let m0 = info(&mut c);
+        // même fenêtre d'exécution : aucune éviction de fond entre le compte et T0
+        let (t0_keys, reply): (u64, String) = redis::pipe().cmd("DBSIZE").cmd("BGSAVE").query(&mut c).unwrap();
+        assert_eq!(reply, "Background saving started");
+        // Deux connexions écrivent à plein débit, leurs réponses jetées par un autre thread.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..2)
+            .map(|w| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+                    let mut r = s.try_clone().unwrap();
+                    let drain = std::thread::spawn(move || {
+                        let mut buf = vec![0u8; 1 << 16];
+                        while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
+                    });
+                    let val = "v".repeat(200);
+                    let mut i = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let mut chunk = String::new();
+                        for _ in 0..500 {
+                            let key = format!("n{round}:{w}:{i:08}");
+                            chunk.push_str(&format!("*3\r\n$3\r\nSET\r\n${}\r\n{key}\r\n$200\r\n{val}\r\n", key.len()));
+                            i += 1;
+                        }
+                        s.write_all(chunk.as_bytes()).unwrap();
+                    }
+                    s.shutdown(std::net::Shutdown::Write).unwrap();
+                    drain.join().unwrap();
+                })
+            })
+            .collect();
+        let end = Instant::now() + Duration::from_secs(60);
+        let m = loop {
+            let m = info(&mut c);
+            if m["rdb_bgsave_in_progress"] == "0" {
+                break m;
+            }
+            assert!(Instant::now() < end, "save trop longue");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(m["rdb_last_bgsave_status"], "ok");
+        let delta = |k: &str| num(&m, k) - num(&m0, k);
+        let (w, o, e) = (delta("total_commands_processed"), delta("oom_rejected_commands"), delta("evicted_keys"));
+        eprintln!("save {round} : {w} écritures, {e} évictions, {o} -OOM");
+        assert!(e > 0, "éviction pendant la save");
+        (during, oom, evicted) = (during + w, oom + o, evicted + e);
+        let file = std::fs::read(dir.join("dump.rxd")).unwrap();
+        let dump = oxidart::parse_dump(oxidart::check_footer(&file).expect("pied valide")).expect("dump lisible");
+        assert_eq!(dump.entries.len() as u64, t0_keys, "dump = vue T0");
+        let after = format!("n{round}:");
+        assert!(!dump.entries.iter().any(|e| e.key.starts_with(after.as_bytes())), "rien d'écrit après T0");
     }
-    let m = info(&mut c);
-    assert_eq!(m["rdb_last_bgsave_status"], "ok");
-    let (oom, evicted) = (num(&m, "oom_rejected_commands") - oom0, num(&m, "evicted_keys") - ev0);
-    assert!(evicted > 0, "éviction pendant la save");
+    assert!(during >= enough, "{during} écritures seulement pendant les saves : le test n'exerce rien");
+    assert!(evicted * 2 >= during, "{evicted} évictions pour {during} écritures : la base n'était pas pleine");
     // tampons de la save prêtés par la réserve du GC : rien n'est pris sur les données, une
     // clé évincée par clé écrite (mesuré 2026-12-17 : 0 à 2 -OOM sur 3 000 à 9 000, avant
     // le prêt 0 à 42 % et ~27 clés évincées par écriture)
     assert!(oom * 100 <= during, "{oom} -OOM sur {during} écritures pendant la save");
-    assert!(evicted <= 2 * during, "sur-éviction : {evicted} clés pour {during} écritures");
-    assert_eq!(num(&m, "maxmemory_cap_violations"), 0);
-    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mo", server.peak_anon());
-    let file = std::fs::read(dir.join("dump.rxd")).unwrap();
-    let dump = oxidart::parse_dump(oxidart::check_footer(&file).expect("pied valide")).expect("dump lisible");
-    assert_eq!(dump.entries.len() as u64, t0_keys, "dump = vue T0");
-    assert!(dump.entries.iter().all(|e| e.key.starts_with(b"k")), "rien d'écrit après T0");
+    // l'éviction de fond, elle, reconstitue à chaque save la marge consommée avant T0
+    assert!(evicted <= 2 * (during + slack), "sur-éviction : {evicted} clés pour {during} écritures et {slack} avant T0");
+    assert_eq!(num(&info(&mut c), "maxmemory_cap_violations"), 0);
+    let peak = server.peak_anon();
+    eprintln!("total : {during} écritures, {slack} avant T0, {evicted} évictions, {oom} -OOM, pic {} Kio", peak >> 10);
+    assert!(peak <= max_mb * MB, "pic {peak} o pour {max_mb} Mio");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writes_keep_evicting_during_a_save() {
+    save_under_eviction("save-evict", 64, "0.1", 30_000);
+}
+
+/// Save bridée : quand les écritures suivent, le parcours dure plus longtemps.
+#[test]
+fn writes_keep_evicting_during_a_throttled_save() {
+    save_under_eviction("save-evict-slow", 64, "0.02", 30_000);
+}
+
+/// Grosse base : la save dure sans bride (~300 Mio écrits par save).
+#[test]
+#[ignore = "stress : gros et long, à lancer à la main sur le binaire release"]
+fn writes_keep_evicting_during_a_big_save() {
+    save_under_eviction("save-evict-big", 512, "0.1", 100_000);
 }
 
 /// BGSAVE sur une base pleine pendant que les écritures évincent : la mémoire de la save
