@@ -462,8 +462,9 @@ struct Rotation {
 /// cœur), avec ce qu'il faut pour l'appliquer à son retour.
 #[derive(Debug)]
 enum FsWork {
-    /// Segment suivant créé, manifeste qui le cite ; `seg` : son fichier.
-    Rotate { manifest: Manifest, seg: usize },
+    /// Segment suivant `name` créé, manifeste qui le cite (`None` : pas cité, voir
+    /// [`AofWriter::uncited`]) ; `seg` : son fichier.
+    Rotate { name: String, manifest: Option<Manifest>, seg: usize },
     /// Manifeste qui cite la nouvelle base.
     Publish { manifest: Manifest, pos: JournalPos },
     /// Manifeste marqué (ou démarqué) `follow`.
@@ -494,7 +495,9 @@ pub struct AofWriter {
     pub written: u64,
     pub durable: u64,
     write_err: Option<String>,
-    fsync_err: Option<String>,
+    /// fsync en échec, et l'offset écrit à ce moment : ce que le noyau a pu perdre est
+    /// avant. Seule une base coupée à cet offset ou après l'efface.
+    fsync_err: Option<(String, u64)>,
     /// Après une erreur d'écriture : pas de nouvel essai avant.
     retry_at: Option<radixox_lib::sys::Instant>,
     base_size: u64,
@@ -503,6 +506,10 @@ pub struct AofWriter {
     rotation: Option<Rotation>,
     /// Base écrite par une réécriture finie : publiée dès la rotation finie.
     pending_base: Option<(String, JournalPos)>,
+    /// Segment courant créé après un fsync en échec sur le précédent : le manifeste ne le
+    /// cite pas avant la publication de la base (le précédent, abîmé, serait suivi d'un
+    /// autre : reprise refusée).
+    uncited: Option<String>,
     /// Suite de fichiers en vol (§8.6).
     in_fs: Option<FsWork>,
     /// Marque `follow` du manifeste à écrire.
@@ -565,6 +572,7 @@ impl AofWriter {
             cycle_bytes: 0,
             rotation: None,
             pending_base: None,
+            uncited: None,
             in_fs: None,
             follow_pending: None,
             trash: Vec::new(),
@@ -607,10 +615,13 @@ impl AofWriter {
             let seg = t.open(&path, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL, Mode::from_raw_mode(0o644));
             t.fallocate(seg, 0, PREALLOC);
             t.fsync(seg, false);
-            let mut manifest = self.manifest.clone();
-            manifest.incrs.push(name);
+            let manifest = self.fsync_err.is_none().then(|| {
+                let mut m = self.manifest.clone();
+                m.incrs.push(name.clone());
+                m
+            });
             let FdRef::Opened(seg) = seg else { unreachable!() };
-            FsWork::Rotate { manifest, seg }
+            FsWork::Rotate { name, manifest, seg }
         } else if let Some((base, pos)) = self.pending_base.take() {
             let Some(from) = file_index(&base) else { return None };
             let manifest = Manifest {
@@ -618,7 +629,7 @@ impl AofWriter {
                 base,
                 base_seq: pos.seq,
                 base_offset: pos.offset,
-                incrs: self.manifest.incrs.iter().filter(|n| file_index(n).is_some_and(|i| i >= from)).cloned().collect(),
+                incrs: self.manifest.incrs.iter().chain(&self.uncited).filter(|n| file_index(n).is_some_and(|i| i >= from)).cloned().collect(),
                 follow: self.manifest.follow,
             };
             FsWork::Publish { manifest, pos }
@@ -628,11 +639,16 @@ impl AofWriter {
             return None;
         };
         let manifest = match &work {
-            FsWork::Rotate { manifest, .. } | FsWork::Publish { manifest, .. } | FsWork::Follow { manifest } => manifest,
+            FsWork::Rotate { manifest, .. } => manifest.as_ref(),
+            FsWork::Publish { manifest, .. } | FsWork::Follow { manifest } => Some(manifest),
         };
-        self.tmp_seq += 1;
-        let tmp = format!("{MANIFEST}.{}.{}.tmp", self.generation, self.tmp_seq);
-        t.replace_file(&self.dir, &tmp, MANIFEST, manifest.render().into_bytes());
+        if let Some(manifest) = manifest {
+            self.tmp_seq += 1;
+            let tmp = format!("{MANIFEST}.{}.{}.tmp", self.generation, self.tmp_seq);
+            t.replace_file(&self.dir, &tmp, MANIFEST, manifest.render().into_bytes());
+        } else {
+            t.sync_dir(&self.dir);
+        }
         self.in_fs = Some(work);
         Some(t)
     }
@@ -642,9 +658,8 @@ impl AofWriter {
         let Some(work) = self.in_fs.take() else { return };
         let err = t.error();
         match work {
-            FsWork::Rotate { manifest, seg } => {
+            FsWork::Rotate { name, manifest, seg } => {
                 let Some(file) = err.is_none().then(|| t.take_file(seg)).flatten() else {
-                    let name = manifest.incrs.last().cloned().unwrap_or_default();
                     let e = err.map_or_else(|| "segment non ouvert".into(), |e| e.to_string());
                     // Nouvel essai après le délai d'erreur (la suite recommence
                     // par supprimer un segment à moitié créé).
@@ -654,7 +669,10 @@ impl AofWriter {
                 self.file = file;
                 self.file_end = 0;
                 self.reserved = PREALLOC;
-                self.manifest = manifest;
+                match manifest {
+                    Some(m) => self.manifest = m,
+                    None => self.uncited = Some(name),
+                }
                 let rot = self.rotation.take().expect("rotation en cours");
                 debug_assert_eq!(self.written, rot.boundary);
             }
@@ -671,9 +689,11 @@ impl AofWriter {
                     Ok(paths) => self.trash.extend(paths),
                     Err(e) => rx_eprintln!("[aof] liste des anciens fichiers : {e}"),
                 }
+                self.uncited = None;
                 // Tout ce qui précède la base est dans un fichier neuf, fsyncé : un
-                // fsync raté plus tôt ne compte plus que pour les blocs d'après.
-                if self.fsync_err.take().is_some() {
+                // fsync raté ne compte plus, sauf s'il couvrait des blocs d'après.
+                self.durable = self.durable.max(pos.offset);
+                if self.fsync_err.take_if(|(_, upto)| *upto <= pos.offset).is_some() {
                     rx_eprintln!("[aof] nouvelle base publiée : écritures de nouveau acceptées");
                 }
                 rx_eprintln!("[aof] réécriture publiée : {base} (seq {}), {} segment(s)", pos.seq, self.manifest.incrs.len());
@@ -709,10 +729,17 @@ impl AofWriter {
         }
         if let Some(rot) = &mut self.rotation
             && !rot.sync_sent
+            && !rot.synced
             && self.written == rot.boundary
             && !self.in_flight
             && self.syncing.is_none()
         {
+            if self.fsync_err.is_some() {
+                // Un fsync en échec ne se réessaie pas : le suivant réussirait sans que les
+                // données soient sur le disque. Le segment suivant est créé sans être cité.
+                rot.synced = true;
+                return None;
+            }
             rot.sync_sent = true;
             self.syncing = Some(self.written);
             return Some(AofOp::Sync { fd: self.fd() });
@@ -881,9 +908,9 @@ impl AofWriter {
                 radixox_lib::sys::exit(1);
             }
             rx_eprintln!("[aof] fsync en échec : {e} ; écritures refusées jusqu'à la prochaine réécriture réussie");
-            self.fsync_err = Some(format!("fsync : {e}"));
+            self.fsync_err = Some((format!("fsync : {e}"), self.written));
             if let Some(rot) = &mut self.rotation {
-                // La rotation réessaiera son fsync au prochain tour.
+                // La rotation continue sans fsync (`next_op`).
                 rot.sync_sent = false;
             }
             return;
@@ -961,7 +988,7 @@ impl AofWriter {
 
     /// Erreur qui refuse les écritures des clients (§7.7).
     pub fn error(&self) -> Option<&str> {
-        self.write_err.as_deref().or(self.fsync_err.as_deref())
+        self.write_err.as_deref().or(self.fsync_err.as_ref().map(|(e, _)| e.as_str()))
     }
 
     /// Champs `aof_*` de la section `# Persistence`.
@@ -1003,7 +1030,9 @@ impl AofWriter {
         if let Some(boundary) = self.rotation.as_ref().map(|r| r.boundary) {
             stream.take_closed(&mut self.writing, usize::MAX, boundary - self.written);
             self.write_rest_sync()?;
-            self.sync_now()?;
+            if self.fsync_err.is_none() {
+                self.sync_now()?;
+            }
             self.rotation.as_mut().unwrap().synced = true;
             // Pas de délai d'erreur à l'arrêt : la rotation part tout de suite,
             // puis la publication d'une base déjà écrite, s'il y en a une.
@@ -1019,6 +1048,9 @@ impl AofWriter {
         }
         stream.take_closed(&mut self.writing, usize::MAX, u64::MAX);
         self.write_rest_sync()?;
+        if let Some((e, _)) = &self.fsync_err {
+            return Err(Error::msg(e.clone()));
+        }
         self.sync_now()
     }
 

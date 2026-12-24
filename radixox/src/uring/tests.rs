@@ -75,6 +75,8 @@ struct Fake {
     /// fsync de l'AOF retenus (disque lent à commiter).
     sync_stalled: bool,
     sync_held: Vec<Op>,
+    /// Le prochain fsync de l'AOF échoue (EIO), une fois : comme le noyau, le suivant réussit.
+    sync_fails: bool,
     /// Une écriture liée vient d'être retenue : son fsync la suit.
     link_held: bool,
     /// L'écriture liée précédente est restée partielle : son fsync est annulé.
@@ -112,6 +114,7 @@ impl Fake {
             journal_held: Vec::new(),
             sync_stalled: false,
             sync_held: Vec::new(),
+            sync_fails: false,
             link_held: false,
             cancel_sync: false,
             writes_during_sync: 0,
@@ -233,6 +236,9 @@ impl Fake {
                     let res = kpwrite(fd, &buf[..n], off);
                     self.cancel_sync = link && (res as usize) < buf.len();
                     self.completions.push(Completion::JournalWrite { res: res as i32, writer });
+                }
+                Op::JournalSync { writer, .. } if std::mem::take(&mut self.sync_fails) => {
+                    self.completions.push(Completion::JournalSync { res: -rustix::io::Errno::IO.raw_os_error(), writer });
                 }
                 Op::JournalSync { fd, writer } => {
                     let res = kfdatasync(fd);
@@ -2111,6 +2117,114 @@ fn rewrite_with_slow_file_operations_keeps_serving() {
     assert!(!dir.join("base.1.rxdb").exists() && !dir.join("journal.1.rxj").exists());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "manifeste, base, segment");
     let (got, _) = recover_state(&dir, f.core.art.now, false).unwrap();
+    assert_eq!(got, state(&mut f.core.art));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Avance d'une seconde : le fsync `everysec` part.
+fn one_second(f: &mut Fake) {
+    f.clock += Duration::from_secs(1);
+    f.core.set_now(f.clock);
+    f.core.fire_timers();
+    f.settle();
+}
+
+/// Un fsync en échec ne se réessaie pas, même par la rotation : le segment abîmé reste le
+/// dernier cité jusqu'à la nouvelle base. Une coupure avant la publication redémarre sur
+/// ce qui était durable (avant : « bloc invalide au milieu du journal », refus).
+#[test]
+fn rewrite_after_a_failed_fsync_never_buries_the_damaged_segment() {
+    let dir = test_dir("aof-eio-rotate");
+    let mut f = fake_with_aof(&dir, Config { max_conn: 8, reserved: 0, ..Config::default() });
+    f.wall = Some(1_000);
+    let c = f.connect();
+    f.send(c, b"SET a 1\r\n");
+    f.settle();
+    one_second(&mut f);
+    let good = f.core.aof().unwrap().durable;
+    f.sync_fails = true;
+    f.send(c, b"SET b 2\r\n");
+    f.settle();
+    one_second(&mut f);
+    assert!(f.core.aof().unwrap().error().is_some());
+    f.take(c);
+    // La base ne finit pas : ses fichiers attendent, seule la rotation avance.
+    f.send(c, b"BGREWRITEAOF\r\n");
+    while !dir.join("journal.2.rxj").exists() || f.core.fs_pending() {
+        f.step();
+        if manifest_of(&dir).base != "base.1.rxdb" {
+            break;
+        }
+        // Coupure ici : le bloc du fsync raté n'a pas atteint le disque.
+        let cut = test_dir("aof-eio-rotate-cut");
+        std::fs::create_dir_all(&cut).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let e = e.unwrap();
+            std::fs::copy(e.path(), cut.join(e.file_name())).unwrap();
+        }
+        let seg = std::fs::OpenOptions::new().write(true).open(cut.join("journal.1.rxj")).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&seg, &[0xAA; 8], good + 44).unwrap();
+        let (got, _) = recover_state(&cut, 1_000, true).unwrap();
+        assert_eq!(got, ["a str 1 KeyWithoutTtl"]);
+        let _ = std::fs::remove_dir_all(&cut);
+    }
+    while f.core.bgsave_running() || f.core.aof().unwrap().rewriting() || f.core.fs_pending() {
+        f.step();
+    }
+    // Publiée : base neuve, segment suivant cité, écritures de nouveau acceptées.
+    f.take(c);
+    f.send(c, b"SET d 4\r\n");
+    f.settle();
+    assert_eq!(f.take(c), "+OK\r\n");
+    let m = manifest_of(&dir);
+    assert_eq!((m.base.as_str(), m.incrs.as_slice()), ("base.2.rxdb", &["journal.2.rxj".to_string()][..]));
+    let (got, _) = recover_state(&dir, 1_000, false).unwrap();
+    assert_eq!(got, state(&mut f.core.art));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Le fsync en échec couvrait le segment d'après la coupure : la base publiée ne contient
+/// pas ces blocs, elle n'efface pas l'erreur (avant : écritures acceptées à la suite d'un
+/// trou, perdues à la coupure).
+#[test]
+fn a_base_only_clears_fsync_errors_it_covers() {
+    let dir = test_dir("aof-eio-next");
+    let mut f = fake_with_aof(&dir, Config { max_conn: 8, reserved: 0, ..Config::default() });
+    f.wall = Some(1_000);
+    let c = f.connect();
+    f.send(c, b"SET a 1\r\n");
+    f.settle();
+    f.send(c, b"BGREWRITEAOF\r\nSET b 2\r\n");
+    // Rotation finie, base pas encore publiée : son renommage est retenu.
+    while !manifest_of(&dir).incrs.contains(&"journal.2.rxj".to_string()) || f.core.aof_pending() > 0 {
+        f.step();
+    }
+    assert_eq!(manifest_of(&dir).base, "base.1.rxdb", "base publiée trop tôt");
+    f.fs_stalled = true;
+    f.settle();
+    f.sync_fails = true;
+    one_second(&mut f);
+    assert!(f.core.aof().unwrap().error().is_some());
+    f.fs_stalled = false;
+    while f.core.bgsave_running() || f.core.aof().unwrap().rewriting() || f.core.fs_pending() {
+        f.step();
+    }
+    assert_eq!(manifest_of(&dir).base, "base.2.rxdb");
+    f.take(c);
+    f.send(c, b"SET d 4\r\n");
+    f.settle();
+    assert!(f.take(c).starts_with("-MISCONF"), "écriture acceptée après un trou");
+    // Une réécriture de plus couvre tout.
+    f.send(c, b"BGREWRITEAOF\r\n");
+    f.settle();
+    while f.core.bgsave_running() || f.core.aof().unwrap().rewriting() || f.core.fs_pending() {
+        f.step();
+    }
+    f.take(c);
+    f.send(c, b"SET d 4\r\n");
+    f.settle();
+    assert_eq!(f.take(c), "+OK\r\n");
+    let (got, _) = recover_state(&dir, 1_000, false).unwrap();
     assert_eq!(got, state(&mut f.core.art));
     let _ = std::fs::remove_dir_all(&dir);
 }
