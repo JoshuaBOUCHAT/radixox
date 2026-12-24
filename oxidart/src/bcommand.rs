@@ -96,6 +96,9 @@ impl OxidArt {
         let b = bitset::get(idx);
         Ok(match range {
             None => b.count(),
+            // Redis : deux bornes négatives à l'envers sont vides, même toutes deux avant le
+            // début (que `span` ramènerait à la première unité) ; BITPOS, lui, les ramène
+            Some((s, e, _)) if s < 0 && e < 0 && s > e => 0,
             Some((s, e, unit)) => bit_span(b, s, e, unit).map_or(0, |(a, z)| b.count_in(a, z + 1)),
         })
     }

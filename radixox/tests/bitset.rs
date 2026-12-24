@@ -206,3 +206,14 @@ fn bitop_like_redis() {
         assert!(e.contains(msg), "{args:?} : {e}");
     }
 }
+
+/// Bornes négatives à l'envers, toutes deux avant le début : rien (Redis).
+#[test]
+fn bitcount_reversed_negative_range_is_empty() {
+    let mut c = server();
+    let _: i64 = q(&mut c, &["SETBIT", "bc:rev", "0", "1"]);
+    let _: i64 = q(&mut c, &["SETBIT", "bc:rev", "9", "1"]);
+    assert_eq!(q::<i64>(&mut c, &["BITCOUNT", "bc:rev", "-5", "-10"]), 0);
+    assert_eq!(q::<i64>(&mut c, &["BITCOUNT", "bc:rev", "-5", "-10", "BIT"]), 0);
+    assert_eq!(q::<i64>(&mut c, &["BITCOUNT", "bc:rev", "-10", "-5"]), 1);
+}
