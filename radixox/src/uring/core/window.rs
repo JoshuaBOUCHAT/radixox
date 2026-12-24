@@ -644,7 +644,9 @@ impl Exec<'_> {
         while let Some(slot) = drain.peek().map(|it| it.slot) {
             let hinted = amac.enter(self.art, k, self.cfg.amac);
             let Some(Item { cmd, raw, end, .. }) = drain.next() else { unreachable!() };
-            if !out.parked(slot) {
+            // Arrêtée par une frame d'avant (parquée, ou une écriture qui attend le disque ou
+            // la mémoire) : la suite de la connexion sera relue au réveil, séries comprises.
+            if !out.parked(slot) && !out.aof_stopped(slot) {
                 let at = At { slot, raw, end };
                 if hinted && self.watched_producer(&cmd) {
                     // Un bloqué s'est inscrit sur sa clé plus tôt dans la fenêtre, après le
@@ -656,7 +658,7 @@ impl Exec<'_> {
                     self.exec_normal(at, cmd, gate, out);
                 } else if hinted {
                     self.exec_hinted(at, cmd, &amac, k, gate, out);
-                } else if !out.aof_stopped(slot) {
+                } else {
                     self.exec_normal(at, cmd, gate, out);
                 }
             }
@@ -689,8 +691,7 @@ impl Exec<'_> {
     fn exec_hinted(&mut self, at: At<'_>, cmd: Cmd<'_>, amac: &Amac<'_>, k: usize, gate: &Gate, out: &mut Outcome) {
         let At { slot, raw, end } = at;
         amac.prefetch_ahead(self.art, k, self.cfg.amac_pf);
-        // ni plafond du flux ni réplica : aucun écrivain arrêté
-        debug_assert!(out.aof_stops.is_empty());
+        debug_assert!(!out.aof_stopped(slot));
         let o = &mut self.outs[slot as usize];
         let weight = cmd.write_weight();
         if weight > 0 {
