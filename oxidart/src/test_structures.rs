@@ -415,7 +415,7 @@ fn set_spop_invalid_count_errors() {
     let mut art = OxidArt::new();
     art.cmd_sadd(b"s", &bv(&["a"]), None).unwrap();
     assert!(art.cmd_spop(b"s", Some(b"notanumber")).is_err());
-    assert!(art.cmd_spop(b"s", Some(b"0")).is_err());
+    assert_eq!(art.cmd_scard(b"s").unwrap(), 1);
 }
 
 // ──────────────────────────────────────────────────── key isolation ─────────

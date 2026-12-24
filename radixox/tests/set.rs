@@ -216,3 +216,16 @@ fn wrongtype_scard_on_zset() {
     let err = c.scard::<_, i64>(k).unwrap_err();
     common::assert_wrongtype(&err);
 }
+
+/// Avec `count`, SPOP répond toujours un tableau, même pour 0 ou 1 élément.
+#[test]
+fn spop_with_count_always_replies_an_array() {
+    let mut c = server();
+    redis::cmd("SADD").arg("spop:arr").arg("a").arg("b").exec(&mut c).unwrap();
+    let mut spop = |key: &str, n: i64| redis::cmd("SPOP").arg(key).arg(n).query::<redis::Value>(&mut c).unwrap();
+    assert_eq!(spop("spop:arr", 0), redis::Value::Array(vec![]));
+    assert_eq!(spop("spop:missing", 0), redis::Value::Array(vec![]));
+    assert_eq!(spop("spop:missing", 1), redis::Value::Array(vec![]));
+    assert!(matches!(spop("spop:arr", 1), redis::Value::Array(v) if v.len() == 1));
+    assert_eq!(redis::cmd("SCARD").arg("spop:arr").query::<i64>(&mut c).unwrap(), 1);
+}

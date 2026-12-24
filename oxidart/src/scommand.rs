@@ -179,33 +179,27 @@ impl OxidArt {
     ///
     /// `count` parameter:
     /// - `None` => pop 1 element (returns Single)
-    /// - `Some(bytes)` => parse as u32, pop that many elements (returns Multiple if count > 1)
+    /// - `Some(bytes)` => parse as u32, pop that many elements (always Multiple, comme Redis :
+    ///   la forme de la réponse suit la présence de `count`, pas sa valeur ; 0 : vide)
     ///
-    /// Returns error if count is not a valid positive u32.
+    /// Returns error if count is not a valid u32.
     pub fn cmd_spop(&mut self, key: &[u8], count: Option<&[u8]>) -> Result<SPOPResult, TypeError> {
-        let count = match count {
-            Some(bytes) => match parse_u32(bytes) {
-                Some(n) if n > 0 => n,
-                _ => return Err(TypeError::NotAInt),
-            },
-            None => 1,
-        };
+        let count = count.map(|b| parse_u32(b).ok_or(TypeError::NotAInt)).transpose()?;
 
         let Some(mut set) = self.set_mut(key).map_err(|_| TypeError::ValueNotSet)? else {
-            return Ok(if count == 1 {
-                SPOPResult::Single(None)
-            } else {
-                SPOPResult::Multiple(Vec::new())
+            return Ok(match count {
+                None => SPOPResult::Single(None),
+                Some(_) => SPOPResult::Multiple(Vec::new()),
             });
         };
-        if count == 1 {
+        let Some(count) = count else {
             // un élément, sans `Vec` (un `Vec` d'un élément créait et détruisait un slab)
             let v = set.pop(radixox_lib::rng::u64());
             if set.len() == 0 {
                 self.del(key);
             }
             return Ok(SPOPResult::Single(v));
-        }
+        };
         let popped: Vec<SharedByte> = (0..count).map_while(|_| set.pop(radixox_lib::rng::u64())).collect();
         if set.len() == 0 {
             self.del(key);
