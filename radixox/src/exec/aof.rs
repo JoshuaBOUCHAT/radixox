@@ -247,6 +247,18 @@ pub fn replay_segment(art: &mut OxidArt, path: &str, cur: &mut Cursor) -> error:
     }
 }
 
+/// Le segment sera relu du disque, pas du cache de pages. Après une écriture en échec
+/// (EIO), le noyau garde en cache des pages propres que le disque n'a pas : le processus
+/// arrêté par `always` les relirait, y ajouterait des blocs accusés, et une coupure
+/// perdrait tout ce qui suit le trou. Ce qui n'est pas encore écrit (`kill -9`) l'est
+/// d'abord.
+fn settle_on_disk(path: &str) -> error::Result<()> {
+    let f = fs::open_read(path)?;
+    rustix::fs::fdatasync(&f).map_err(|e| Error::from(e).ctx(path))?;
+    fs::forget_cache(&f, 0, 0);
+    Ok(())
+}
+
 // ── Reprise (§9) ────────────────────────────────────────────────────────────
 
 /// État repris : de quoi continuer le flux.
@@ -296,6 +308,7 @@ pub fn recover(art: &mut OxidArt, dir: &str, load_truncated: bool) -> error::Res
         let last = i + 1 == m.incrs.len();
         let path = fs::join(dir, name);
         let start_offset = cur.offset;
+        settle_on_disk(&path)?;
         let (end, how, blocks) = replay_segment(art, &path, &mut cur)?;
         match how {
             SegEnd::Clean => {}
