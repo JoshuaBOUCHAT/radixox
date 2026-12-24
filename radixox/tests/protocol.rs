@@ -84,3 +84,11 @@ fn decrby_min_is_refused() {
     let req = b"SET hostile:n 0\r\nDECRBY hostile:n -9223372036854775808\r\nDECRBY hostile:absent -9223372036854775808\r\nGET hostile:n\r\n";
     assert_eq!(reply(req, r.len()), r);
 }
+
+/// Échéance près de `i64::MAX` ms : arrondie à la seconde au-dessus, elle ressortait négative.
+#[test]
+fn far_expiry_stays_positive() {
+    let r = "+OK\r\n:1\r\n:9223372036854775807\r\n";
+    let req = b"SET hostile:far x\r\nPEXPIREAT hostile:far 9223372036854775807\r\nPEXPIRETIME hostile:far\r\n";
+    assert_eq!(reply(req, r.len()), r);
+}
