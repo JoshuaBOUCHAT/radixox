@@ -621,6 +621,11 @@ impl OxidArt {
 }
 
 /// Entrée d'une opération d'ensemble : ZSet, Set (score 1, comme Redis) ou clé absente.
+/// Par membre d'un `Z*STORE`, hors ses octets : résultat trié (24 o) et table des membres vus
+/// (~50 o) le temps de l'opération, puis B+tree, index et poignée de la destination. Mesuré :
+/// 198 o par membre (120 000 membres de 106 o).
+const ZSTORE_MEMBER_COST: u64 = 224;
+
 enum ZInput {
     ZSet(u32),
     SetTree(u32, u32),
@@ -852,6 +857,26 @@ impl OxidArt {
         // 0) ; membres uniques : tri instable
         out.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal).then_with(|| a.1.cmp(b.1)));
         Ok(f(&out))
+    }
+
+    /// Octets que `cmd_zsetop_store` peut allouer, au plus à peu près (admission
+    /// `maxmemory`) : [`ZSTORE_MEMBER_COST`] par membre possible, plus les membres eux-mêmes
+    /// (une fois, et 1/8 d'arrondi). Parcourt les entrées, comme l'opération.
+    pub fn zsetop_store_cost(&mut self, op: ZOp, keys: &[&[u8]]) -> u64 {
+        let Ok(ins) = self.zop_inputs(keys) else { return 0 }; // WRONGTYPE
+        let (mut n, mut bytes) = (0u64, 0u64);
+        let mut add = |z: &ZInput| {
+            z.for_each(|m, _| {
+                n += 1;
+                bytes += m.len() as u64;
+            })
+        };
+        match op {
+            ZOp::Union => ins.iter().for_each(&mut add),
+            ZOp::Inter => ins.iter().min_by_key(|z| z.len()).into_iter().for_each(&mut add),
+            ZOp::Diff => ins.first().into_iter().for_each(&mut add),
+        }
+        n * ZSTORE_MEMBER_COST + bytes + bytes / 8
     }
 
     /// [`Self::zsetop_with`] en `(score, membre)` possédés.

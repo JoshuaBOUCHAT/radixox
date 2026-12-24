@@ -4800,7 +4800,7 @@ fn evict_round(
 /// Borne haute de ce qu'une écriture peut ajouter (MEMORY_ARCH.md §10.5) : deux fois sa
 /// frame (valeurs, clés, en-têtes, chemins) plus 512 o par élément écrit (un à deux nœuds
 /// de 128 o, ou un nœud valart). Ce que la commande calcule depuis les données s'ajoute à
-/// part ([`zset_store_cost`]).
+/// part ([`growth_cost`]).
 /// Budget d'entrée (et de sortie) dérivé de `maxmemory` : 1/32, entre 2 et 64 Mio. Il
 /// est retiré de la place des données même vide ; à 1/10, 64 Mio en perdaient 13
 /// (MEMORY_ARCH.md §10.6).
@@ -4828,12 +4828,22 @@ fn write_cost(cmd: &Cmd<'_>, raw: usize) -> u64 {
     2 * raw as u64 + 512 * cmd.write_weight().max(1)
 }
 
-/// `ZUNIONSTORE` / `ZINTERSTORE` / `ZDIFFSTORE` : la destination est bornée par la somme des
-/// cardinalités des sources, à 128 o par membre (estimation : la taille des membres n'est
-/// pas lue).
-fn zset_store_cost(art: &mut OxidArt, cmd: &Cmd<'_>) -> u64 {
+/// Ce qu'une écriture peut allouer au-delà de sa frame, d'après les données qu'elle lit :
+/// valeur entière recopiée (APPEND, SETRANGE, l'offset compris), forme d'un bitset, résultat
+/// d'un `BITOP` ou d'un `Z*STORE`. Sans lui, une frame de 40 octets passait l'admission et
+/// allouait 200 Mio sous `maxmemory 64mb`.
+fn growth_cost(art: &mut OxidArt, cmd: &Cmd<'_>) -> u64 {
+    let mut len = |k: &[u8]| art.get_str_exp(k).ok().flatten().map_or(0, |(s, _)| s.len() as u64);
     match cmd {
-        Cmd::ZSetOp { dest: Some(_), keys, .. } => keys.iter().map(|k| art.cmd_zcard(k).unwrap_or(0) as u64 * 128).sum(),
+        Cmd::Append { key, .. } => len(key),
+        Cmd::SetRange { key, off, val } if !val.is_empty() => {
+            // hors bornes : refusée sans rien allouer
+            let end = u64::try_from(*off).map_or(0, |o| o.saturating_add(val.len() as u64));
+            if end > radixox_lib::cmd::MAX_BULK_LEN as u64 { 0 } else { len(key).max(end) }
+        }
+        Cmd::SetBit { key, off, on: true } => art.setbit_cost(key, *off),
+        Cmd::BitOp { op, keys, .. } => art.bitop_cost(crate::exec::bitset::op_of(*op), keys),
+        Cmd::ZSetOp { op, dest: Some(_), keys, .. } => art.zsetop_store_cost(*op, keys),
         _ => 0,
     }
 }

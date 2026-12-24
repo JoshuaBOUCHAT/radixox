@@ -238,10 +238,11 @@ pub fn cmd_append(art: &mut OxidArt, key: &[u8], val: SharedByte) -> Frame {
             if val.is_empty() {
                 return Frame::Integer(n as i64);
             }
-            let mut v = Vec::with_capacity(n);
-            v.extend_from_slice(&old);
-            v.extend_from_slice(&val);
-            art.set_at(key, Value::String(SharedByte::from_slice(v)), exp);
+            let v = SharedByte::build(n, |v| {
+                v[..old.len()].copy_from_slice(&old);
+                v[old.len()..].copy_from_slice(&val);
+            });
+            art.set_at(key, Value::String(v), exp);
             Frame::Integer(n as i64)
         }
     }
@@ -294,11 +295,11 @@ pub fn cmd_setrange(art: &mut OxidArt, key: &[u8], off: i64, val: SharedByte) ->
     }
     let off = off as usize;
     let n = old.len().max(off + val.len());
-    let mut v = Vec::with_capacity(n);
-    v.extend_from_slice(&old);
-    v.resize(n, 0);
-    v[off..off + val.len()].copy_from_slice(&val);
-    art.set_at(key, Value::String(SharedByte::from_slice(v)), exp);
+    let v = SharedByte::build(n, |v| {
+        v[..old.len()].copy_from_slice(&old);
+        v[off..off + val.len()].copy_from_slice(&val);
+    });
+    art.set_at(key, Value::String(v), exp);
     Frame::Integer(n as i64)
 }
 

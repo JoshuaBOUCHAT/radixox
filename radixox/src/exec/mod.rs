@@ -10,7 +10,7 @@ pub mod aof;
 pub mod auth;
 pub mod autosave;
 pub mod bgsave;
-mod bitset;
+pub(crate) mod bitset;
 mod float;
 pub mod fs_task;
 pub mod client;

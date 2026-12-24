@@ -207,6 +207,8 @@ pub struct ConnOut {
     /// Écriture en attente du GC sous `maxmemory` depuis cet instant (parquée comme un
     /// écrivain AOF) : `-OOM` passé `MEM_WAIT_MAX` (MEMORY_ARCH.md §10.6).
     pub mem_wait_since: Option<Instant>,
+    /// Part du coût de l'écriture en attente lue dans les données (`growth_cost`).
+    pub mem_wait_growth: u64,
     /// `WAIT` : parquée jusqu'à ce que assez de réplicas aient acquitté sa
     /// dernière écriture (DURABILITY_DESIGN.md §10.6), comme `aof_wait`.
     pub repl_wait: bool,
@@ -262,6 +264,7 @@ impl ConnOut {
             job_pending: false,
             aof_wait: false,
             mem_wait_since: None,
+            mem_wait_growth: 0,
             repl_wait: false,
             block_wait: None,
             write_mark: 0,

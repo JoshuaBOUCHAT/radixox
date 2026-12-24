@@ -32,7 +32,7 @@ use super::super::bufs::BufPool;
 use super::super::conn::{ConnIn, ConnOut, Slots};
 use super::{
     After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round,
-    journal_finish, misconf, produced_key, run_cmd, stops_window, write_cost, zset_store_cost,
+    journal_finish, misconf, produced_key, run_cmd, stops_window, write_cost, growth_cost,
 };
 #[cfg(radixox_gc_debug)]
 use super::GC_DEBUG_RAW;
@@ -742,6 +742,22 @@ impl Exec<'_> {
         if weight > 0 && self.outs[slot as usize].client.authed && !self.admit_write(&at, &cmd, weight, gate, out) {
             return;
         }
+        if self.keeps_too_much(&at, &cmd) {
+            match self.admit_memory(&cmd, at.raw.len(), slot, gate) {
+                Admit::Yes => {}
+                Admit::Wait => {
+                    radixox_lib::pool::gc_press();
+                    out.aof_stops.push((slot, at.start()));
+                    out.mem_wait = true;
+                    return;
+                }
+                Admit::No => {
+                    self.reply(slot, &Frame::Error(crate::exec::maxmem::OOM.into()), out);
+                    *self.oom_rejected += 1;
+                    return;
+                }
+            }
+        }
         let At { raw, end, .. } = at;
         #[cfg(radixox_gc_debug)]
         {
@@ -860,6 +876,18 @@ impl Exec<'_> {
         true
     }
 
+    /// Sous `maxmemory`, noms gardés par la connexion (abonnements, clés attendues, nom du
+    /// client) à passer par l'admission : au-delà de [`FREE_KEPT_BYTES`] d'un coup ou de
+    /// [`FREE_SUBS`] abonnements. En dessous, toujours servis : un consommateur en `BLPOP`
+    /// est ce qui vide une base pleine.
+    fn keeps_too_much(&self, at: &At<'_>, cmd: &Cmd<'_>) -> bool {
+        self.mem.is_some()
+            && cmd.kept_names() > 0
+            && self.outs[at.slot as usize].client.authed
+            && (at.raw.len() > FREE_KEPT_BYTES
+                || matches!(cmd, Cmd::Subscribe(_) | Cmd::PSubscribe(_)) && self.outs[at.slot as usize].subs as usize >= FREE_SUBS)
+    }
+
     /// `maxmemory` : coût borné avant d'exécuter, refus sans exécution partielle. Évince
     /// une petite tranche si la politique le permet. `true` : l'écriture tient (son coût
     /// est admis).
@@ -873,7 +901,20 @@ impl Exec<'_> {
             Cmd::Set { val, .. } => val.pool_slot().map_or(0, |(_, s)| s),
             _ => 0,
         };
-        let cost = (write_cost(cmd, raw_len) + zset_store_cost(self.art, cmd)).saturating_sub(vslot as u64).max(WRITE_COST_MIN);
+        // Une écriture en attente repasse ici chaque milliseconde : son coût n'est pas recalculé
+        // (celui d'un `Z*STORE` parcourt ses sources).
+        let o = &mut self.outs[slot as usize];
+        let growth = match o.mem_wait_since {
+            Some(_) => o.mem_wait_growth,
+            None => growth_cost(self.art, cmd) + 512 * cmd.kept_names() as u64,
+        };
+        o.mem_wait_growth = growth;
+        let cost = (write_cost(cmd, raw_len) + growth).saturating_sub(vslot as u64).max(WRITE_COST_MIN);
+        // Ne tiendrait pas dans une base vide : refusée tout de suite, sans rien évincer.
+        if cost > mem.limit {
+            mem.wait_done(o.mem_wait_since.take());
+            return Admit::No;
+        }
         // Le nœud d'une nouvelle clé prend un slot libre du HiSlab s'il y en a (sans page de
         // plus) : cette part du coût est couverte par les slots libres, relus après chaque
         // tranche d'éviction (elle en libère). Sans ça, le nœud de chaque nouvelle clé
@@ -1073,6 +1114,10 @@ const EVICT_STALL_ROUNDS: u32 = 2;
 const EVICT_FIRST_KEYS: usize = 32;
 /// Nœuds visités par tranche.
 const EVICT_FIRST_SCAN: u32 = 64;
+/// Noms gardés par une connexion sans passer par l'admission (`Exec::keeps_too_much`) :
+/// octets d'une commande, abonnements en tout. Couverts par la réserve des connexions.
+const FREE_KEPT_BYTES: usize = 1024;
+const FREE_SUBS: usize = 16;
 /// Coût d'admission minimal d'une écriture (nœud, chemin de clé).
 const WRITE_COST_MIN: u64 = 128;
 /// Part du coût d'une écriture que couvre un slot de nœud libre : un nœud.

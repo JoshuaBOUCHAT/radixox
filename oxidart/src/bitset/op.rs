@@ -71,6 +71,22 @@ fn merge(op: BitOp, x: &[u32], y: &[u32], out: &mut Vec<u32>) {
     }
 }
 
+/// Tampons de travail de [`bitop`] : deux tranches de mots, trois listes d'offsets.
+const SCRATCH: u64 = 256 << 10;
+
+/// Octets que [`bitop`] peut allouer, au plus : les tranches du résultat (une `Vec` peut
+/// tenir le double de son contenu), puis le résultat, chacun dans la forme la moins chère.
+/// `srcs` : bits à 1 et étendue (bits) de chaque source.
+pub(crate) fn cost(op: BitOp, srcs: impl Iterator<Item = (u64, u64)>) -> u64 {
+    let (count, len) = srcs.fold((0, 0), |(c, l), (n, bits)| (c + n, bits.max(l)));
+    let form = match op {
+        // les bits à 0 passent à 1 : rien ne borne le compte que l'étendue
+        BitOp::Not => classic_cost(len),
+        _ => classic_cost(len).min(compact_cost(count)),
+    };
+    3 * form + SCRATCH
+}
+
 /// Combine les sources (`None` : clé absente, vide) sur `[0, len_bits)`. `None` : résultat
 /// vide. NOT : exactement une source.
 pub(crate) fn bitop(op: BitOp, srcs: &[Option<&Bitset>], len_bits: u64) -> Option<Bitset> {

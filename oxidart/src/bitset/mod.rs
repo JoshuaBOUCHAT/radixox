@@ -53,6 +53,17 @@ fn compact_cost(count: u64) -> u64 {
     (12 * count).max(64)
 }
 
+/// Octets par bit d'un arbre rempli par insertions croissantes, nœuds à moitié pleins : 22,6
+/// mesurés (16,8 au hasard, 12 construit d'un bloc).
+const GROWN_BYTES_PER_BIT: u64 = 24;
+
+/// Majorant de la forme compacte construite bit à bit (bascule), pour l'admission
+/// `maxmemory` ; [`compact_cost`] reste le coût qui choisit la forme.
+#[inline]
+fn grown_cost(count: u64) -> u64 {
+    (GROWN_BYTES_PER_BIT * count).max(64)
+}
+
 /// Octets de la forme classique couvrant `[0, bits)`.
 #[inline]
 fn classic_cost(bits: u64) -> u64 {
@@ -430,6 +441,33 @@ impl Bitset {
                 self.start(Form::Compact(BitsetId::create()), step);
             }
             _ => {}
+        }
+    }
+
+    /// Octets que `set(off)` peut allouer d'un coup : tableau agrandi (l'ancien vit pendant la
+    /// copie, `Vec` double) ou bascule vers l'autre forme.
+    pub(crate) fn set_cost(&self, off: u32) -> u64 {
+        let (count, hi) = (self.count + 1, self.hi.max(off as u64 + 1));
+        if let (Some(old), Form::Compact(_)) = (&self.old, &self.cur)
+            && !self.in_old(off as u64)
+        {
+            // bascule en cours : l'arbre finit de se remplir (au plus la part pas encore vue)
+            return grown_cost(count).min((old.ext() - self.c.min(old.ext())) * GROWN_BYTES_PER_BIT);
+        }
+        let form = if self.in_old(off as u64) { self.old.as_ref().unwrap() } else { &self.cur };
+        match form {
+            Form::Classic(w) => {
+                let need = (off as usize >> 6) + 1;
+                if self.old.is_none() && want_compact(count, hi.max(w.len() as u64 * 64)) {
+                    grown_cost(count)
+                } else if need > w.capacity() {
+                    need.max(2 * w.capacity()) as u64 * 8
+                } else {
+                    0
+                }
+            }
+            Form::Compact(_) if self.old.is_none() && want_classic(count, hi) => classic_cost(hi),
+            Form::Compact(_) => 0,
         }
     }
 
