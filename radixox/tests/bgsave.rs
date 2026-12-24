@@ -696,3 +696,62 @@ fn bgsave_keeps_containers_deleted_during_the_save() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+static PORT_SESSIONS: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// Sessions (Hash, Set, List avec TTL) écrites pendant le BGSAVE, expirées quand le serveur
+/// redémarre : il démarre, garde les clés vivantes et n'a plus les sessions. Les vidages de
+/// la save sont comptés : sans écriture devant le parcours, le test n'exerce rien.
+#[test]
+fn restart_after_sessions_written_during_the_save_expired() {
+    const N: usize = 3_000;
+    let dir = std::env::temp_dir().join(format!("radixox-bgsave-sessions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("redis://127.0.0.1:{}", *PORT_SESSIONS);
+    {
+        let _server = start_on(*PORT_SESSIONS, &dir);
+        let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
+        let mut pipe = redis::pipe();
+        for k in 0..N {
+            let (h, s, l) = (format!("h:{k:05}"), format!("s:{k:05}"), format!("l:{k:05}"));
+            let hs = pipe.cmd("HSET").arg(&h);
+            for i in 0..40 {
+                hs.arg(format!("f{i}")).arg(format!("v{i}"));
+            }
+            hs.ignore();
+            pipe.cmd("SADD").arg(&s).arg((0..40).map(|i| format!("m{i}")).collect::<Vec<_>>()).ignore();
+            pipe.cmd("RPUSH").arg(&l).arg((0..80).map(|i| format!("i{i}")).collect::<Vec<_>>()).ignore();
+            for key in [&h, &s, &l] {
+                pipe.cmd("EXPIRE").arg(key).arg(4).ignore();
+            }
+            pipe.cmd("SET").arg(format!("m:{k:05}")).arg(k).ignore();
+        }
+        pipe.query::<()>(&mut c).unwrap();
+        let mut pipe = redis::pipe();
+        pipe.cmd("BGSAVE").ignore();
+        // à rebours : loin devant le parcours
+        for k in (0..N).rev() {
+            pipe.cmd("SREM").arg(format!("s:{k:05}")).arg("m3").ignore();
+            pipe.cmd("LSET").arg(format!("l:{k:05}")).arg(3).arg("neuf").ignore();
+            pipe.cmd("HSET").arg(format!("h:{k:05}")).arg("f3").arg("neuf").ignore();
+        }
+        pipe.query::<()>(&mut c).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while info_field(&mut c, "rdb_bgsave_in_progress") != "0" {
+            assert!(Instant::now() < deadline, "save pas finie après 30 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let spilled: u64 = info_field(&mut c, "rdb_last_bgsave_cow_spilled").parse().unwrap();
+        eprintln!("{spilled} octets de correctifs");
+        assert!(spilled > 100_000, "trop peu d'écritures devant le parcours : {spilled} octets de correctifs");
+    }
+    std::thread::sleep(Duration::from_secs(6));
+    let _server = start_on(*PORT_SESSIONS, &dir);
+    let mut c = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
+    let size: usize = redis::cmd("DBSIZE").query(&mut c).unwrap();
+    assert_eq!(size, N, "clés sans TTL seulement");
+    let v: usize = redis::cmd("GET").arg("m:00042").query(&mut c).unwrap();
+    assert_eq!(v, 42);
+    let _ = std::fs::remove_dir_all(&dir);
+}
