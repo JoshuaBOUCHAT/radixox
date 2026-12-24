@@ -226,7 +226,7 @@ impl Default for Config {
             bufs: 64,
             buf_size: 32 << 10,
             recv_oneshot: false,
-            query_limit: 1 << 30,
+            query_limit: journal::MAX_FRAME,
             // Taille d'une tranche de tour : entre deux tranches, les réponses des
             // connexions qui ont fini partent (la boucle rappelle `run_batch`).
             batch_cmds: 2048,

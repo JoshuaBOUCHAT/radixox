@@ -329,8 +329,11 @@ pub const HEADER: usize = 40;
 /// grosse fait un bloc à elle seule (une frame reçue est bornée par
 /// `query_limit`, 1 Gio).
 pub const FILL: usize = 1 << 20;
-/// Plus grosse charge acceptée à la relecture.
-pub const MAX_PAYLOAD: usize = 1 << 30;
+/// Plus grosse charge acceptée à la relecture : un bloc presque plein, puis la plus grosse
+/// frame, dont `SMOVE` écrit deux fois la clé et le membre (`Uncond::SMove`).
+pub const MAX_PAYLOAD: usize = 2 * MAX_FRAME + 2 * FILL;
+/// Plus grosse frame reçue (`Config::query_limit`).
+pub const MAX_FRAME: usize = 1 << 30;
 
 pub const F_CONT: u16 = 1 << 0;
 pub const F_CUT: u16 = 1 << 1;
