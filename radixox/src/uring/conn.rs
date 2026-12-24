@@ -156,7 +156,7 @@ pub enum Mode {
 
 pub struct ConnOut {
     pub mode: Mode,
-    /// Neuve à chaque accept et à chaque parquage (compteur global du cœur, jamais 0 ;
+    /// Neuve à chaque accept (compteur global du cœur, jamais 0 ;
     /// 0 = case jamais ouverte) : marque les inscriptions des registres (§4.3).
     pub epoch: u32,
     /// Opérations noyau en vol qui désignent ce slot (§4.2).

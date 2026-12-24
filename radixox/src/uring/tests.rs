@@ -3331,3 +3331,30 @@ fn recv_cancelled_after_resume_is_rearmed() {
     assert_eq!(f.take(c), "+OK\r\n");
 }
 
+/// Une connexion suspendue par le budget d'entrée qui se parque de nouveau reste
+/// reconnue à la reprise.
+#[test]
+fn throttled_connection_that_parks_again_is_resumed() {
+    let mut f = Fake::new(Config { max_conn: 8, input_budget: 30_000, job_budget: 1, ..Config::default() });
+    let c = f.connect();
+    for i in 0..600 {
+        f.send(c, &cmd(&["SET", &format!("k{i}"), "v"]));
+    }
+    f.settle();
+    f.take(c);
+    f.send(c, &cmd(&["KEYS", "k*"]));
+    f.step();
+    f.step();
+    // parquée : tout ceci est recopié, au-delà du budget
+    let val = "x".repeat(25_000);
+    f.send(c, &cmd(&["SET", "big", &val]));
+    f.send(c, &cmd(&["KEYS", "k*"]));
+    f.settle();
+    advance(&mut f, 200);
+    f.take(c);
+    f.send(c, b"PING\r\n");
+    f.settle();
+    advance(&mut f, 200);
+    assert_eq!(f.take(c), "+PONG\r\n");
+}
+

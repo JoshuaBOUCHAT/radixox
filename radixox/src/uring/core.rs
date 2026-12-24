@@ -3809,10 +3809,11 @@ impl Core {
     /// recopiés dans `rx` (rien ne retient l'anneau pendant le parquage).
     fn park(&mut self, slot: Slot, job: ConnJob) {
         let s = slot as usize;
-        let epoch = self.next_epoch();
+        // L'époque reste celle de l'accept : une connexion a au plus un job, et les
+        // registres qui la gardent (`throttled`, SHUTDOWN) doivent la reconnaître après.
         let o = &mut self.outs[s];
         o.job_pending = true;
-        o.epoch = epoch;
+        let epoch = o.epoch;
         self.spans_to_rx(slot);
         self.conn_jobs.push_back((slot, epoch, job));
     }
