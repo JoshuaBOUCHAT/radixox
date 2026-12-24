@@ -2240,3 +2240,34 @@ fn expired_list_with_holes_does_not_leak_into_next_key() {
     assert_eq!(back.get(b"m"), Some(Value::from_str("vivante")));
     assert_eq!(back.get(b"l"), None);
 }
+
+/// Parcours suspendu au milieu d'un bitset pendant qu'un autre, supprimé, part de la pile
+/// des grosses valeurs : les écritures suivantes sur le premier restent vidées avant.
+#[test]
+fn bitset_walk_paused_while_another_leaves_the_stack() {
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    for i in 0..20_000u32 {
+        art.cmd_setbit(b"a", i * 10, true).unwrap();
+        art.cmd_setbit(b"b", i * 10, true).unwrap();
+    }
+    // `b` pas encore visité quand le parcours s'arrête dans `a`
+    for i in 0..200 {
+        art.set(sb(&format!("ab{i:03}")), Value::from_str("v"));
+    }
+    let expect = expected(&art);
+    let file = save_two_streams(&mut art, 100, 1 << 20, |a, n| match n {
+        2 => {
+            a.del(b"b");
+            assert_eq!(a.save_big_pending(), 1, "`b` dans la pile");
+        }
+        3 => {
+            // tranche loin devant le parcours de `a`
+            a.cmd_setbit(b"a", 199_990, false).unwrap();
+            a.cmd_setbit(b"a", 199_991, true).unwrap();
+        }
+        _ => {}
+    });
+    let back = reload_file(&file, 1_000);
+    assert!(expected(&back) == expect, "bitset postérieur à T0 dans le dump");
+}
