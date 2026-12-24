@@ -127,6 +127,25 @@ mod tests {
         );
     }
 
+    /// Seule l'écriture canonique d'un entier se compte (Redis) ; le reste n'est pas touché.
+    #[test]
+    fn only_canonical_integers_count() {
+        let mut tree = OxidArt::new();
+        for s in ["007", "+5", "-0", "-07", "00", "", "-", " 1", "9223372036854775808"] {
+            tree.set(SharedByte::from_str("k"), Value::String(SharedByte::from_str(s)));
+            assert_eq!(tree.incr(SharedByte::from_str("k")), Err(CounterError::NotAnInteger), "{s:?}");
+            assert_eq!(tree.get(b"k"), Some(Value::String(SharedByte::from_str(s))));
+            tree.cmd_hset(b"h", &[("f", s)], None).unwrap();
+            assert!(tree.cmd_hincrby(b"h", "f", 1).is_err(), "{s:?}");
+        }
+        for (s, n) in [("0", 0i64), ("-7", -7), ("10", 10), ("-9223372036854775808", i64::MIN), ("9223372036854775807", i64::MAX)] {
+            tree.set(SharedByte::from_str("k"), Value::String(SharedByte::from_str(s)));
+            assert_eq!(tree.incrby(SharedByte::from_str("k"), 0), Ok(n));
+            tree.cmd_hset(b"h", &[("f", s)], None).unwrap();
+            assert_eq!(tree.cmd_hincrby(b"h", "f", 0).ok(), Some(n));
+        }
+    }
+
     #[test]
     fn overflow() {
         let mut tree = OxidArt::new();

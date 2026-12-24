@@ -357,10 +357,7 @@ impl OxidArt {
         let field = field.as_ref();
         let mut h = self.hash_mut(key, None)?;
         let current = match h.get(field) {
-            Some(bytes) => {
-                let s = core::str::from_utf8(bytes).map_err(|_| TypeError::NotAInt)?;
-                s.parse::<i64>().map_err(|_| TypeError::NotAInt)?
-            }
+            Some(bytes) => crate::value::stored_int(bytes).ok_or(TypeError::NotAInt)?,
             None => 0,
         };
         let new_val = current.checked_add(increment).ok_or(TypeError::NotAInt)?;

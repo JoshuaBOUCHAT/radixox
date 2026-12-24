@@ -543,11 +543,7 @@ impl<'a> NodeValMut<'a> {
         let current = unsafe {
             match *self.tag {
                 Tag::Int => self.val.integer,
-                Tag::Bytes => {
-                    let s = core::str::from_utf8((*self.val.bytes).as_slice())
-                        .map_err(|_| IntError::NotAnInteger)?;
-                    s.parse::<i64>().map_err(|_| IntError::NotAnInteger)?
-                }
+                Tag::Bytes => stored_int((*self.val.bytes).as_slice()).ok_or(IntError::NotAnInteger)?,
                 _ => return Err(IntError::NotAnInteger),
             }
         };
@@ -559,6 +555,16 @@ impl<'a> NodeValMut<'a> {
         self.val.integer = new_val;
         Ok(new_val)
     }
+}
+
+/// Entier rangé en texte (INCR, HINCRBY), écrit comme Redis l'écrirait : `007`, `+5` et
+/// `-0` sont des chaînes, pas des entiers (les compter effacerait leur écriture).
+pub(crate) fn stored_int(b: &[u8]) -> Option<i64> {
+    let digits = b.strip_prefix(b"-").unwrap_or(b);
+    if b.len() > 1 && !matches!(digits.first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    core::str::from_utf8(b).ok()?.parse().ok()
 }
 
 // ─── NodeValRef ───────────────────────────────────────────────────────────────
@@ -659,10 +665,7 @@ impl Value {
     pub fn to_int(&self) -> Result<i64, IntError> {
         match self {
             Value::Int(n) => Ok(*n),
-            Value::String(b) => {
-                let s = core::str::from_utf8(b).map_err(|_| IntError::NotAnInteger)?;
-                s.parse::<i64>().map_err(|_| IntError::NotAnInteger)
-            }
+            Value::String(b) => stored_int(b).ok_or(IntError::NotAnInteger),
             _ => Err(IntError::NotAnInteger),
         }
     }
