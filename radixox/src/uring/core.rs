@@ -40,7 +40,7 @@ use crate::exec::{Executed, execute_into, resp_ok};
 use crate::tsc;
 
 use super::bufs::{Bid, BufPool};
-use super::conn::{COPY_MAX, ConnIn, ConnOut, IoVec, Mode, MsgHdr, Seg, Slots, Span};
+use super::conn::{COPY_MAX, ConnIn, ConnOut, IoVec, Mode, MsgHdr, RxBuf, Seg, Slots, Span};
 
 mod block;
 mod repl;
@@ -3156,7 +3156,7 @@ impl Core {
                     o.clear_segs();
                     i.spans = alloc::collections::VecDeque::new();
                     if i.rx.is_empty() {
-                        i.rx = Vec::new();
+                        i.rx = RxBuf::default();
                     }
                     released += 1;
                 }
@@ -3355,7 +3355,8 @@ impl Core {
         }
         // Morceau par morceau de 4 Ko au plus : une petite frame coupée ne
         // recopie que ce qu'il lui faut ; l'excédent du dernier morceau copié
-        // lui est rendu.
+        // lui est rendu. Une grosse frame double à chaque morceau : `frame_len`
+        // la reparcourt depuis le début, tous les 4 Ko ce serait quadratique.
         const PIECE: u32 = 4096;
         let mut freed: Window<Bid> = SmallVec::new();
         let mut last_piece = 0u32;
@@ -3390,7 +3391,7 @@ impl Core {
                     let Some(front) = i.spans.front_mut() else {
                         break;
                     };
-                    let take = front.len.min(PIECE);
+                    let take = front.len.min(PIECE.max(i.rx.len().min(u32::MAX as usize) as u32));
                     i.rx.extend_from_slice(bufs.slice(front.bid, front.off, take));
                     front.off += take;
                     front.len -= take;

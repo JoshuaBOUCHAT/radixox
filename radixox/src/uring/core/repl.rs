@@ -476,7 +476,7 @@ impl Core {
             res = Err("réponse illisible".into());
         }
         if self.outs[s].mode == Mode::Normal {
-            self.ins[s].rx = data[pos..].to_vec();
+            self.ins[s].rx.extend_from_slice(&data[pos..]);
         }
         if let Err(why) = res
             && let Some(i) = self.link_of(slot)

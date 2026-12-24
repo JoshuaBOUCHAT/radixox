@@ -134,3 +134,23 @@ fn blocking_pop_on_many_keys_answers() {
     let req = format!("*200002\r\n$5\r\nBLPOP\r\n{keys}$4\r\n0.01\r\n");
     assert_eq!(reply(req.as_bytes(), 5), "*-1\r\n");
 }
+
+/// Pipeline reçu derrière une commande parquée : consommé frame par frame depuis `rx`,
+/// dans l'ordre, sans décaler le reste à chaque frame.
+#[test]
+fn long_pipeline_behind_a_parked_command_keeps_its_order() {
+    const N: usize = 50_000;
+    let mut req = String::from("BLPOP parked:none 0.05\r\n");
+    let mut want = String::from("*-1\r\n");
+    for i in 0..N {
+        req += &format!("*2\r\n$4\r\nECHO\r\n$6\r\n{i:06}\r\n");
+        want += &format!("$6\r\n{i:06}\r\n");
+    }
+    let mut s = conn();
+    let mut w = s.try_clone().unwrap();
+    let t = std::thread::spawn(move || w.write_all(req.as_bytes()).unwrap());
+    let mut out = vec![0; want.len()];
+    s.read_exact(&mut out).unwrap();
+    t.join().unwrap();
+    assert!(out == want.as_bytes(), "réponses manquantes ou dans le désordre");
+}

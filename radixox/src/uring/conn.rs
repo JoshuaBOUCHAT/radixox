@@ -104,12 +104,68 @@ pub struct Span {
     pub len: u32,
 }
 
+/// Octets de `rx` : un `Vec` dont le début consommé n'est recopié par-dessus que lorsqu'il
+/// en fait au moins la moitié. Un pipeline reçu derrière une commande parquée attend ici et
+/// s'exécute frame par frame : décaler tout le reste à chaque frame serait quadratique.
+#[derive(Default)]
+pub struct RxBuf {
+    v: Vec<u8>,
+    /// `v[..off]` : déjà consommé.
+    off: usize,
+}
+
+impl core::ops::Deref for RxBuf {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.v[self.off..]
+    }
+}
+
+impl RxBuf {
+    pub fn extend_from_slice(&mut self, d: &[u8]) {
+        self.v.extend_from_slice(d);
+    }
+
+    /// Consomme les `n` premiers octets.
+    pub fn advance(&mut self, n: usize) {
+        self.off += n;
+        assert!(self.off <= self.v.len());
+        if self.off >= self.v.len() - self.off {
+            self.compact();
+        }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.v.truncate(self.off + len);
+    }
+
+    pub fn clear(&mut self) {
+        self.v.clear();
+        self.off = 0;
+    }
+
+    pub fn reserve_exact(&mut self, more: usize) {
+        self.compact();
+        self.v.reserve_exact(more);
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.v.capacity()
+    }
+
+    fn compact(&mut self) {
+        self.v.drain(..self.off);
+        self.off = 0;
+    }
+}
+
 #[derive(Default)]
 pub struct ConnIn {
     /// Morceaux en attente, dans l'ordre (un refcount de tampon par span).
     pub spans: VecDeque<Span>,
     /// Frame coupée entre deux morceaux, reconstituée ici (cas des frontières).
-    pub rx: Vec<u8>,
+    pub rx: RxBuf,
     /// `rx[..rx_ready]` est une frame complète prête à exécuter (0 : aucune).
     pub rx_ready: usize,
     /// `rx` a changé et peut contenir une frame complète : à réexaminer.
