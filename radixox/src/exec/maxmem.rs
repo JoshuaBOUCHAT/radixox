@@ -102,14 +102,30 @@ pub fn parse_size(s: &str) -> Option<u64> {
 }
 
 /// Motif de `CONFIG GET` : `*` et `?`, sans classes (comme les noms de paramètres).
+///
+/// Un seul retour en arrière (au dernier `*`), pas de récursion : `CONFIG GET ****…*z`
+/// bloquait le serveur, un choix par étoile et par lettre.
 pub fn glob(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|i| glob(rest, &name[i..])),
-        Some((&c, rest)) => name
-            .split_first()
-            .is_some_and(|(&n, tail)| (c == b'?' || c.eq_ignore_ascii_case(&n)) && glob(rest, tail)),
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, n));
+            }
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&name[n]) => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((after, from)) = star else { return false };
+                star = Some((after, from + 1));
+                (p, n) = (after, from + 1);
+            }
+        }
     }
+    pattern[p..].iter().all(|&c| c == b'*')
 }
 
 /// Message de Redis, reconnu par les clients.
@@ -150,5 +166,12 @@ mod tests {
         assert!(glob(b"MAXMEMORY", b"maxmemory"));
         assert!(glob(b"max?emory", b"maxmemory"));
         assert!(!glob(b"maxmemory", b"maxmemory-policy"));
+        assert!(glob(b"*mem*pol*", b"maxmemory-policy"));
+        assert!(!glob(b"*mem*pol*x", b"maxmemory-policy"));
+        assert!(glob(b"", b"") && glob(b"**", b"") && !glob(b"?", b""));
+        // un choix par étoile : 40 étoiles ne finissaient pas
+        let mut stars = [b'*'; 41];
+        stars[40] = b'z';
+        assert!(!glob(&stars, b"maxmemory-policy"));
     }
 }
