@@ -35,10 +35,10 @@ fn main() {
             let mut total = 0;
             for _ in 0..3 {
                 let t = Instant::now();
-                let mut from = Vec::new();
+                let mut from: Option<Vec<u8>> = None;
                 total = 0;
                 loop {
-                    let page = art.scan_keys(b"", &from, count, count.max(1000), |k, _| {
+                    let page = art.scan_keys(b"", from.as_deref(), count, count.max(1000), |k, _| {
                         pattern.is_none_or(|p| oxidart::regex::glob_match(p, k))
                     });
                     for k in page.iter() {
@@ -46,7 +46,7 @@ fn main() {
                     }
                     total += page.len();
                     match page.next {
-                        Some(next) => from = next,
+                        Some(next) => from = Some(next),
                         None => break,
                     }
                 }
