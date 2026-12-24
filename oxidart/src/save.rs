@@ -277,9 +277,12 @@ impl OxidSave {
     }
 
     /// Le conteneur de `tag`/`val` est T0 sous `key` : ses morceaux vidés porteront cette
-    /// clé.
+    /// clé. Déjà expiré à T0, il n'est pas dans le dump : pas lié, ses morceaux sont ignorés
+    /// (l'horloge murale peut reculer : il redevient vivant, donc écrit, pendant la save).
     fn bind(&mut self, tag: Tag, val: &ValUnion, key: &[u8], exp: Option<u64>) {
-        if let Some(ns) = bind_ns(tag) {
+        if exp.is_none_or(|e| e >= self.t0)
+            && let Some(ns) = bind_ns(tag)
+        {
             // SAFETY: conteneur : `idx` est sa racine.
             self.binds.insert(bind_key(ns, unsafe { val.idx }), (key.to_vec(), exp));
         }
@@ -287,9 +290,11 @@ impl OxidSave {
 
     /// Une commande va écrire le conteneur `idx` de `key` : s'il n'est pas lié, son nœud
     /// oxidart n'a été ni parcouru ni vidé, donc `key` et `exp` sont encore T0 (un
-    /// conteneur créé depuis T0 n'a rien d'intact : le lier ne coûte rien).
+    /// conteneur créé depuis T0 n'a rien d'intact : le lier ne coûte rien). Même
+    /// règle que [`bind`](Self::bind) pour un conteneur expiré à T0.
     pub(crate) fn bind_live(&mut self, tag: Tag, idx: u32, key: &[u8], exp: Option<u64>) {
         if self.active
+            && exp.is_none_or(|e| e >= self.t0)
             && let Some(ns) = bind_ns(tag)
         {
             self.binds.entry(bind_key(ns, idx)).or_insert_with(|| (key.to_vec(), exp));
