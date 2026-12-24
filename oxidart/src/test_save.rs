@@ -2545,3 +2545,36 @@ fn random_differential_save_and_reload() {
     }
     eprintln!("{saves} saves, {aborts} abandons, {muts} opérations pendant les saves");
 }
+
+/// Horloge murale qui recule pendant la save (NTP) : un conteneur déjà expiré à T0 redevient
+/// vivant et se fait écrire ; il n'est pas dans la vue T0, le dump reste T0 et relisible.
+#[test]
+fn clock_going_back_during_save_keeps_t0() {
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    fill_containers(&mut art, 0);
+    for t in ["h", "s", "z", "l", "b"] {
+        art.expire(sb(&format!("c:{t}0")), Duration::from_secs(5));
+    }
+    for i in 0..100 {
+        art.set(sb(&format!("x{i}")), Value::from_str("vivante"));
+    }
+    art.set_now(1_010);
+    let expect = expected(&art);
+    assert_eq!(expect.len(), 100);
+    for when in [0, 1, 30] {
+        let file = save_two_streams(&mut art, 2, 4096, |a, n| {
+            if n == when {
+                a.set_now(1_003);
+                let _ = a.cmd_hset(b"c:h0", &[(sb("f1"), sb(&format!("neuf{n}")))], None);
+                let _ = a.cmd_srem(b"c:s0", &[sb(&format!("m0-{n}"))]);
+                let _ = a.cmd_zadd(sb("c:z0"), &[(-1.0, sb(&format!("zm0-{}", 200 + n)))], None);
+                let _ = a.cmd_lset(b"c:l0", 3, sb("neuf"));
+                let _ = a.cmd_setbit(b"c:b0", 3 * (n + 1), false);
+                a.set_now(1_010);
+            }
+        });
+        let back = reload_file(&file, 1_010);
+        assert!(expected(&back) == expect, "horloge reculée à la fenêtre {when}");
+    }
+}
