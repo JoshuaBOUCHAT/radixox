@@ -788,6 +788,50 @@ fn blocked_clients_filling_the_input_budget_do_not_evict_others() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Une connexion suspendue par le budget d'entrée puis parquée sur un job (KEYS, HGETALL en
+/// flux) reprend sa réception : le parquage change son époque, et elle sortait de la liste
+/// des suspendues sans être réarmée, muette pour toujours.
+#[test]
+fn a_throttled_connection_parked_on_a_job_resumes() {
+    use std::io::{Read, Write};
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    const PINGS: usize = 250_000;
+    let dir = test_dir("throttlejob");
+    let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = common::conn(PORT);
+    fill(&mut c, 100, |p, i| {
+        p.cmd("SET").arg(format!("k{i}")).arg("v");
+    });
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"*3\r\n$5\r\nBLPOP\r\n$1\r\nq\r\n$1\r\n0\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let mut w = s.try_clone().unwrap();
+    let sender = std::thread::spawn(move || {
+        let _ = w.write_all(b"*2\r\n$4\r\nKEYS\r\n$1\r\n*\r\n");
+        let _ = w.write_all(&b"*1\r\n$4\r\nPING\r\n".repeat(PINGS));
+    });
+    let end = Instant::now() + Duration::from_secs(10);
+    while num(&info(&mut c), "input_budget_throttled_clients") == 0 {
+        assert!(Instant::now() < end, "jamais suspendue");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _: i64 = redis::cmd("RPUSH").arg("q").arg("x").query(&mut c).unwrap();
+    // BLPOP, KEYS (100 000 clés), puis un PONG par PING : comptés sur leur fin
+    let (mut pongs, mut tail) = (0, Vec::new());
+    let mut buf = vec![0u8; 1 << 16];
+    while pongs < PINGS {
+        let n = s.read(&mut buf).unwrap_or_else(|e| panic!("muette après {pongs} PONG : {e}"));
+        assert!(n > 0, "fermée après {pongs} PONG");
+        tail.extend_from_slice(&buf[..n]);
+        pongs += tail.windows(7).filter(|w| w == b"+PONG\r\n").count();
+        tail.drain(..tail.len().saturating_sub(6));
+    }
+    sender.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Sous `maxmemory`, HGETALL / HKEYS / HVALS / SMEMBERS / ZRANGE / LRANGE d'une grande
 /// collection partent en flux (MEMORY_ARCH.md §10.6) : réponses complètes et exactes, dans
 /// l'ordre du pipeline, et sortie tenue sous la réserve de la connexion.

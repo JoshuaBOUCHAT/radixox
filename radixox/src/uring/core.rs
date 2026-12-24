@@ -3847,6 +3847,11 @@ impl Core {
         let o = &mut self.outs[s];
         o.job_pending = true;
         o.epoch = epoch;
+        // Suspendue par le budget d'entrée : sa place dans la liste suit la nouvelle époque,
+        // sinon la reprise l'ignore et sa réception n'est jamais réarmée.
+        if self.ins[s].throttled {
+            self.throttled.push((slot, epoch));
+        }
         self.spans_to_rx(slot);
         self.conn_jobs.push_back((slot, epoch, job));
     }
