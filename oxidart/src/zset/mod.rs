@@ -662,6 +662,54 @@ mod tests {
         }
     }
 
+    /// Commandes entre deux tranches du compactage du B+tree et de l'index : une racine
+    /// libérée (ZSet supprimé) sert aussitôt de racine à un autre ZSet qui grandit. La table
+    /// des racines de la passe est alors périmée : la première et la dernière feuille
+    /// déplacées doivent quand même être corrigées dans le bon en-tête.
+    #[test]
+    fn compaction_survives_roots_reused_between_slices() {
+        use crate::value::{alloc_zset, free_zset, zset_mut, zset_ref};
+        crate::value::init_slabs();
+        let mut rng = Rng(0x51AB_70C3_19E4_D2B7);
+        for round in 0..20 {
+            let fill = |n: u64, first: u64| {
+                let idx = alloc_zset(ZSet::new());
+                for i in 0..n {
+                    zset_mut(idx).add(encode_score((first + i) as f64), format!("m{}", first + i).as_bytes()).unwrap();
+                }
+                idx
+            };
+            // en bas : de petits ZSet à racine interne ; au milieu : des trous ; en haut :
+            // des ZSet qui grandissent pendant la passe
+            let mut low: Vec<u32> = (0..12).map(|_| fill(130 + rng.below(380), 0)).collect();
+            let holes: Vec<u32> = (0..12).map(|_| fill(500, 0)).collect();
+            let mut high: Vec<(u32, u64)> = (0..8).map(|_| 130 + rng.below(2500)).map(|n| (fill(n, 1 << 20), n)).collect();
+            holes.into_iter().for_each(free_zset);
+            let (mut tree, mut index) = (btree::compact::want(true), index::compact::want(true));
+            while tree.is_some() || index.is_some() {
+                if rng.below(3) == 0
+                    && let Some(z) = low.pop()
+                {
+                    free_zset(z);
+                }
+                for (idx, n) in high.iter_mut() {
+                    for _ in 0..rng.below(40) {
+                        zset_mut(*idx).add(encode_score(((1 << 20) + *n) as f64), format!("m{}", (1 << 20) + *n).as_bytes()).unwrap();
+                        *n += 1;
+                    }
+                }
+                tree.take_if(|c| btree::compact::step(c, 40).is_some());
+                index.take_if(|c| index::compact::step(c, 40).is_some());
+                for (idx, n) in &high {
+                    zset_ref(*idx).verify().unwrap_or_else(|e| panic!("tour {round} : {e}"));
+                    assert_eq!(zset_ref(*idx).iter().count() as u64, *n, "tour {round}");
+                }
+            }
+            low.into_iter().chain(high.into_iter().map(|h| h.0)).for_each(free_zset);
+            while lazy::step(1 << 20) {}
+        }
+    }
+
     /// Compactage de la slab du B+tree : grands ZSet (racines, feuilles de bout, nœuds
     /// internes), une partie supprimée ; passe forcée, puis invariants (parents compris) et
     /// contenus gardés, slab rétrécie.

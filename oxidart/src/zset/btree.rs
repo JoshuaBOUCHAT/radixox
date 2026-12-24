@@ -1820,19 +1820,26 @@ pub mod compact {
         (target < span).then(|| ZCompaction { target, keep, scan: span, moved: 0, roots: roots() })
     }
 
-    /// En-tête du ZSet dont `root` est la racine (vérifié) ; la table est refaite une fois
-    /// si elle ne le connaît pas (ZSet créé pendant la passe).
+    /// En-tête du ZSet dont `root` est la racine (vérifié). La table est refaite une fois si
+    /// elle ne le connaît pas (ZSet créé pendant la passe) ou si elle est périmée (racine
+    /// libérée entre deux tranches, son slot repris comme racine d'un autre ZSet).
     fn header_of(c: &mut ZCompaction, root: u32) -> Option<&'static mut super::BTree> {
-        let mut hit = c.roots.get(&root).copied();
-        if hit.is_none() {
-            c.roots = roots();
-            hit = c.roots.get(&root).copied();
-        }
-        let z = crate::value::zset_slab_mut().get_mut(hit?)?;
-        match z {
+        let tree = |c: &ZCompaction| match crate::value::zset_slab_mut().get_mut(*c.roots.get(&root)?)? {
             ZSet::Large(l) if l.tree.root == root => Some(&mut l.tree),
             _ => None,
+        };
+        tree(c).or_else(|| {
+            c.roots = roots();
+            tree(c)
+        })
+    }
+
+    /// Racine de l'arbre du nœud `n`.
+    fn root_of(mut n: u32) -> u32 {
+        while parent(n) != NONE {
+            n = parent(n);
         }
+        n
     }
 
     /// Une tranche d'au plus `budget` unités. `Some((déplacés, octets rendus))` quand la
@@ -1849,6 +1856,11 @@ pub mod compact {
                 let n = unsafe { slab().get_unchecked(src) };
                 (n.kind, n.parent)
             };
+            // feuille de bout : l'en-tête la désigne aussi ; introuvable, elle reste en place
+            if kind == LEAF && (leaf(src).prev == NONE || leaf(src).next == NONE) && header_of(c, root_of(src)).is_none() {
+                spent += 1;
+                continue;
+            }
             // la référence vers `src` : en-tête (racine) ou rang chez le parent
             let at = if up == NONE {
                 if header_of(c, src).is_none() {
@@ -1903,11 +1915,7 @@ pub mod compact {
                 // feuille de bout : l'en-tête, par la racine de son arbre
                 let mut tree = None;
                 if prev == NONE || next == NONE {
-                    let mut r = dst;
-                    while parent(r) != NONE {
-                        r = parent(r);
-                    }
-                    tree = header_of(c, r);
+                    tree = header_of(c, root_of(dst));
                 }
                 if prev != NONE {
                     leaf_mut(prev).next = dst;
