@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 
 use oxidart::OxidArt;
-use radixox_lib::cmd::{Cmd, ExpireArg, GetExOp, Parse, SetCondition};
+use radixox_lib::cmd::{Cmd, ExpireArg, GetExOp, MAX_MULTIBULK_LEN, Parse, SetCondition};
 use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
 
 use super::client::Client;
@@ -164,6 +164,12 @@ fn uncond(u: Uncond, raw: &[u8], now: u64, cmd: &mut Vec<u8>) -> bool {
     true
 }
 
+/// Membres d'un `SREM` au plus : le rejeu lit la commande avec la borne du protocole.
+const SREM_MAX_MEMBERS: usize = MAX_MULTIBULK_LEN - 2;
+/// Octets de `SREM` ajoutés d'un coup au plus : au-delà, plusieurs blocs, qui restent
+/// lisibles ([`MAX_PAYLOAD`]) et passent en `RXBLOCK` (bulk string de 512 Mio au plus).
+const SREM_PUSH_MAX: usize = 128 << 20;
+
 /// Après exécution : `reply` = octets de la réponse (vide si la connexion est
 /// parquée : `UNLINK` long, dont l'effet est décidé au départ, §5) ; `raw` =
 /// la frame reçue.
@@ -238,14 +244,36 @@ pub fn finish(j: Journal<'_>, reply: &[u8], tail: Option<&[u8]>, raw: &[u8], now
             if members.is_empty() {
                 return;
             }
-            let mut cmd = Vec::with_capacity(32 + key.len() + members.iter().map(|m| m.len() + 16).sum::<usize>());
-            encode_array_len(&mut cmd, 2 + members.len());
-            encode_bulk(&mut cmd, b"SREM");
-            encode_bulk(&mut cmd, key);
-            for m in &members {
-                encode_bulk(&mut cmd, m);
+            // En général un seul `SREM`, dans un seul `push` : la commande tient dans un bloc.
+            let mut cmd = Vec::with_capacity(32 + key.len() + members.iter().map(|m| m.len() + 16).sum::<usize>().min(SREM_PUSH_MAX));
+            let mut rest = &members[..];
+            while !rest.is_empty() {
+                let mut bytes = 0;
+                let n = rest
+                    .iter()
+                    .take(SREM_MAX_MEMBERS)
+                    .take_while(|m| {
+                        bytes += m.len();
+                        bytes <= SREM_PUSH_MAX
+                    })
+                    .count()
+                    .max(1);
+                let (head, later) = rest.split_at(n);
+                rest = later;
+                encode_array_len(&mut cmd, 2 + n);
+                encode_bulk(&mut cmd, b"SREM");
+                encode_bulk(&mut cmd, key);
+                for m in head {
+                    encode_bulk(&mut cmd, m);
+                }
+                if cmd.len() >= SREM_PUSH_MAX {
+                    out.push(now, &cmd);
+                    cmd.clear();
+                }
             }
-            out.push(now, &cmd);
+            if !cmd.is_empty() {
+                out.push(now, &cmd);
+            }
         }
     }
 }
