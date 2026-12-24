@@ -92,6 +92,16 @@ pub struct Direct {
 }
 
 impl Direct {
+    /// Écriture au début d'un fichier : la fin retenue sous ce numéro est celle d'un autre
+    /// fichier, fermé depuis (segment précédent de l'AOF). Gardée, plus lointaine que celle
+    /// du nouveau, elle ne serait pas remplacée : une relecture bloquante du disque à chaque
+    /// écriture, et une fausse taille pour [`take_end`](Self::take_end).
+    fn start(&mut self, fd: RawFd, off: u64) {
+        if off == 0 {
+            self.tails.remove(&fd);
+        }
+    }
+
     /// Prépare l'écriture de `data` à `off` dans `fd` (passé en `O_DIRECT`), CQE attendu
     /// sous `ud` : (tampon, longueur, offset) alignés et la taille du tampon à compter.
     /// `None` : le fichier refuse `O_DIRECT`, écriture ordinaire.
@@ -102,6 +112,7 @@ impl Direct {
         if !fl.contains(OFlags::DIRECT) {
             rustix::fs::fcntl_setfl(f, fl | OFlags::DIRECT).ok()?;
         }
+        self.start(fd, off);
         let aligned = off & !(BLOCK as u64 - 1);
         let prefix = (off - aligned) as usize;
         let total = (prefix + data.len()).next_multiple_of(BLOCK);
@@ -141,6 +152,7 @@ impl Direct {
         if !fl.contains(OFlags::DIRECT) {
             rustix::fs::fcntl_setfl(f, fl | OFlags::DIRECT).ok()?;
         }
+        self.start(fd, off);
         let total = len.next_multiple_of(BLOCK);
         self.inflight.insert(ud, InFlight { buf: None, ptr, total, fd, aligned: off, prefix: 0, len });
         Some((ptr, total as u32, off))
@@ -188,5 +200,29 @@ impl Direct {
     /// zéros) ; oublié ensuite.
     pub fn take_end(&mut self, fd: RawFd) -> Option<u64> {
         self.tails.remove(&fd).map(|t| t.end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fd::AsRawFd;
+
+    #[test]
+    fn a_reused_descriptor_forgets_the_previous_file() {
+        let f = std::env::temp_dir().join(format!("radixox-direct-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&f).unwrap();
+        let fd = file.as_raw_fd();
+        let mut d = Direct::default();
+        let mut write = |off: u64, n: usize| {
+            d.prepare(1, fd, off, &vec![b'x'; n]).expect("O_DIRECT");
+            d.complete(1, (off as usize % BLOCK + n).next_multiple_of(BLOCK) as i32).unwrap();
+            d.tails.get(&fd).map(|t| (t.end, t.bytes.len()))
+        };
+        assert_eq!(write(0, 10_000), Some((10_000, 10_000 % BLOCK)));
+        // même numéro, nouveau fichier : sa fin remplace l'ancienne, pourtant plus lointaine
+        assert_eq!(write(0, 100), Some((100, 100)));
+        assert_eq!(write(100, 50), Some((150, 150)));
+        let _ = std::fs::remove_file(&f);
     }
 }
