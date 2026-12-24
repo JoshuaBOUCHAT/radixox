@@ -543,11 +543,12 @@ impl Server {
     }
 
     /// Arrêt : les suites de fichiers en cours (rotation de l'AOF, renommage
-    /// d'un dump) vont à leur terme avant l'écriture finale du journal.
+    /// d'un dump), l'écriture et le fsync du journal en vol vont à leur terme
+    /// avant l'écriture finale du journal.
     fn finish_fs(&mut self) -> Result<()> {
         loop {
             self.submit_ops()?;
-            if !self.core.fs_pending() {
+            if !self.core.fs_pending() && !self.core.aof_op_in_flight() {
                 return Ok(());
             }
             self.ring.submit_and_wait(1)?;

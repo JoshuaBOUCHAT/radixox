@@ -22,6 +22,16 @@ use rustix::fs::OFlags;
 /// Alignement exigé (taille de page : couvre les blocs logiques de 512 o et 4 Kio).
 pub const BLOCK: usize = 4096;
 
+/// Retire `O_DIRECT` de `fd` (posé par [`Direct::prepare`]) : écritures non alignées à
+/// venir. Plus rien ne doit être en vol sur ce fichier.
+pub fn disable(fd: impl rustix::fd::AsFd) -> rustix::io::Result<()> {
+    let fl = rustix::fs::fcntl_getfl(&fd)?;
+    if fl.contains(OFlags::DIRECT) {
+        rustix::fs::fcntl_setfl(&fd, fl - OFlags::DIRECT)?;
+    }
+    Ok(())
+}
+
 /// Tampon aligné sur [`BLOCK`], à zéro.
 struct AlignedBuf {
     ptr: NonNull<u8>,
