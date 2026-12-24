@@ -675,7 +675,12 @@ impl AofWriter {
                 let Some(file) = err.is_none().then(|| t.take_file(seg)).flatten() else {
                     let e = err.map_or_else(|| "segment non ouvert".into(), |e| e.to_string());
                     // Nouvel essai après le délai d'erreur (la suite recommence
-                    // par supprimer un segment à moitié créé).
+                    // par supprimer un segment à moitié créé). Manifeste déjà renommé
+                    // (fsync du dossier en échec) : le segment y est cité, on n'y touche
+                    // plus, l'essai suivant prend un autre numéro.
+                    if manifest.is_some() && t.renamed() && let Some(rot) = &mut self.rotation {
+                        rot.index += 1;
+                    }
                     self.fail_write(format!("rotation vers {name} : {e}"), now);
                     return;
                 };
@@ -1167,6 +1172,44 @@ mod tests {
         let r = recover(&mut back, dir, true).unwrap().unwrap();
         assert_eq!(r.cursor.seq, 2);
         assert!(back.get(b"a").is_some() && back.get(b"b").is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// fsync du dossier en échec après le renommage du manifeste, puis nouvel essai : à
+    /// chaque étape, tous les segments cités existent (avant : le segment cité était
+    /// supprimé puis recréé, une coupure entre les deux empêchait de redémarrer).
+    #[test]
+    fn rotation_retry_never_unlinks_a_cited_segment() {
+        let d = std::env::temp_dir().join(format!("radixox-aof-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let dir = d.to_str().unwrap();
+        let mut art = OxidArt::new();
+        let res = create(&mut art, dir).unwrap();
+        let mut w = AofWriter::open(dir, &res, Fsync::EverySec).unwrap();
+        let mut st = super::super::journal::Stream::new(res.cursor);
+        w.begin_rewrite(&mut st);
+        st.take_closed(&mut w.writing, usize::MAX, u64::MAX);
+        w.write_rest_sync().unwrap();
+        w.rotation.as_mut().unwrap().synced = true;
+        let cited = || Manifest::read(dir).unwrap().unwrap().incrs.iter().all(|n| d.join(n).exists());
+        let now = radixox_lib::sys::Instant::now();
+        let mut t = w.next_fs(now).unwrap();
+        while let Some(step) = t.step() {
+            let eio = t.renamed() && matches!(step, super::super::fs_task::StepRef::Fsync { .. });
+            let res = if eio { -rustix::io::Errno::IO.raw_os_error() } else { FsTask::exec_blocking(step) };
+            t.done(res);
+        }
+        assert!(t.error().is_some());
+        w.fs_done(t, now);
+        let later = now + core::time::Duration::from_secs(2);
+        let mut t = w.next_fs(later).unwrap();
+        while let Some(step) = t.step() {
+            let res = FsTask::exec_blocking(step);
+            t.done(res);
+            assert!(cited(), "segment cité absent pendant le nouvel essai");
+        }
+        w.fs_done(t, later);
+        assert!(w.rotation.is_none() && cited());
         let _ = std::fs::remove_dir_all(&d);
     }
 
