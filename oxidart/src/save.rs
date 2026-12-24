@@ -931,14 +931,22 @@ impl OxidSave {
         n
     }
 
-    /// Toute la pile (l'entrée en cours d'abord) dans `out`, par morceaux de
-    /// [`CowBuf::CHUNK`].
-    fn drain_big(&mut self, out: &mut Vec<u8>) {
-        while self.big_out.is_some() || self.start_big() {
-            let at = out.len();
-            out.resize(at + CowBuf::CHUNK, 0);
-            let n = self.move_big(&mut out[at..]);
-            out.truncate(at + n);
+    /// Tout ce qui reste au flux des correctifs dans `out`, dans l'ordre de
+    /// [`OxidArt::save_cow_move`], qui a pu s'arrêter au milieu d'un enregistrement :
+    /// l'entrée en cours, les correctifs ordinaires, puis une entrée de la pile (finir un
+    /// ZSet peut encore produire des correctifs).
+    fn drain_cow(&mut self, out: &mut Vec<u8>) {
+        loop {
+            while self.big_out.is_some() {
+                let at = out.len();
+                out.resize(at + CowBuf::CHUNK, 0);
+                let n = self.move_big(&mut out[at..]);
+                out.truncate(at + n);
+            }
+            self.cow.drain_into(out);
+            if !self.start_big() {
+                return;
+            }
         }
     }
 
@@ -1894,9 +1902,7 @@ impl OxidArt {
                 }
                 Phase::Tail => {
                     self.save.absorb_parts();
-                    // l'entrée commencée dans le flux des correctifs d'abord, puis la pile
-                    self.save.drain_big(out);
-                    self.save.cow.drain_into(out);
+                    self.save.drain_cow(out);
                     cur.digest.merge(core::mem::take(&mut self.save.cow_digest));
                     out.push(format::T_END);
                     cur.done = true;
