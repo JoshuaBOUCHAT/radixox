@@ -148,6 +148,9 @@ mod redis {
 
     pub fn bitcount(o: &BTreeSet<u32>, r: Option<(i64, i64, BitUnit)>) -> u64 {
         let Some((s, e, unit)) = r else { return o.len() as u64 };
+        if s < 0 && e < 0 && s > e {
+            return 0;
+        }
         let tot = if unit == BitUnit::Bit { bytes(o) * 8 } else { bytes(o) };
         let Some((s, e)) = norm(s, e, tot) else { return 0 };
         let (a, z) = bits(s, e, unit);
