@@ -658,6 +658,9 @@ impl AofWriter {
                 self.file_end = 0;
                 self.reserved = PREALLOC;
                 self.manifest = manifest;
+                // Rien n'attend forcément d'être écrit : sans ça, l'erreur d'un premier essai
+                // restait, et les écritures refusées ne pouvaient plus la lever.
+                self.files_ok();
                 let rot = self.rotation.take().expect("rotation en cours");
                 debug_assert_eq!(self.written, rot.boundary);
             }
@@ -845,6 +848,11 @@ impl AofWriter {
         self.done += n;
         self.file_end += n as u64;
         self.written += n as u64;
+        self.files_ok();
+    }
+
+    /// Une opération sur les fichiers vient de réussir : lève l'erreur d'écriture.
+    fn files_ok(&mut self) {
         if self.write_err.take().is_some() {
             rx_eprintln!("[aof] écriture rétablie");
             self.retry_at = None;

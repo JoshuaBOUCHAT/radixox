@@ -170,3 +170,22 @@ fn published_base_only_clears_the_fsync_errors_it_covers() {
 }
 
 /// Rotation ratée une fois (disque plein…) sans rien d'autre à écrire : une fois refaite,
+/// les écritures sont de nouveau acceptées.
+#[test]
+fn rotation_that_succeeds_on_retry_accepts_writes_again() {
+    let mut b = Bench::new("aof-rot-retry");
+    b.push("SET a 1");
+    let obstacle = b.dir.join(aof::segment_name(2));
+    std::fs::create_dir_all(obstacle.join("x")).unwrap();
+    let t = b.w.begin_rewrite(&mut b.s);
+    b.drive(0);
+    assert!(b.w.error().is_some());
+    std::fs::remove_dir_all(&obstacle).unwrap();
+    b.second();
+    b.second();
+    b.drive(0);
+    b.w.rewrite_done(&t, true);
+    b.drive(0);
+    assert_eq!(manifest_of(&b.dir).incrs, [aof::segment_name(2)]);
+    assert_eq!(b.w.error(), None, "plus rien ne lève l'erreur : aucune écriture n'est acceptée");
+}
