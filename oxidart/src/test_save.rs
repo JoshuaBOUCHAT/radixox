@@ -2296,3 +2296,252 @@ fn expired_containers_with_flushed_nodes_keep_the_digest_valid() {
     let back = reload_file(&file, 2_000);
     assert_eq!(expected(&back), [(b"x".to_vec(), crate::save::reference::DumpVal::Str(b"vivante".to_vec()), None)]);
 }
+
+// ─── Différentiel aléatoire complet ──────────────────────────────────────────
+
+/// Clés partagées par tous les types : un type en remplace un autre (RENAME, SET, DEL).
+fn dkey(rng: &mut Rng) -> String {
+    match rng.below(8) {
+        0 => format!("bigz{}", rng.below(3)),
+        1 => format!("bits{}", rng.below(3)),
+        2 => format!("l{}", rng.below(10)),
+        3 => format!("z{}", rng.below(20)),
+        4..=5 => format!("d:{}", rng.below(24)),
+        _ => key(rng),
+    }
+}
+
+/// Valeur de `n` octets reconnaissable, de part et d'autre du seuil de la pile.
+fn dbig(rng: &mut Rng) -> SharedByte {
+    let n = [3_000, 16_000, 17_000, 40_000, 70_000][rng.below(5) as usize] + rng.below(500) as usize;
+    let tag = rng.next();
+    SharedByte::from_slice(&(0..n).map(|i| (tag >> (i % 8 * 8)) as u8).collect::<Vec<_>>())
+}
+
+/// Opérations que [`random_op`] ne fait pas : grosses valeurs dans chaque type, grands
+/// conteneurs, RENAME entre types, plages coupées, STORE, évictions, FLUSHDB, préfixes
+/// détachés, GC, horloge qui saute.
+fn diff_op(art: &mut OxidArt, rng: &mut Rng, detached: &mut Vec<crate::Detached>) {
+    use crate::lcommand::End;
+    use radixox_lib::cmd::{ExpireCond, ZAggregate, ZOp, ZRangeBy};
+    let k = dkey(rng);
+    let kb = k.as_bytes();
+    match rng.below(40) {
+        0..=13 => random_op(art, rng),
+        14 => art.set(sb(&k), Value::String(dbig(rng))),
+        15 => drop(art.cmd_hset(kb, &[(sb(&format!("f{}", rng.below(300))), dbig(rng))], None)),
+        16 => drop(art.cmd_sadd(kb, &[dbig(rng)], None)),
+        17 => drop(art.cmd_zadd(sb(&k), &[(rng.below(40) as f64 - 20.0, dbig(rng))], None)),
+        18 => drop(art.cmd_lpush(kb, if rng.below(2) == 0 { End::Left } else { End::Right }, &[dbig(rng), sb("a")], false)),
+        19 => {
+            let n = 1 + rng.below(400);
+            let f: Vec<_> = (0..n).map(|_| (sb(&format!("f{}", rng.below(900))), sb(&val(rng)))).collect();
+            drop(art.cmd_hset(kb, &f, None));
+        }
+        20 => {
+            let m: Vec<_> = (0..1 + rng.below(400)).map(|_| sb(&format!("m{}", rng.below(900)))).collect();
+            drop(art.cmd_sadd(kb, &m, None));
+        }
+        21 => {
+            let z: Vec<_> = (0..1 + rng.below(500)).map(|_| (rng.below(60) as f64, sb(&format!("member:{}", rng.below(2_000))))).collect();
+            drop(art.cmd_zadd(sb(&k), &z, None));
+        }
+        22 => {
+            let f: Vec<_> = (0..1 + rng.below(300)).map(|_| sb(&format!("f{}", rng.below(900)))).collect();
+            drop(art.cmd_hdel(kb, &f));
+            let m: Vec<_> = (0..1 + rng.below(300)).map(|_| sb(&format!("m{}", rng.below(900)))).collect();
+            drop(art.cmd_srem(kb, &m));
+        }
+        23..=25 => drop(art.rename(kb, dkey(rng).as_bytes(), rng.below(5) == 0)),
+        26 => {
+            let a = rng.below(300) as i64;
+            drop(art.cmd_zremrange(kb, ZRangeBy::Rank(a, a + rng.below(1_500) as i64)));
+        }
+        27 => {
+            drop(art.cmd_zpop(kb, rng.below(2) == 0, 1 + rng.below(100)));
+            let z = format!("bigz{}", rng.below(3));
+            drop(art.cmd_zremrange(z.as_bytes(), ZRangeBy::Rank(rng.below(20) as i64, -(rng.below(200) as i64) - 1)));
+        }
+        28 => {
+            let (a, b) = (dkey(rng), dkey(rng));
+            let op = [ZOp::Union, ZOp::Inter, ZOp::Diff][rng.below(3) as usize];
+            drop(art.cmd_zsetop_store(kb, op, &[a.as_bytes(), b.as_bytes()], &[1.0, 2.0], ZAggregate::Sum));
+        }
+        29 => {
+            drop(art.cmd_smove(kb, dkey(rng).as_bytes(), sb(&format!("m{}", rng.below(300)))));
+            drop(art.cmd_lmove(kb, dkey(rng).as_bytes(), End::Right, End::Left));
+        }
+        30 => {
+            drop(art.cmd_ltrim(kb, rng.below(100) as i64, -(rng.below(100) as i64) - 1));
+            drop(art.cmd_lset(kb, rng.below(60) as i64 - 30, sb("neuf")));
+        }
+        31..=32 => {
+            let at = art.now + rng.below(8);
+            art.expire_at(kb, at, false, ExpireCond::Always);
+        }
+        33 => {
+            let heat = crate::Heat::None;
+            art.evict_for_memory(rng.below(2) == 0, rng.below(2) == 0, heat, 1 + rng.below(16) as u32, 1 + rng.below(4) as usize, &mut |_| {});
+        }
+        34 => drop(art.evict_step(1 + rng.below(64) as u32)),
+        35 => {
+            let p = ["d:1", "user:1", "bigz", "k2", "l", "f"][rng.below(6) as usize];
+            detached.push(Default::default());
+            art.detach_prefix(p.as_bytes(), detached.last_mut().unwrap());
+        }
+        36 if rng.below(12) == 0 => {
+            detached.push(Default::default());
+            art.detach_all(detached.last_mut().unwrap());
+        }
+        36 => drop(art.del(kb)),
+        37 => {
+            let budget = 1 + rng.below(200) as usize;
+            detached.retain_mut(|d| !art.free_detached(d, budget));
+            while rng.below(2) == 0 && !crate::bitset::background_step(256) {}
+        }
+        38 if rng.below(4) == 0 => art.gc_full_pass(),
+        38 => art.set_now(art.now + rng.below(4)),
+        _ => {
+            // bitset dense puis étalé : bascules de forme pendant la save
+            for _ in 0..rng.below(300) {
+                let off = if rng.below(8) == 0 { rng.next() as u32 } else { rng.below(200_000) as u32 };
+                drop(art.cmd_setbit(kb, off, rng.below(4) != 0));
+            }
+        }
+    }
+}
+
+/// Une save pilotée comme `BgSave` (fenêtres de commandes, reprise des correctifs par
+/// tampons, blocs prêtés à la pile, parcours suspendu tant qu'il reste des correctifs),
+/// mutations entre tranches. `None` si elle est abandonnée en route.
+fn diff_save(art: &mut OxidArt, rng: &mut Rng, detached: &mut Vec<crate::Detached>, abort: bool) -> Option<(Vec<u8>, u64)> {
+    // blocs prêtés, jamais rendus : ils survivent à l'arbre même si un contrôle panique
+    let ptr = |b: &mut &'static mut [u8]| core::ptr::NonNull::new(b.as_mut_ptr()).unwrap();
+    let mut pool: Vec<&'static mut [u8]> = (0..rng.below(6)).map(|_| &mut *vec![0u8; OxidArt::save_big_block_len()].leak()).collect();
+    let mut lent: Vec<&'static mut [u8]> = Vec::new();
+    let mut buf = vec![0u8; [64, 700, 5_000, 64 << 10][rng.below(4) as usize]];
+    let (windows, ops) = (1 + rng.below(4), 1 + rng.below(12));
+    let budget = [1, 8, 64, 512][rng.below(4) as usize];
+    let limit = [1, 4_000, 64 << 10][rng.below(3) as usize];
+    // la vraie save attend que les correctifs soient partis avant de reprendre le parcours
+    let strict = rng.below(3) != 0;
+    let (mut out, mut cow) = (Vec::new(), Vec::new());
+    let mut n = 0u64;
+    let mut cur = art.save_start(&mut out);
+    cur.hold_tail();
+    let stop_at = if abort { rng.below(60) } else { u64::MAX };
+    for step in 0.. {
+        if step == stop_at {
+            drop(cur);
+            art.finish_save();
+            return None;
+        }
+        if cur.at_tail() {
+            out.append(&mut cow);
+            cur.release_tail();
+        } else {
+            for _ in 0..windows {
+                // de moins en moins d'écritures : le parcours finit toujours
+                if step < 400 {
+                    for _ in 0..rng.below(ops) {
+                        diff_op(art, rng, detached);
+                        n += 1;
+                    }
+                }
+                art.save_absorb_parts();
+                while let Some(p) = art.save_big_take_empty() {
+                    let i = lent.iter_mut().position(|b| ptr(b) == p).expect("bloc prêté");
+                    pool.push(lent.swap_remove(i));
+                }
+                if let Some(mut b) = pool.pop() {
+                    // SAFETY: bloc jamais rendu, hors de la pioche tant qu'il est prêté.
+                    unsafe {
+                        if art.save_big_stolen() > 0 {
+                            assert!(art.save_big_replace_stolen(ptr(&mut b)));
+                            lent.push(b);
+                        } else if art.save_big_wants_block() {
+                            art.save_big_lend(ptr(&mut b));
+                            lent.push(b);
+                        } else {
+                            pool.push(b);
+                        }
+                    }
+                }
+                for _ in 0..rng.below(4) {
+                    let k = art.save_cow_move(&mut buf);
+                    cow.extend_from_slice(&buf[..k]);
+                }
+            }
+            if strict && step < 2_000 && (art.save_cow_len() > 0 || art.save_big_pending() > 0) {
+                continue;
+            }
+        }
+        let limit = out.len() + limit;
+        if art.save_step_limited(&mut cur, &mut out, budget, limit) {
+            break;
+        }
+    }
+    let digest = cur.digest().value();
+    drop(cur);
+    art.finish_save();
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crate::save::format::footer(crc, digest));
+    Some((out, n))
+}
+
+/// État avec échéances absolues, clés mortes à `now` ôtées.
+fn alive_at(e: &crate::save::reference::Entries, t0: u64, now: u64) -> crate::save::reference::Entries {
+    e.iter()
+        .filter(|(_, _, ttl)| ttl.is_none_or(|t| t0 + t >= now))
+        .map(|(k, v, ttl)| (k.clone(), v.clone(), ttl.map(|t| t0 + t)))
+        .collect()
+}
+
+/// Modèle figé à T0, mutations de tous les types et changements de forme entre les
+/// tranches, abandons, puis rechargement tout de suite et plus tard : la base relue est
+/// exactement T0. `SAVE_SEEDS` graines à partir de `SAVE_SEED`.
+#[test]
+fn random_differential_save_and_reload() {
+    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (first, seeds) = (env("SAVE_SEED", 1), env("SAVE_SEEDS", 12));
+    let (mut muts, mut saves, mut aborts) = (0, 0, 0);
+    for seed in first..first + seeds {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut art = OxidArt::new();
+        art.set_now(1_000);
+        let mut detached = Vec::new();
+        for round in 0..4 {
+            for _ in 0..200 + rng.below(1_500) {
+                diff_op(&mut art, &mut rng, &mut detached);
+            }
+            let (t0, expect) = (art.now, expected(&art));
+            let abort = rng.below(5) == 0;
+            let Some((file, n)) = diff_save(&mut art, &mut rng, &mut detached, abort) else {
+                aborts += 1;
+                detached.retain_mut(|d| !art.free_detached(d, usize::MAX));
+                art.check();
+                continue;
+            };
+            muts += n;
+            saves += 1;
+            let got = decoded(crate::save::check_footer(&file).expect("pied"));
+            for (g, e) in got.iter().zip(&expect) {
+                assert!(g == e, "graine {seed} tour {round} : {:?} diffère de {:?} (T0)", String::from_utf8_lossy(&g.0), String::from_utf8_lossy(&e.0));
+            }
+            assert_eq!(got.len(), expect.len(), "graine {seed} tour {round}");
+            for now in [t0, t0 + 1 + rng.below(6)] {
+                let mut back = OxidArt::new();
+                back.set_now(now);
+                match back.load_file(&file[..]) {
+                    Ok(st) => assert!(st.digest_checked),
+                    Err(e) => panic!("graine {seed} tour {round} à {now} : {e}"),
+                }
+                assert!(alive_at(&expected(&back), now, now) == alive_at(&expect, t0, now), "graine {seed} tour {round} : rechargé à {now}");
+                back.check();
+            }
+            detached.retain_mut(|d| !art.free_detached(d, usize::MAX));
+            art.check();
+        }
+    }
+    eprintln!("{saves} saves, {aborts} abandons, {muts} opérations pendant les saves");
+}
