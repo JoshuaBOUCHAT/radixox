@@ -1435,7 +1435,7 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         b"incr" => { exact!(1); Cmd::Incr(args[0]) }
         b"decr" => { exact!(1); Cmd::Decr(args[0]) }
         b"incrby" => { exact!(2); Cmd::IncrBy { key: args[0], delta: int(args[1])? } }
-        b"decrby" => { exact!(2); Cmd::DecrBy { key: args[0], delta: int(args[1])? } }
+        b"decrby" => { exact!(2); Cmd::DecrBy { key: args[0], delta: decrement(args[1])? } }
 
         // ── Hash ─────────────────────────────────────────────────────────
         b"hset" | b"hmset" => {
