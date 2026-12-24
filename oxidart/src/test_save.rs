@@ -2578,3 +2578,142 @@ fn clock_going_back_during_save_keeps_t0() {
         assert!(expected(&back) == expect, "horloge reculée à la fenêtre {when}");
     }
 }
+
+/// Fichier de save avec toutes les formes d'enregistrements (morceaux, trous, conteneurs
+/// de la pile, échéances), petit.
+fn small_file_with_everything() -> Vec<u8> {
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    fill_containers(&mut art, 0);
+    fill_containers(&mut art, 1);
+    for i in 0..60 {
+        art.set(sb(&format!("k{}:{i}", i % 7)), Value::from_str("valeur"));
+        art.set_ttl(sb(&format!("t{i}")), Duration::from_secs(i), Value::Int(i as i64 - 30));
+    }
+    art.cmd_hset(b"petit", &[(sb("f"), sb("v"))], None).unwrap();
+    art.cmd_sadd(b"petits", &[sb("f"), sb("v")], None).unwrap();
+    save_two_streams(&mut art, 16, 4096, |a, n| {
+        if n == 0 {
+            a.cmd_hset(b"c:h0", &[(sb("f1"), sb("neuf"))], None).unwrap();
+            a.cmd_srem(b"c:s0", &[sb("m0-1")]).unwrap();
+            a.cmd_zadd(sb("c:z0"), &[(-1.0, sb("zm0-5"))], None).unwrap();
+            a.cmd_lset(b"c:l0", 3, sb("neuf")).unwrap();
+            a.cmd_setbit(b"c:b0", 3, false).unwrap();
+            for t in ["h", "s", "z", "l", "b"] {
+                a.del(format!("c:{t}1").as_bytes());
+            }
+            a.set(sb("k1:1"), Value::from_str("neuf"));
+        }
+    })
+}
+
+/// Une longueur aberrante dans un petit fichier est refusée sans réserver sa taille.
+#[test]
+fn absurd_length_does_not_allocate() {
+    let mut art = OxidArt::new();
+    let mut f = Vec::new();
+    drop(art.save_start(&mut f));
+    art.finish_save();
+    f.extend_from_slice(&[crate::save::format::T_STRING, 0, 1, b'k']);
+    radixox_lib::varint::put_varint(&mut f, 1 << 30);
+    f.extend_from_slice(&[7; 100]);
+    let peak = |k: &str| -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        s.lines().find_map(|l| l.strip_prefix(k)).unwrap().trim().trim_end_matches(" kB").parse().unwrap()
+    };
+    let mut back = OxidArt::new();
+    let before = peak("VmHWM:");
+    assert!(back.load_file(&f[..]).is_err());
+    assert!(peak("VmHWM:") - before < 256 << 10, "mémoire touchée pour une longueur aberrante");
+}
+
+/// Dumps abîmés (octets changés, tronqués, morceaux dupliqués ou déplacés), une fois sur
+/// deux avec un crc recalculé : refusés sans panique, ou arbre cohérent. `SAVE_FUZZ` tirages.
+#[test]
+fn damaged_dumps_never_panic() {
+    /// Dit le tirage en cours si le chargeur panique.
+    struct Tell(u64);
+    impl Drop for Tell {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("tirage {}", self.0);
+            }
+        }
+    }
+    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let raw = small_file_with_everything();
+    let zst = {
+        let (mut z, mut out) = (crate::compress::ZstdStream::new(3), Vec::new());
+        assert_eq!(z.compress(&raw, &mut out, Duration::MAX), raw.len());
+        while !z.finish(&mut out, Duration::MAX) {}
+        out
+    };
+    let (mut ok, n) = (0, env("SAVE_FUZZ", 3_000));
+    let first = env("SAVE_SEED", 1);
+    for i in first..first + n {
+        let mut rng = Rng(i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        // fichier brut, compressé, ou flux sans pied (ni crc ni condensé : souvent accepté)
+        let form = rng.below(4);
+        const FOOT: usize = crate::save::format::FOOTER_LEN;
+        let good = match form {
+            0 => &zst[..],
+            1 => &raw[..raw.len() - FOOT],
+            _ => &raw[..],
+        };
+        let mut f = good.to_vec();
+        let at = |rng: &mut Rng, f: &Vec<u8>| rng.below(f.len() as u64) as usize;
+        for _ in 0..1 + rng.below(3) {
+            let (a, b) = (at(&mut rng, &f), at(&mut rng, &f));
+            match rng.below(6) {
+                0 => f[a] ^= 1 << rng.below(8),
+                1 => f[a] = [0, 1, 0x7f, 0x80, 0xfe, 0xff][rng.below(6) as usize],
+                2 => f.truncate(a.max(1)),
+                3 => {
+                    let part = f[a..(a + rng.below(200) as usize).min(f.len())].to_vec();
+                    f.splice(b..b, part);
+                }
+                4 => drop(f.drain(a..(a + rng.below(40) as usize).min(f.len()))),
+                _ => f[a] = rng.next() as u8,
+            }
+            if f.is_empty() {
+                f.push(0);
+            }
+        }
+        if form > 1 && rng.below(2) == 0 && f.len() > FOOT {
+            let body = f.len() - FOOT;
+            f[body + 4..].copy_from_slice(&good[good.len() - FOOT + 4..]);
+            let crc = crc32fast::hash(&f[..body]);
+            f[body..body + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+        let _tell = Tell(i);
+        let mut back = OxidArt::new();
+        back.set_now(1_000 + rng.below(40));
+        let loaded = if form == 1 { back.load_dump(&f) } else { back.load_file(&f[..]) };
+        if loaded.is_ok() {
+            back.check();
+            expected(&back);
+            // l'arbre accepté sert : écritures, puis save et rechargement
+            let mut detached = Vec::new();
+            for _ in 0..rng.below(60) {
+                let k = sb(["c:h0", "c:s0", "c:z0", "c:l0", "c:b0", "petit", "petits", "k1:1"][rng.below(8) as usize]);
+                match rng.below(9) {
+                    0 => drop(back.cmd_hset(&k, &[(sb("f1"), sb("w"))], None)),
+                    1 => drop(back.cmd_srem(&k, &[sb("m0-2")])),
+                    2 => drop(back.cmd_zadd(k, &[(2.0, sb("zm0-9"))], None)),
+                    3 => drop(back.cmd_lpop(&k, crate::lcommand::End::Left, 1 + rng.below(40))),
+                    4 => drop(back.cmd_setbit(&k, rng.below(2_000) as u32, false)),
+                    5 => drop(back.cmd_zpop(&k, false, 1 + rng.below(40))),
+                    6 => drop(back.cmd_hdel(&k, &[sb("f"), sb("f3")])),
+                    7 => drop(back.cmd_spop(&k, Some(b"3"))),
+                    _ => diff_op(&mut back, &mut rng, &mut detached),
+                }
+            }
+            let expect = expected(&back);
+            assert!(decoded(&dump_of(&mut back)) == expect);
+            detached.retain_mut(|d| !back.free_detached(d, usize::MAX));
+            back.check();
+            ok += 1;
+        }
+    }
+    eprintln!("{ok} acceptés sur {n}");
+}
