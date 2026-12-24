@@ -505,6 +505,7 @@ impl Core {
                 rx_eprintln!("[repl] {}:{} : dump chargé par la cible", l.host, l.port);
                 l.acked_seq = seq;
                 l.acked_offset = end;
+                l.base = None;
                 Ok(())
             }
             (Expect::Block { seq, end }, Reply::Int(n)) if n >= 0 && n as u64 == seq => {
@@ -758,10 +759,12 @@ impl Core {
 
     // ── WAIT (§10.6) ─────────────────────────────────────────────────────
 
-    /// Cibles en ligne qui ont acquitté le flux jusqu'à `mark`.
+    /// Cibles en ligne qui ont acquitté le flux jusqu'à `mark`. En ligne dès le dump parti,
+    /// une cible garde sa `base` jusqu'à ce qu'elle l'ait chargé : d'ici là, elle n'a rien
+    /// (une écriture d'avant le flux porte la marque 0).
     fn acked_count(&self, mark: u64) -> u64 {
         self.src.as_ref().map_or(0, |src| {
-            src.links.iter().filter(|l| matches!(l.state, State::Online) && l.acked_offset >= mark).count() as u64
+            src.links.iter().filter(|l| matches!(l.state, State::Online) && l.base.is_none() && l.acked_offset >= mark).count() as u64
         })
     }
 

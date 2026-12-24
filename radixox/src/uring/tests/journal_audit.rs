@@ -235,3 +235,31 @@ fn promoted_replica_writes_nothing_local_before_its_manifest_says_so() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `WAIT` : une cible à qui le dump est parti mais qui ne l'a pas chargé n'a rien.
+#[test]
+fn wait_does_not_count_a_replica_still_loading_its_dump() {
+    let dir = test_dir("aof-wait-load");
+    let mut net = Net::with_dirs(Config { max_conn: 16, reserved: 1, ..Config::default() }, 2, &dir);
+    net.n[0].wall = Some(1_000);
+    let c = net.n[0].connect();
+    Net::cmd(&mut net.n[0], c, b"SET a 1\r\n");
+    let admin = net.n[0].connect();
+    net.n[0].send(admin, b"REPLICATE 127.0.0.1 7001\r\n");
+    while !net.n[0].core.bgsave_running() {
+        net.step();
+    }
+    // la suite reste sur le fil
+    net.hold = true;
+    net.settle_all();
+    let info = Net::cmd(&mut net.n[0], admin, b"INFO\r\n");
+    assert!(info_field(&info, "replica0").unwrap().contains("state=online"), "{info}");
+    net.n[0].send(c, b"WAIT 1 0\r\n");
+    net.settle();
+    assert_eq!(net.n[0].take(c), "", "le réplica n'a pas encore `a`");
+    net.hold = false;
+    net.settle();
+    assert_eq!(net.n[0].take(c), ":1\r\n");
+    net.assert_same("chargé");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
