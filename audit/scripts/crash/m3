@@ -1,0 +1,3 @@
+w.eng=rx w.mode=dump w.fs=btrfs w.n=200 w.pace=0.002 w.rw=8 w.direct=1
+w.eng=vk w.mode=dump w.fs=ext4 w.n=300 w.pace=0.002 w.rw=8
+w.eng=vk w.mode=everysec w.fs=ext4 w.n=400 w.pace=0.012

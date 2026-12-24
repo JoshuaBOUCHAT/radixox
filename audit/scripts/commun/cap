@@ -1,0 +1,30 @@
+#!/bin/bash
+# Usage : cap <agent> commande...
+# audit.slice : 4 threads, 8 Gio, 40 Mio/s d'écriture au total. Au plus MAX_AGENTS agents actifs, une seule commande cargo à la
+# fois, 15 min par commande, pas de nextest (consigne de l'utilisateur), pas de core dump.
+MAX_AGENTS=3
+B=/home/joshua/rust/radixox-audit; L=$B/locks
+a=$1; shift
+case " $* " in *nextest*) echo "cap : pas de nextest, utilise cargo test" >&2; exit 64 ;; esac
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+s=audit-$a.slice; [ "$a" = integ ] && s=audit.slice
+run=(prlimit --core=1:1 systemd-run --user --quiet --scope --slice=$s -p MemorySwapMax=0 -p RuntimeMaxSec=900 -- nice -n 10 "$@")
+[ -n "$AUDIT_SLOT" ] && exec "${run[@]}"
+export AUDIT_SLOT=1
+cargo=0; case " $* " in *cargo*) cargo=1 ;; esac
+others() { local n=0 f; for f in $L/agent-*; do [ "$f" = "$L/agent-$a" ] && continue; flock -n -x "$f" true || n=$((n+1)); done; echo $n; }
+while :; do
+  exec 8>$L/mutex; flock 8
+  exec 9>$L/agent-$a; flock -s 9
+  if [ "$(others 9>&-)" -lt $MAX_AGENTS ]; then
+    [ $cargo = 0 ] && break
+    exec 7>$L/cargo; flock -n 7 && break
+    exec 7>&-
+  fi
+  exec 9>&- 8>&-; sleep 2
+done
+exec 8>&-
+"${run[@]}" 7>&- 9>&- <&0 & p=$!
+trap 'kill -TERM $p 2>/dev/null' TERM INT HUP
+wait $p; r=$?; while kill -0 $p 2>/dev/null; do wait $p; r=$?; done
+exit $r

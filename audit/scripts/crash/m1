@@ -1,0 +1,6 @@
+w.eng=rx w.mode=always w.fs=ext4 w.n=500 w.pace=0.002
+w.eng=rx w.mode=always w.fs=ext4 w.n=500 w.pace=0.002 w.direct=1 w.seed=2
+w.eng=rx w.mode=always w.fs=xfs w.n=500 w.pace=0.002 w.raw=1
+w.eng=rx w.mode=always w.fs=btrfs w.n=300 w.pace=0.002
+w.eng=vk w.mode=always w.fs=ext4 w.n=500 w.pace=0.002
+w.eng=vk w.mode=everysec w.as=always w.fs=ext4 w.n=300 w.pace=0.002

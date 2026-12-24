@@ -1,0 +1,73 @@
+RadixOx RESP Server (io_uring loop) listening on 127.0.0.1:17396
+
+Program received signal SIGSEGV, Segmentation fault.
+core::ptr::read<u32> (src=0x0) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/mod.rs:1755
+1755	        crate::intrinsics::read_via_copy(src)
+#0  core::ptr::read<u32> (src=0x0) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/mod.rs:1755
+#1  core::ptr::const_ptr::{impl#0}::read<u32> (self=0x0) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ptr/const_ptr.rs:1153
+#2  radixox_lib::handle::obj_bytes (a=0, in_pool=<optimized out>) at radixox-lib/src/handle.rs:267
+#3  radixox_lib::handle::Space::bytes (self=<error reading variable: Cannot access memory at address 0x0>, h=<optimized out>) at radixox-lib/src/handle.rs:348
+#4  radixox_lib::handle::bytes (h=<optimized out>) at radixox-lib/src/handle.rs:497
+#5  oxidart::zset::large::member (h=<optimized out>) at oxidart/src/zset/large.rs:24
+#6  oxidart::zset::large::tie (a=<optimized out>, b=<optimized out>) at oxidart/src/zset/large.rs:52
+#7  core::ops::function::Fn::call<fn(u32, u32) -> core::cmp::Ordering, (u32, u32)> () at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ops/function.rs:79
+#8  oxidart::zset::btree::{impl#1}::tie<fn(u32, u32) -> core::cmp::Ordering> (self=<optimized out>, a=<optimized out>, b=<optimized out>) at oxidart/src/zset/btree.rs:279
+#9  oxidart::zset::btree::key_cmp<fn(u32, u32) -> core::cmp::Ordering> (e=38, tie=<optimized out>, h=<optimized out>) at oxidart/src/zset/btree.rs:388
+#10 oxidart::zset::btree::{impl#3}::insert_finger::{closure#0}<fn(u32, u32) -> core::cmp::Ordering> (e=38) at oxidart/src/zset/btree.rs:717
+#11 oxidart::zset::btree::search::{closure#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>> (j=<optimized out>) at oxidart/src/zset/btree.rs:367
+#12 core::ops::function::impls::{impl#3}::call_mut<(usize), oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>> (args=..., self=<optimized out>) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/ops/function.rs:298
+#13 oxidart::zset::btree::tie_narrow::{closure#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>> () at oxidart/src/zset/btree.rs:346
+#14 core::iter::adapters::filter::{impl#3}::count::to_usize::{closure#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>> (x=<optimized out>) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/adapters/filter.rs:138
+#15 core::iter::adapters::map::map_fold::{closure#0}<&usize, usize, usize, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>, core::iter::traits::accum::{impl#48}::sum::{closure_env#0}<core::iter::adapters::map::Map<core::slice::iter::Iter<usize>, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>>>> (acc=0, elt=<optimized out>) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/adapters/map.rs:88
+#16 core::slice::iter::{impl#171}::fold<usize, usize, core::iter::adapters::map::map_fold::{closure_env#0}<&usize, usize, usize, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>, core::iter::traits::accum::{impl#48}::sum::{closure_env#0}<core::iter::adapters::map::Map<core::slice::iter::Iter<usize>, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>>>>> (self=..., init=0, f=...) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/slice/iter/macros.rs:274
+#17 core::iter::adapters::map::{impl#2}::fold<usize, core::slice::iter::Iter<usize>, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>, usize, core::iter::traits::accum::{impl#48}::sum::{closure_env#0}<core::iter::adapters::map::Map<core::slice::iter::Iter<usize>, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>>>> (self=...) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/adapters/map.rs:128
+#18 core::iter::traits::accum::{impl#48}::sum<core::iter::adapters::map::Map<core::slice::iter::Iter<usize>, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>>> (iter=...) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/traits/accum.rs:52
+#19 core::iter::traits::iterator::Iterator::sum<core::iter::adapters::map::Map<core::slice::iter::Iter<usize>, core::iter::adapters::filter::{impl#3}::count::to_usize::{closure_env#0}<&usize, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>>>, usize> (self=...) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/traits/iterator.rs:3670
+#20 core::iter::adapters::filter::{impl#3}::count<core::slice::iter::Iter<usize>, oxidart::zset::btree::tie_narrow::{closure_env#0}<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>>> (self=...) at /home/joshua/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/iter/adapters/filter.rs:142
+#21 oxidart::zset::btree::tie_narrow<&mut oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>> (lo=0, hi=21, piv=..., pred=<optimized out>) at oxidart/src/zset/btree.rs:346
+#22 oxidart::zset::btree::tie_search<oxidart::zset::btree::search::{closure_env#0}<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>>> (lo=0, hi=21, pred=...) at oxidart/src/zset/btree.rs:378
+#23 oxidart::zset::btree::search<41, oxidart::zset::btree::{impl#3}::insert_finger::{closure_env#0}<fn(u32, u32) -> core::cmp::Ordering>> (handles=0x7fa870200958, n=21, scores=<optimized out>, s=<optimized out>, upper=<optimized out>, cmp=...) at oxidart/src/zset/btree.rs:366
+#24 oxidart::zset::btree::BTree::insert_finger<fn(u32, u32) -> core::cmp::Ordering> (self=<optimized out>, l=<optimized out>, s=<optimized out>, h=<optimized out>, tie=0x1) at oxidart/src/zset/btree.rs:717
+rax            0xffff805444800000  -140375561863168
+rbx            0x0                 0
+rcx            0x4000000000        274877906944
+rdx            0x4000000000        274877906944
+rsi            0x0                 0
+rdi            0x7fabbb820e94      140375561997972
+rbp            0x0                 0x0
+rsp            0x7ffffffecd10      0x7ffffffecd10
+r8             0x30                48
+r9             0xc01c000000000000  -4603804719079489536
+r10            0x28                40
+r11            0x1                 1
+r12            0x7fa870200800      140361412380672
+r13            0xc                 12
+r14            0x0                 0
+r15            0x26                38
+rip            0x2a9f30            0x2a9f30 <oxidart::zset::btree::BTree::insert_finger<fn(u32, u32) -> core::cmp::Ordering>+1184>
+eflags         0x10286             [ PF SF IF RF ]
+cs             0x33                51
+ss             0x2b                43
+ds             0x0                 0
+es             0x0                 0
+fs             0x0                 0
+gs             0x0                 0
+k0             0x1                 1
+k1             0xff                255
+k2             0xff                255
+k3             0xe0                224
+k4             0x0                 0
+k5             0xff                255
+k6             0x0                 0
+k7             0x0                 0
+pl3_ssp        <unavailable>
+fs_base        0x5134c0            5321920
+gs_base        0x0                 0
+=> 0x2a9f30 <_RINvMs1_NtNtCs37drzPJeU8z_7oxidart4zset5btreeNtB6_5BTree13insert_fingerNvNtB8_5large3tieEBa_+1184>:	mov    (%rsi),%edx
+   0x2a9f32 <_RINvMs1_NtNtCs37drzPJeU8z_7oxidart4zset5btreeNtB6_5BTree13insert_fingerNvNtB8_5large3tieEBa_+1186>:	add    $0x8,%rsi
+   0x2a9f36 <_RINvMs1_NtNtCs37drzPJeU8z_7oxidart4zset5btreeNtB6_5BTree13insert_fingerNvNtB8_5large3tieEBa_+1190>:	lea    -0x8(%r13),%rax
+   0x2a9f3a <_RINvMs1_NtNtCs37drzPJeU8z_7oxidart4zset5btreeNtB6_5BTree13insert_fingerNvNtB8_5large3tieEBa_+1194>:	sub    %rdx,%r13
+   0x2a9f3d <_RINvMs1_NtNtCs37drzPJeU8z_7oxidart4zset5btreeNtB6_5BTree13insert_fingerNvNtB8_5large3tieEBa_+1197>:	add    $0xfffffffffffffff8,%rdx
+   0x2a9f41 <_RINvMs1_NtNtCs37drzPJeU8z_7oxidart4zset5btreeNtB6_5BTree13insert_fingerNvNtB8_5large3tieEBa_+1201>:	add    $0x8,%rdi
+Kill the program being debugged? (y or n) [answered Y; input not from terminal]
+[Inferior 1 (process 164922) killed]

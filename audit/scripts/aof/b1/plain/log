@@ -1,0 +1,13 @@
+[aof] b1/plain/appendonlydir créé (base.1.rxdb, journal.1.rxj)
+RadixOx RESP Server (io_uring loop) listening on 127.0.0.1:27064
+[repl] nouvelle cible 127.0.0.1:21123
+[repl] 127.0.0.1:21123 : synchronisation complète (autre histoire)
+[bgsave] 0.0 MB bruts (0.0 MB de correctifs) en 366.84µs (parcours 130.86µs), 2 écritures de 64 Kio, CPU 27.56µs ; écriture max 40.84µs, écrivains garés max 0.00ns (0 fois > 10 ms) ; fusion 121.02ms → 0.0 MB (zstd 3 fenêtre 1024 Kio), arène 4100 Kio ; démarrage 93.47µs, tranche max 14.36µs, rename+fsync dossier 6.59ms
+[repl] 127.0.0.1:21123 : envoi du dump (0.0 MB, bloc 1)
+[repl] 127.0.0.1:21123 : dump envoyé, en ligne à partir du bloc 2
+[repl] 127.0.0.1:21123 : dump chargé par la cible
+[aof] journal.1.rxj : non cité par le manifeste, supprimé
+[aof] base.1.rxdb : non cité par le manifeste, supprimé
+[aof] réécriture publiée : base.2.rxdb (seq 1), 1 segment(s)
+[aof] b1/plain/appendonlydir : base base.2.rxdb + 1 segment(s), 3 blocs, 2.1 MB de flux, en 86.12ms
+RadixOx RESP Server (io_uring loop) listening on 127.0.0.1:27064

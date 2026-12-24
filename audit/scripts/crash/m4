@@ -1,0 +1,4 @@
+w.mode=everysec w.fs=ext4 w.n=120 w.pace=0.006 w.nest=10
+w.mode=everysec w.fs=xfs w.n=200 w.pace=0.006 w.direct=1 w.nest=6 w.seed=3
+w.mode=always w.fs=ext4 w.n=250 w.pace=0.002 w.direct=1 w.seed=5
+w.mode=dump w.fs=ext4 w.n=120 w.pace=0.002 w.rw=8 w.seed=5

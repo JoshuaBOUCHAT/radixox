@@ -1,0 +1,12 @@
+#!/bin/bash
+# Pause de 10 s si le bureau attend le disque ou la mémoire, ou s'il reste moins de 6 Gio. Ne touche jamais à une pause posée par l'utilisateur.
+U=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service; mine=0
+trap '[ $mine = 1 ] && systemctl --user thaw audit.slice; exit' TERM INT
+p(){ awk '/^full/{sub("avg10=","",$2); print int($2)}' $U/session.slice/$1.pressure; }
+while sleep 2; do
+  [ "$(cat $U/audit.slice/cgroup.freeze 2>/dev/null)" = 1 ] && continue
+  av=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo); io=$(p io); me=$(p memory)
+  if [ $av -lt 6144 ] || [ $io -ge 20 ] || [ $me -ge 10 ]; then
+    echo "$(date +%T) pause : dispo=${av}Mio io=$io mem=$me"; mine=1; systemctl --user freeze audit.slice; sleep 10; systemctl --user thaw audit.slice; mine=0; sleep 3
+  fi
+done

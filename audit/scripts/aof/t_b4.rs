@@ -1,0 +1,172 @@
+//! Flux de commandes (AOF, réplication) contre l'état servi : cas trouvés par l'audit de
+//! décembre 2026. Le flux rejoué sur un arbre neuf doit redonner l'état du serveur.
+
+use super::*;
+
+/// Serveur avec le flux gardé en mémoire (sans AOF).
+fn journaling() -> Fake {
+    Fake::new(Config { max_conn: 8, reserved: 0, journal: true, ..Config::default() })
+}
+
+/// Le flux fermé, rejoué sur un arbre neuf, redonne l'état servi.
+fn assert_replay_matches(f: &mut Fake, what: &str) {
+    let blocks: Vec<u8> = f.core.journal_mut().unwrap().closed.iter().flat_map(|b| b.iter()).copied().collect();
+    let mut back = replay(&blocks);
+    back.set_now(f.core.art.now);
+    assert_eq!(state(&mut back), state(&mut f.core.art), "{what}");
+}
+
+/// `SPOP k` d'un grand membre : la valeur part de l'arbre, hors du tampon de réponse
+/// (`exec::BIG_REPLY`) ; le `SREM` doit quand même être journalisé, sinon le membre revit.
+#[test]
+fn spop_of_a_big_member_is_journaled() {
+    let big = "m".repeat(crate::exec::BIG_REPLY);
+    let args = |a: &[&str]| resp(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    // seul (chemin normal), puis dans une série de même type (chemin AMAC)
+    for pipeline in [1, 4] {
+        let mut f = journaling();
+        let c = f.connect();
+        for i in 0..pipeline {
+            f.send(c, &args(&["SADD", &format!("s{i}"), &big]));
+        }
+        f.settle();
+        f.take(c);
+        let pops: Vec<u8> = (0..pipeline).flat_map(|i| args(&["SPOP", &format!("s{i}")])).collect();
+        f.send(c, &pops);
+        f.settle();
+        assert_eq!(f.take(c).len(), pipeline * (big.len() + "$1048576\r\n\r\n".len()));
+        assert_eq!(f.core.art.len(), 0);
+        assert_replay_matches(&mut f, "SPOP d'un grand membre");
+    }
+}
+
+/// Flux laissé par une commande de réponse `reply`, relu bloc par bloc et rejoué.
+fn finish_and_replay(raw: &[u8], reply: &[u8], art: &mut OxidArt) -> usize {
+    use crate::exec::journal::{self, Cursor, Stream, apply, read_block};
+    use radixox_lib::cmd::{Cmd, Parse};
+    let Parse::Done(cmd, _) = Cmd::parse(raw) else { panic!("commande de test") };
+    let mut s = Stream::default();
+    journal::finish(journal::plan(&cmd), reply, None, raw, 1, &mut s);
+    s.end_turn();
+    let mut cur = Cursor::default();
+    for b in &s.closed {
+        let (_, payload) = read_block(b, &mut cur).expect("bloc lisible");
+        apply(art, payload).expect("charge rejouable");
+    }
+    s.closed.len()
+}
+
+/// `SPOP k n` au-delà de ce qu'une commande peut porter d'arguments : un seul `SREM` serait
+/// refusé au rejeu (`invalid multibulk length`), le serveur ne redémarrerait plus.
+#[test]
+fn huge_spop_count_is_replayable() {
+    let n = radixox_lib::cmd::MAX_MULTIBULK_LEN + 5;
+    let mut reply = format!("*{n}\r\n").into_bytes();
+    for i in 0..n {
+        let m = i.to_string();
+        reply.extend_from_slice(format!("${}\r\n{m}\r\n", m.len()).as_bytes());
+    }
+    let mut art = OxidArt::new();
+    // les derniers tirés, et un membre qui reste
+    let last = [(n - 1).to_string(), "reste".into()];
+    for m in ["0", &last[0], &last[1]] {
+        let mut out = Vec::new();
+        let mut client = Client::new();
+        client.authed = true;
+        let raw = resp(&["SADD".into(), "s".into(), m.into()]);
+        let radixox_lib::cmd::Parse::Done(cmd, _) = radixox_lib::cmd::Cmd::parse(&raw) else { panic!() };
+        execute_into(cmd, &mut art, &mut client, &mut out);
+    }
+    finish_and_replay(format!("SPOP s {n}\r\n").as_bytes(), &reply, &mut art);
+    assert_eq!(state(&mut art), [r#"s set ["reste"] KeyWithoutTtl"#]);
+}
+
+// ── Écrivain de l'AOF : erreurs (DURABILITY_DESIGN.md §7.7, §8) ─────────────
+
+use crate::exec::aof::{self, AofOp, AofWriter, Fsync};
+use crate::exec::journal::Stream;
+
+/// Un écrivain sur un AOF neuf, conduit à la main.
+struct Bench {
+    dir: std::path::PathBuf,
+    w: AofWriter,
+    s: Stream,
+    now: Instant,
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let dir = test_dir(name);
+        let res = aof::create(&mut OxidArt::new(), p(&dir)).unwrap();
+        let w = AofWriter::open(p(&dir), &res, Fsync::EverySec).unwrap();
+        Self { dir, w, s: Stream::new(res.cursor), now: Instant::now() }
+    }
+
+    fn push(&mut self, cmd: &str) {
+        self.s.push(1, format!("{cmd}\r\n").as_bytes());
+        self.s.end_turn();
+    }
+
+    /// Exécute tout ce que l'écrivain demande ; les fsync rendent `sync`.
+    fn drive(&mut self, sync: i32) {
+        loop {
+            let mut idle = true;
+            while let Some(op) = self.w.next_op(&mut self.s, self.now) {
+                idle = false;
+                match op {
+                    AofOp::Write { fd, off, .. } => {
+                        let n = kpwrite(fd, self.w.writing(), off);
+                        self.w.write_done(n, self.now);
+                    }
+                    AofOp::Sync { .. } => self.w.sync_done(sync),
+                }
+            }
+            if let Some(mut t) = self.w.next_fs(self.now) {
+                idle = false;
+                t.run_blocking();
+                self.w.fs_done(t, self.now);
+            }
+            if idle {
+                return;
+            }
+        }
+    }
+
+    fn second(&mut self) {
+        self.now += Duration::from_secs(1);
+        self.w.tick();
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Un fsync raté sur le segment d'après la coupure : la base publiée ensuite ne contient pas
+/// ces blocs, l'erreur reste jusqu'à une base qui les contient.
+#[test]
+fn published_base_only_clears_the_fsync_errors_it_covers() {
+    const EIO: i32 = -5;
+    let mut b = Bench::new("aof-fsync-err");
+    b.push("SET a 1");
+    let first = b.w.begin_rewrite(&mut b.s);
+    b.drive(0);
+    // rotation finie, la base se fabrique encore ; le fsync du nouveau segment échoue
+    b.push("SET a 2");
+    b.second();
+    b.drive(EIO);
+    assert!(b.w.error().is_some());
+    b.w.rewrite_done(&first, true);
+    b.drive(0);
+    assert!(b.w.error().is_some(), "SET a 2 n'est ni fsyncé, ni dans la base");
+    // la réécriture suivante le contient
+    let second = b.w.begin_rewrite(&mut b.s);
+    b.drive(0);
+    b.w.rewrite_done(&second, true);
+    b.drive(0);
+    assert_eq!(b.w.error(), None);
+}
+
+/// Rotation ratée une fois (disque plein…) sans rien d'autre à écrire : une fois refaite,

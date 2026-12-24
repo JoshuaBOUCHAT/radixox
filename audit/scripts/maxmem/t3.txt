@@ -1,0 +1,32 @@
+thread '<unnamed>' (118683) panicked at radixox/tests/maxmemory.rs:988:55:
+called `Result::unwrap()` on an `Err` value: Os { code: 104, kind: ConnectionReset, message: "Connection reset by peer" }
+thread 'writes_keep_evicting_during_a_save' (118671) panicked at radixox/tests/maxmemory.rs:71:49:
+called `Result::unwrap()` on an `Err` value: OOM: command not allowed when used memory > 'maxmemory'.
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 5.53s
+total : 3887993 écritures, 8700 avant T0, 3880828 évictions, 2 -OOM, pic 51824 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 11.67s
+total : 3734868 écritures, 9000 avant T0, 3708017 évictions, 3 -OOM, pic 56484 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 23.96s
+total : 1360850 écritures, 9000 avant T0, 1360040 évictions, 0 -OOM, pic 51604 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 8.18s
+thread 'writes_keep_evicting_during_a_save' (121701) panicked at radixox/tests/maxmemory.rs:71:49:
+called `Result::unwrap()` on an `Err` value: OOM: command not allowed when used memory > 'maxmemory'.
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 6.80s
+total : 2284813 écritures, 9500 avant T0, 2284890 évictions, 0 -OOM, pic 50544 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 7.38s
+total : 422690 écritures, 9200 avant T0, 422600 évictions, 0 -OOM, pic 43744 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 2.99s
+total : 314957 écritures, 8100 avant T0, 318110 évictions, 0 -OOM, pic 46272 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.10s
+total : 562249 écritures, 7700 avant T0, 562080 évictions, 0 -OOM, pic 44628 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 2.94s
+total : 506224 écritures, 11100 avant T0, 508450 évictions, 0 -OOM, pic 43996 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.50s
+total : 207285 écritures, 7300 avant T0, 227308 évictions, 2 -OOM, pic 48004 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 5.78s
+total : 257605 écritures, 9600 avant T0, 262470 évictions, 0 -OOM, pic 48268 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.20s
+total : 501459 écritures, 9000 avant T0, 524958 évictions, 2 -OOM, pic 53424 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 5.02s
+total : 555943 écritures, 10000 avant T0, 560220 évictions, 0 -OOM, pic 43712 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.28s

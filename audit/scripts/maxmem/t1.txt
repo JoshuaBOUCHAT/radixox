@@ -1,0 +1,23 @@
+total : 3352525 écritures, 10800 avant T0, 3331107 évictions, 13 -OOM, pic 55708 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 21.63s
+total : 670685 écritures, 9100 avant T0, 674960 évictions, 0 -OOM, pic 51752 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 5.49s
+thread '<unnamed>' (105470) panicked at radixox/tests/maxmemory.rs:988:55:
+thread 'writes_keep_evicting_during_a_save' (104938) panicked at radixox/tests/maxmemory.rs:1006:22:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 8.38s
+total : 609069 écritures, 4900 avant T0, 608370 évictions, 0 -OOM, pic 50800 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.69s
+total : 809796 écritures, 10300 avant T0, 812690 évictions, 0 -OOM, pic 43888 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.46s
+thread 'writes_keep_evicting_during_a_save' (107901) panicked at radixox/tests/maxmemory.rs:71:49:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 17.11s
+thread 'writes_keep_evicting_during_a_save' (109050) panicked at radixox/tests/maxmemory.rs:71:49:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 4.12s
+thread '<unnamed>' (109266) panicked at radixox/tests/maxmemory.rs:988:55:
+thread 'writes_keep_evicting_during_a_save' (109209) panicked at radixox/tests/maxmemory.rs:1006:22:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 37.60s
+thread '<unnamed>' (111224) panicked at radixox/tests/maxmemory.rs:988:55:
+thread 'writes_keep_evicting_during_a_save' (111116) panicked at radixox/tests/maxmemory.rs:1006:22:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 23.58s
+total : 1644669 écritures, 7900 avant T0, 1642409 évictions, 1 -OOM, pic 49580 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 7.46s

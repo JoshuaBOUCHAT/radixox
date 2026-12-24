@@ -1,0 +1,6 @@
+w.eng=rx w.mode=everysec w.fs=ext4 w.n=500 w.pace=0.012
+w.eng=rx w.mode=everysec w.fs=xfs w.n=350 w.pace=0.012 w.direct=1
+w.eng=rx w.mode=continuous w.fs=ext4 w.n=500 w.pace=0.004
+w.eng=rx w.mode=no w.fs=ext4 w.n=400 w.pace=0.004
+w.eng=rx w.mode=dump w.fs=ext4 w.n=300 w.pace=0.002 w.rw=8
+w.eng=rx w.mode=dump w.fs=xfs w.n=200 w.pace=0.002 w.rw=8 w.raw=1 w.direct=1

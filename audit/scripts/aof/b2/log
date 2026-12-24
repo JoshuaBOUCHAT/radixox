@@ -1,0 +1,4 @@
+[aof] b2/appendonlydir créé (base.1.rxdb, journal.1.rxj)
+RadixOx RESP Server (io_uring loop) listening on 127.0.0.1:23393
+[aof] b2/appendonlydir : base base.1.rxdb + 1 segment(s), 12 blocs, 26.4 MB de flux, en 1.56s
+RadixOx RESP Server (io_uring loop) listening on 127.0.0.1:23393
