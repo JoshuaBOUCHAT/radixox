@@ -35,8 +35,9 @@ struct BSave {
     t0: BitSet,
     /// Bitsets présents à T0 dont le parcours n'a pas commencé.
     pending: BitSet,
-    /// Bitset en cours de parcours, et sa première tranche pas encore écrite.
-    walking: Option<(u32, u64)>,
+    /// Bitsets en cours de parcours, et leur première tranche pas encore écrite : deux au
+    /// plus, celui du parcours principal et celui de la pile des grosses valeurs.
+    walking: Vec<(u32, u64)>,
     /// Tranches vidées `(bitset, tranche)`.
     flushed: BTreeSet<(u32, u64)>,
     parts: Vec<u8>,
@@ -64,7 +65,7 @@ pub(crate) fn begin() {
     assert!(!s.active, "save des bitsets déjà en cours");
     super::slab_occupancy(s.t0.words_mut());
     super::slab_occupancy(s.pending.words_mut());
-    s.walking = None;
+    s.walking.clear();
     s.parts.clear();
     s.active = true;
 }
@@ -74,7 +75,7 @@ pub(crate) fn end() {
     s.active = false;
     s.t0 = BitSet::default();
     s.pending = BitSet::default();
-    s.walking = None;
+    s.walking = Vec::new();
     s.flushed = BTreeSet::new();
     s.parts = Vec::new();
 }
@@ -116,7 +117,7 @@ pub(crate) fn before_write(idx: u32, off: u32) {
 
 #[cold]
 fn flush_unit(s: &mut BSave, idx: u32, u: u64) {
-    let unwalked = s.pending.get(idx as usize) || s.walking.is_some_and(|(w, next)| w == idx && u >= next);
+    let unwalked = s.pending.get(idx as usize) || s.walking.iter().any(|&(w, next)| w == idx && u >= next);
     if !unwalked || !s.flushed.insert((idx, u)) {
         return;
     }
@@ -210,13 +211,13 @@ impl BSer {
             let k = if s.flushed.contains(&(self.idx, u)) { 0 } else { put_unit(out, self.idx, u * UNIT, (u + 1) * UNIT) };
             *budget = budget.saturating_sub(1 + k as u32);
             self.next = u + 1;
-            s.walking = Some((self.idx, self.next));
         }
-        s.walking = Some((self.idx, self.next));
+        // aucune écriture ne passe pendant la tranche : la position suffit à sa fin
+        s.walking.retain(|&(w, _)| w != self.idx);
         if self.next < END / UNIT {
+            s.walking.push((self.idx, self.next));
             return false;
         }
-        s.walking = None;
         out.push(0);
         true
     }
