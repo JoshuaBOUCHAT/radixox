@@ -164,6 +164,13 @@ struct Server {
     stop: Option<bool>,
 }
 
+/// Échec passager d'`io_uring_enter` : signal, CQ débordée, ou mémoire du noyau qui manque
+/// un instant (`EAGAIN`). Rien n'est perdu, les SQE restent en file pour l'appel suivant ;
+/// s'arrêter là couperait tous les clients.
+fn transient(e: Errno) -> bool {
+    [Errno::TIME, Errno::INTR, Errno::BUSY, Errno::AGAIN].contains(&e)
+}
+
 /// Arrêt propre sur signal : la `signalfd` est lue par io_uring ; à réception,
 /// SAVE bloquante puis sortie. Un second signal pendant la save sort tout de
 /// suite.
@@ -456,7 +463,6 @@ impl Server {
         Sqe::write(Target::Fd(fd), buf.as_ptr(), buf.len() as u32, off).user_data(user_data)
     }
 
-    /// Place pour `n` SQE consécutives (une chaîne liée) sans soumission entre.
     /// Recv d'une connexion : multishot (défaut), ou simple sur io-wq. Le recv
     /// simple rend `more = false` à chaque CQE : le cœur le réarme comme un
     /// multishot terminé. Les deux choisissent leur tampon dans notre anneau.
@@ -468,13 +474,22 @@ impl Server {
         }
     }
 
+    /// Soumet la SQ sans attendre ; un échec passager laisse les SQE en file.
+    fn submit(&self) -> Result<()> {
+        match self.ring.submit() {
+            Err(e) if !transient(e) => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Place pour `n` SQE consécutives (une chaîne liée) sans soumission entre.
     fn reserve_sqes(&mut self, n: usize) -> Result<()> {
         loop {
             let free = self.ring.sq_capacity() - self.ring.sq_len();
             if free >= n {
                 return Ok(());
             }
-            self.ring.submit()?;
+            self.submit()?;
         }
     }
 
@@ -482,7 +497,7 @@ impl Server {
         // SAFETY: les tampons visés (envoi, fds) vivent jusqu'au CQE.
         while unsafe { self.ring.push(sqe) }.is_err() {
             // SQ pleine en plein tour : on soumet et on continue (§16).
-            self.ring.submit()?;
+            self.submit()?;
         }
         Ok(())
     }
@@ -550,7 +565,11 @@ impl Server {
             if !self.core.fs_pending() {
                 return Ok(());
             }
-            self.ring.submit_and_wait(1)?;
+            if let Err(e) = self.ring.submit_and_wait(1)
+                && !transient(e)
+            {
+                return Err(e.into());
+            }
             self.harvest();
         }
     }
@@ -598,7 +617,7 @@ impl Server {
             while self.core.run_batch() && slices < MAX_SLICES {
                 self.core.flush();
                 self.submit_ops()?;
-                self.ring.submit()?;
+                self.submit()?;
                 slices += 1;
             }
             if self.core.has_jobs() {
@@ -606,7 +625,7 @@ impl Server {
                 // chacune attendrait la tranche (p99 sous BGSAVE ×1,6 mesuré).
                 self.core.flush();
                 self.submit_ops()?;
-                self.ring.submit()?;
+                self.submit()?;
                 self.core.run_jobs();
             }
             self.core.flush();
@@ -615,7 +634,7 @@ impl Server {
                 // Les réponses du tour partent avant : le travail de fond peut
                 // durer jusqu'à IDLE_WORK_MAX.
                 if !self.ring.sq_is_empty() {
-                    self.ring.submit()?;
+                    self.submit()?;
                 }
                 self.idle_work();
             }
@@ -631,7 +650,7 @@ impl Server {
                 self.ring.submit()
             };
             if let Err(e) = res
-                && ![Errno::TIME, Errno::INTR, Errno::BUSY].contains(&e)
+                && !transient(e)
             {
                 return Err(e.into());
             }
