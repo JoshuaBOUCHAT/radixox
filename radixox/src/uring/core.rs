@@ -1635,7 +1635,7 @@ impl Core {
     }
 
     /// Ferme, par tranches, les connexions qui n'ont rien envoyé depuis
-    /// `idle_timeout` (y compris une frame partielle qui n'avance plus).
+    /// `idle_timeout` (y compris une frame partielle qui n'avance plus), ni rien lu.
     /// Pas un timer par connexion : un balayage, comme le `clientsCron` de Redis.
     fn sweep_idle(&mut self) {
         let Some(limit) = self.cfg.idle_timeout else { return };
@@ -1647,7 +1647,11 @@ impl Core {
             let slot = self.sweep_pos as Slot;
             self.sweep_pos = (self.sweep_pos + 1) % n;
             let o = &self.outs[slot as usize];
-            if o.mode == Mode::Normal && self.now.saturating_duration_since(o.last_active) > limit {
+            // Comme Redis, jamais un client qui attend le serveur : abonné, bloqué, en
+            // `WAIT`, parqué, suspendu, ni un lien de réplication. La fin d'un envoi compte aussi.
+            let waits = o.parked() || o.subs != 0 || o.link || self.ins[slot as usize].throttled;
+            let last = o.last_active.max(o.out_progress);
+            if o.mode == Mode::Normal && !waits && self.now.saturating_duration_since(last) > limit {
                 self.drain(slot);
             }
         }

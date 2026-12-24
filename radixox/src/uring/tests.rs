@@ -3405,6 +3405,32 @@ fn served_waits_do_not_pile_up_timers() {
     assert!(f.core.timers_len() < 200, "{} minuteurs", f.core.timers_len());
 }
 
+/// `timeout` de Redis : jamais un abonné, un client bloqué, en `WAIT` ou parqué.
+#[test]
+fn idle_timeout_spares_waiting_clients() {
+    let mut f = Fake::new(Config { max_conn: 8, idle_timeout: Some(Duration::from_secs(5)), ..Config::default() });
+    let (sub, blocked, mute, p) = (f.connect(), f.connect(), f.connect(), f.connect());
+    f.send(sub, b"SUBSCRIBE ch\r\n");
+    f.send(blocked, b"BLPOP q 0\r\n");
+    f.settle();
+    f.take(sub);
+    for _ in 0..7 {
+        f.send(p, b"PING\r\n");
+        f.settle();
+        advance(&mut f, 1_000);
+    }
+    assert!(f.closed_with(mute).is_some(), "connexion muette fermée");
+    f.take(p);
+    f.send(p, b"PUBLISH ch m\r\nLPUSH q x\r\n");
+    f.settle();
+    assert_eq!(f.take(p), ":1\r\n:1\r\n");
+    assert_eq!(f.take(sub), message_frame("ch", "m"));
+    assert_eq!(f.take(blocked), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n");
+    // servie : le délai repart de là, pas de la dernière réception
+    advance(&mut f, 1_000);
+    assert_eq!(f.core.mode(blocked), Mode::Normal);
+}
+
 /// Connexion coupée au milieu des suites d'une fenêtre (limite de sortie) : un SUBSCRIBE
 /// qui suit ne l'inscrit pas, sinon l'inscription survit au slot.
 #[test]
