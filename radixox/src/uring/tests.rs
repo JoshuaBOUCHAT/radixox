@@ -3405,6 +3405,33 @@ fn served_waits_do_not_pile_up_timers() {
     assert!(f.core.timers_len() < 200, "{} minuteurs", f.core.timers_len());
 }
 
+/// Connexion coupée au milieu des suites d'une fenêtre (limite de sortie) : un SUBSCRIBE
+/// qui suit ne l'inscrit pas, sinon l'inscription survit au slot.
+#[test]
+fn subscribe_after_drain_in_same_window_leaves_nothing() {
+    let mut f = Fake::new(Config {
+        max_conn: 8,
+        client_output_limit: 1_000,
+        flush_early: 100,
+        ..Config::default()
+    });
+    let (c, p) = (f.connect(), f.connect());
+    f.send(p, &cmd(&["SET", "big", &"x".repeat(3_000)]));
+    f.settle();
+    f.send(c, b"GET big\r\nSUBSCRIBE ch\r\n");
+    f.settle();
+    assert!(f.closed_with(c).is_some(), "au-delà de sa limite de sortie");
+    f.take(p);
+    let n = f.connect();
+    assert_eq!(n, c, "slot repris");
+    f.send(n, b"SUBSCRIBE ch\r\n");
+    f.settle();
+    f.send(p, b"PUBLISH ch m\r\n");
+    f.settle();
+    assert_eq!(f.take(p), ":1\r\n");
+    assert!(f.take(n).ends_with(&message_frame("ch", "m")));
+}
+
 /// Connexions en attente de place sous `maxmemory` : elles ne dépassent pas les slots
 /// (`RADIXOX_MAXCLIENTS` ou `RLIMIT_NOFILE` bas), sinon « slot libre » panique.
 #[test]

@@ -3497,6 +3497,12 @@ impl Core {
 
     fn finish_frame(&mut self, slot: Slot, after: After) {
         let s = slot as usize;
+        // Coupée par la suite d'une frame précédente de la même fenêtre (limite de sortie,
+        // abonné trop lent) : l'inscrire laisserait une entrée que plus rien ne retire.
+        let after = match after {
+            After::Subscribe(_) | After::PSubscribe(_) | After::Wait { .. } if !self.live(slot) => After::Continue,
+            after => after,
+        };
         match after {
             After::Continue => {}
             After::Barrier => self.outs[s].stop_turn = self.turn,
@@ -3670,8 +3676,12 @@ impl Core {
                 }
             }
         }
+        let live = self.live(slot);
         let o = &mut self.outs[s];
-        if !o.nothing_to_send() {
+        if !live {
+            // rien ne part plus d'une connexion coupée, son slot peut déjà être rendu
+            o.out.clear();
+        } else if !o.nothing_to_send() {
             if o.out.len() + o.segs_len() >= self.cfg.flush_early && !o.send_in_flight() && o.holds.is_empty() {
                 self.send(slot);
             } else if !o.dirty {
@@ -3679,6 +3689,11 @@ impl Core {
                 self.dirty.push(slot);
             }
         }
+    }
+
+    /// La connexion peut encore exécuter et répondre.
+    fn live(&self, slot: Slot) -> bool {
+        matches!(self.outs[slot as usize].mode, Mode::Normal | Mode::Closing)
     }
 
     // ── Pub/Sub (§10) ────────────────────────────────────────────────────
