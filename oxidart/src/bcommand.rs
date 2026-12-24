@@ -86,6 +86,24 @@ impl OxidArt {
         Ok(old)
     }
 
+    /// Octets que SETBIT à 1 peut allouer d'un coup en plus du coût d'une petite écriture
+    /// (admission `maxmemory`).
+    pub fn setbit_cost(&mut self, key: &[u8], off: u32) -> u64 {
+        self.bitset_idx(key).ok().flatten().map_or(0, |i| bitset::get(i).set_cost(off))
+    }
+
+    /// Octets que BITOP peut allouer, au plus (admission `maxmemory`).
+    pub fn bitop_cost(&mut self, op: BitOp, keys: &[&[u8]]) -> u64 {
+        let mut srcs = Vec::with_capacity(keys.len());
+        for k in keys {
+            match self.bitset_idx(k) {
+                Ok(i) => srcs.extend(i.map(|i| (bitset::get(i).count(), bitset::get(i).byte_len() * 8))),
+                Err(_) => return 0, // WRONGTYPE, rien n'est alloué
+            }
+        }
+        bitset::op::cost(op, srcs.into_iter())
+    }
+
     pub fn cmd_getbit(&mut self, key: &[u8], off: u32) -> Result<bool, RedisType> {
         Ok(self.bitset_idx(key)?.is_some_and(|i| bitset::get(i).get(off)))
     }

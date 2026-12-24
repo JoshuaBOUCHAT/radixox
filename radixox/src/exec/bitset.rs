@@ -38,10 +38,14 @@ pub fn cmd_bitcount(art: &mut OxidArt, key: &[u8], range: Option<(i64, i64, bool
     }
 }
 
-pub fn cmd_bitop(art: &mut OxidArt, op: u8, dest: &[u8], keys: &[&[u8]]) -> Frame {
+/// Opération de `Cmd::BitOp`.
+pub fn op_of(op: u8) -> oxidart::bcommand::BitOp {
     use oxidart::bcommand::BitOp;
-    let op = [BitOp::And, BitOp::Or, BitOp::Xor, BitOp::Not][op as usize];
-    match art.cmd_bitop(op, dest, keys) {
+    [BitOp::And, BitOp::Or, BitOp::Xor, BitOp::Not][op as usize]
+}
+
+pub fn cmd_bitop(art: &mut OxidArt, op: u8, dest: &[u8], keys: &[&[u8]]) -> Frame {
+    match art.cmd_bitop(op_of(op), dest, keys) {
         Ok(n) => Frame::Integer(n as i64),
         Err(t) => wrongtype(t),
     }

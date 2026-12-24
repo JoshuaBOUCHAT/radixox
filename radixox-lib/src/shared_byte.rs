@@ -114,6 +114,19 @@ impl SharedByte {
         Self::copy_of(data.as_ref(), false)
     }
 
+    /// `len` octets à zéro, écrits par `f` : une valeur composée (APPEND, SETRANGE) sans
+    /// tampon intermédiaire de même taille.
+    pub fn build(len: usize, f: impl FnOnce(&mut [u8])) -> Self {
+        // SAFETY: objet neuf de `len` octets, mis à zéro avant d'être prêté ; personne d'autre
+        // ne le voit.
+        unsafe {
+            let sb = Self::alloc(len, false);
+            core::ptr::write_bytes(sb.ptr.as_ptr(), 0, len);
+            f(core::slice::from_raw_parts_mut(sb.ptr.as_ptr(), len));
+            sb
+        }
+    }
+
     /// Toujours la forme longue, quelle que soit la taille : pour les `SharedByte` qui
     /// vivent longtemps hors de l'arbre, que le GC ne voit pas (MEMORY_ARCH.md §16.9).
     pub fn from_slice_external(data: impl AsRef<[u8]>) -> Self {

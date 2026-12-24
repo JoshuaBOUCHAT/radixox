@@ -2202,6 +2202,17 @@ impl<'a> Cmd<'a> {
         )
     }
 
+    /// Garde de la mémoire au nom de la connexion, hors des données : noms d'abonnements,
+    /// clés attendues, nom du client. Rend le nombre de noms gardés (0 : rien).
+    pub fn kept_names(&self) -> usize {
+        match self {
+            Cmd::Subscribe(n) | Cmd::PSubscribe(n) => n.len(),
+            Cmd::BPop { keys, .. } | Cmd::BZPop { keys, .. } => keys.len(),
+            Cmd::Client(_) | Cmd::Hello(_) => 1,
+            _ => 0,
+        }
+    }
+
     pub fn write_weight(&self) -> u64 {
         let n = match self {
             Cmd::Set { .. }
