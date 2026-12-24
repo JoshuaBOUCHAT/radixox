@@ -11,7 +11,7 @@ compile_error!("radixox sans libc : Linux x86_64 seulement (`_start` en assemble
 extern crate radixox_mem;
 
 // Le noyau saute ici avec `rsp` sur `argc` (puis `argv`, `envp`, auxv), aligné sur 16.
-// Rien à lire : l'environnement vient de `/proc/self/environ` (`radixox_lib::sys::env`).
+// Cette adresse est passée à `start`, qui y prend l'environnement.
 // `rbp` à zéro (fin de la chaîne des cadres), pile réalignée, appel de `start`, qui ne
 // rend pas la main.
 core::arch::global_asm!(
@@ -19,6 +19,7 @@ core::arch::global_asm!(
     ".type _start, @function",
     "_start:",
     "xor ebp, ebp",
+    "mov rdi, rsp",
     "and rsp, -16",
     "call {start}",
     "ud2",
@@ -59,7 +60,9 @@ extern "C" fn __stack_chk_fail() -> ! {
     radixox_lib::sys::abort()
 }
 
-extern "C" fn start() -> ! {
+extern "C" fn start(sp: *const usize) -> ! {
+    // SAFETY: pile initiale, donnée par `_start` ; personne n'y réécrit.
+    unsafe { radixox_lib::sys::init_env_from_stack(sp) };
     init_tls();
     match radixox::server::main() {
         Ok(()) => radixox_lib::sys::exit(0),
