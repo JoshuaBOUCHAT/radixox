@@ -122,7 +122,9 @@ fn encode_frame(dst: &mut Vec<u8>, frame: &SharedFrame) {
         }
         SharedFrame::Error(s) => {
             dst.push(b'-');
-            dst.extend_from_slice(s.as_bytes());
+            // Un message cite parfois des octets du client (nom de commande, option) : un
+            // CR ou LF y couperait la réponse en deux. Remplacés par une espace, comme Redis.
+            dst.extend(s.bytes().map(|b| if matches!(b, b'\r' | b'\n') { b' ' } else { b }));
             dst.extend_from_slice(b"\r\n");
         }
         SharedFrame::Integer(i) => {

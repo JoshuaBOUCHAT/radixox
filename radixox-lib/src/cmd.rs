@@ -2052,9 +2052,14 @@ pub enum CmdError {
     Unsupported,
 }
 
+/// Octets d'un nom reçu cités dans un message d'erreur (comme Redis) : un nom peut faire
+/// jusqu'à la taille d'un bulk, et triple s'il n'est pas UTF-8.
+const ERROR_NAME_MAX: usize = 128;
+
 impl CmdError {
     /// Message d'erreur RESP (sans le `-` initial), comme Redis.
     pub fn message(self, raw_name: &[u8]) -> String {
+        let raw_name = &raw_name[..raw_name.len().min(ERROR_NAME_MAX)];
         let name = String::from_utf8_lossy(raw_name).to_ascii_lowercase();
         match self {
             CmdError::Unknown => format!("ERR unknown command '{name}'"),

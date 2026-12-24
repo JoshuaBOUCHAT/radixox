@@ -99,3 +99,29 @@ fn config_get_with_many_stars_answers() {
     let r = "*0\r\n+PONG\r\n";
     assert_eq!(reply(format!("CONFIG GET {}!\r\nPING\r\n", "*".repeat(5000)).as_bytes(), r.len()), r);
 }
+
+/// Un nom cité dans une erreur ne coupe pas la réponse en deux, et y est tronqué.
+#[test]
+fn error_replies_do_not_echo_line_breaks() {
+    let bad = b"a\r\n+OK\r\n";
+    let bulk = |s: &[u8]| [format!("${}\r\n", s.len()).as_bytes(), s, b"\r\n"].concat();
+    for (args, r) in [
+        (vec![&bad[..]], "-ERR unknown command 'a  +ok  '\r\n"),
+        (vec![b"HELLO", b"3", &bad[..]], ""),
+        (vec![b"CLIENT", &bad[..]], ""),
+        (vec![b"EXPIRE", b"k", b"1", &bad[..]], "-ERR Unsupported option a  +OK  \r\n"),
+        (vec![b"PUBSUB", &bad[..]], ""),
+        (vec![b"CONFIG", b"SET", &bad[..], &bad[..]], ""),
+    ] {
+        let mut req = format!("*{}\r\n", args.len()).into_bytes();
+        args.iter().for_each(|a| req.extend(bulk(a)));
+        req.extend_from_slice(b"QUIT\r\n");
+        let out = until_close(&req);
+        assert!(out.starts_with(r), "{out:?}");
+        assert!(out.starts_with('-') && out.ends_with("\r\n+OK\r\n"), "{out:?}");
+        assert_eq!(out.matches("\r\n").count(), 2, "{out:?}");
+    }
+    let long = vec![0xffu8; 100_000];
+    let out = until_close(&[b"*1\r\n", &bulk(&long)[..], b"QUIT\r\n"].concat());
+    assert!(out.len() < 1000, "{} octets", out.len());
+}
