@@ -189,3 +189,49 @@ fn rotation_that_succeeds_on_retry_accepts_writes_again() {
     assert_eq!(manifest_of(&b.dir).incrs, [aof::segment_name(2)]);
     assert_eq!(b.w.error(), None, "plus rien ne lève l'erreur : aucune écriture n'est acceptée");
 }
+
+// ── Promotion, WAIT (§10) ───────────────────────────────────────────────────
+
+/// Deux nœuds reliés et synchronisés, le second avec un AOF dans `dir/aof`.
+fn synced_pair(dir: &std::path::Path) -> (Net, Slot) {
+    let cfg = Config { max_conn: 16, reserved: 1, ..Config::default() };
+    let mut net = Net::with_dirs(cfg.clone(), 2, dir);
+    net.n[1] = fake_with_aof(&dir.join("aof"), Config { dir: Some(p(&dir.join("n1")).into()), ..cfg });
+    net.n[0].wall = Some(1_000);
+    let c = net.n[0].connect();
+    Net::cmd(&mut net.n[0], c, b"SET a 1\r\n");
+    Net::cmd(&mut net.n[0], c, b"REPLICATE 127.0.0.1 7001\r\n");
+    net.settle_all();
+    net.assert_same("synchronisé");
+    (net, c)
+}
+
+/// Promotion d'un réplica avec AOF : tant que son manifeste le dit réplica, aucune écriture
+/// locale n'est dans ses fichiers. Sinon, relancé à ce moment, il se dirait à jour de
+/// l'ancienne source à un `seq` qui n'est pas le sien : reprise partielle sur un autre état.
+#[test]
+fn promoted_replica_writes_nothing_local_before_its_manifest_says_so() {
+    let dir = test_dir("aof-promote");
+    let (mut net, c) = synced_pair(&dir);
+    let aof_dir = dir.join("aof");
+    let seq = |f: &mut Fake, c: Slot| info_field(&Net::cmd(f, c, b"INFO\r\n"), "repl_seq").unwrap();
+    let r = net.n[1].connect();
+    let source_seq: u64 = seq(&mut net.n[0], c).parse().unwrap();
+    // disque lent pour les manifestes ; le segment, lui, s'écrit
+    net.n[1].fs_stalled = true;
+    assert_eq!(Net::cmd(&mut net.n[1], r, b"REPLICAOF NO ONE\r\nSET a local\r\nSET b local\r\n"), "+OK\r\n+OK\r\n+OK\r\n");
+    net.settle();
+    assert!(manifest_of(&aof_dir).follow.is_some());
+    let mut art = OxidArt::new();
+    let res = aof::recover(&mut art, p(&aof_dir), true).unwrap().unwrap();
+    assert_eq!(res.cursor.seq, source_seq, "blocs locaux sous l'histoire de la source");
+    // le manifeste passe : tout part
+    net.n[1].fs_stalled = false;
+    net.settle();
+    assert_eq!(manifest_of(&aof_dir).follow, None);
+    assert_eq!(net.n[1].core.aof_pending(), 0);
+    let (got, _) = recover_state(&aof_dir, 1_000, false).unwrap();
+    assert_eq!(got, ["a str local KeyWithoutTtl", "b str local KeyWithoutTtl"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
