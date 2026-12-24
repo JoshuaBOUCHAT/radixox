@@ -495,6 +495,8 @@ pub struct AofWriter {
     pub durable: u64,
     write_err: Option<String>,
     fsync_err: Option<String>,
+    /// Fin de ce que le fsync raté a pu perdre : une base la contenant lève l'erreur.
+    fsync_err_upto: u64,
     /// Après une erreur d'écriture : pas de nouvel essai avant.
     retry_at: Option<radixox_lib::sys::Instant>,
     base_size: u64,
@@ -554,6 +556,7 @@ impl AofWriter {
             durable: res.cursor.offset,
             write_err: None,
             fsync_err: None,
+            fsync_err_upto: 0,
             retry_at: None,
             base_size,
             delayed_fsync: 0,
@@ -673,7 +676,10 @@ impl AofWriter {
                 }
                 // Tout ce qui précède la base est dans un fichier neuf, fsyncé : un
                 // fsync raté plus tôt ne compte plus que pour les blocs d'après.
-                if self.fsync_err.take().is_some() {
+                // Raté dans un segment d'après la coupure : la base ne contient pas ces
+                // blocs, il faut encore une réécriture.
+                if self.fsync_err.is_some() && pos.offset >= self.fsync_err_upto {
+                    self.fsync_err = None;
                     rx_eprintln!("[aof] nouvelle base publiée : écritures de nouveau acceptées");
                 }
                 rx_eprintln!("[aof] réécriture publiée : {base} (seq {}), {} segment(s)", pos.seq, self.manifest.incrs.len());
@@ -882,6 +888,8 @@ impl AofWriter {
             }
             rx_eprintln!("[aof] fsync en échec : {e} ; écritures refusées jusqu'à la prochaine réécriture réussie");
             self.fsync_err = Some(format!("fsync : {e}"));
+            // écriture en vol comprise : ses pages ont pu être du lot perdu
+            self.fsync_err_upto = self.written + (self.writing.len() - self.done) as u64;
             if let Some(rot) = &mut self.rotation {
                 // La rotation réessaiera son fsync au prochain tour.
                 rot.sync_sent = false;

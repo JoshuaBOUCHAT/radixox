@@ -80,3 +80,93 @@ fn huge_spop_count_is_replayable() {
     finish_and_replay(format!("SPOP s {n}\r\n").as_bytes(), &reply, &mut art);
     assert_eq!(state(&mut art), [r#"s set ["reste"] KeyWithoutTtl"#]);
 }
+
+// ── Écrivain de l'AOF : erreurs (DURABILITY_DESIGN.md §7.7, §8) ─────────────
+
+use crate::exec::aof::{self, AofOp, AofWriter, Fsync};
+use crate::exec::journal::Stream;
+
+/// Un écrivain sur un AOF neuf, conduit à la main.
+struct Bench {
+    dir: std::path::PathBuf,
+    w: AofWriter,
+    s: Stream,
+    now: Instant,
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let dir = test_dir(name);
+        let res = aof::create(&mut OxidArt::new(), p(&dir)).unwrap();
+        let w = AofWriter::open(p(&dir), &res, Fsync::EverySec).unwrap();
+        Self { dir, w, s: Stream::new(res.cursor), now: Instant::now() }
+    }
+
+    fn push(&mut self, cmd: &str) {
+        self.s.push(1, format!("{cmd}\r\n").as_bytes());
+        self.s.end_turn();
+    }
+
+    /// Exécute tout ce que l'écrivain demande ; les fsync rendent `sync`.
+    fn drive(&mut self, sync: i32) {
+        loop {
+            let mut idle = true;
+            while let Some(op) = self.w.next_op(&mut self.s, self.now) {
+                idle = false;
+                match op {
+                    AofOp::Write { fd, off, .. } => {
+                        let n = kpwrite(fd, self.w.writing(), off);
+                        self.w.write_done(n, self.now);
+                    }
+                    AofOp::Sync { .. } => self.w.sync_done(sync),
+                }
+            }
+            if let Some(mut t) = self.w.next_fs(self.now) {
+                idle = false;
+                t.run_blocking();
+                self.w.fs_done(t, self.now);
+            }
+            if idle {
+                return;
+            }
+        }
+    }
+
+    fn second(&mut self) {
+        self.now += Duration::from_secs(1);
+        self.w.tick();
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Un fsync raté sur le segment d'après la coupure : la base publiée ensuite ne contient pas
+/// ces blocs, l'erreur reste jusqu'à une base qui les contient.
+#[test]
+fn published_base_only_clears_the_fsync_errors_it_covers() {
+    const EIO: i32 = -5;
+    let mut b = Bench::new("aof-fsync-err");
+    b.push("SET a 1");
+    let first = b.w.begin_rewrite(&mut b.s);
+    b.drive(0);
+    // rotation finie, la base se fabrique encore ; le fsync du nouveau segment échoue
+    b.push("SET a 2");
+    b.second();
+    b.drive(EIO);
+    assert!(b.w.error().is_some());
+    b.w.rewrite_done(&first, true);
+    b.drive(0);
+    assert!(b.w.error().is_some(), "SET a 2 n'est ni fsyncé, ni dans la base");
+    // la réécriture suivante le contient
+    let second = b.w.begin_rewrite(&mut b.s);
+    b.drive(0);
+    b.w.rewrite_done(&second, true);
+    b.drive(0);
+    assert_eq!(b.w.error(), None);
+}
+
+/// Rotation ratée une fois (disque plein…) sans rien d'autre à écrire : une fois refaite,
