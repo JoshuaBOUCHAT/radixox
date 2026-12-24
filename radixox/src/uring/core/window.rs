@@ -29,7 +29,7 @@ use crate::exec::autosave::Persistence;
 use crate::exec::journal::{self, Stream};
 
 use super::super::bufs::BufPool;
-use super::super::conn::{ConnIn, ConnOut, Slots};
+use super::super::conn::{ConnIn, ConnOut, RxBuf, Slots};
 use super::{
     After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round,
     journal_finish, misconf, produced_key, run_cmd, stops_window, write_cost, zset_store_cost,
@@ -313,9 +313,9 @@ impl Core {
                 if i.rx.len() == i.rx_ready {
                     // Trame coupée exécutée : `rx` n'existe que pendant une trame coupée
                     // (RUNTIME_ARCH.md §6.2 quinquies), sa capacité n'est pas gardée.
-                    i.rx = Vec::new();
+                    i.rx = RxBuf::default();
                 } else {
-                    i.rx.drain(..i.rx_ready);
+                    i.rx.advance(i.rx_ready);
                 }
                 i.rx_ready = 0;
                 i.rx_check = !i.rx.is_empty();
