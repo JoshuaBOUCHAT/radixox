@@ -821,6 +821,11 @@ const CLASSES: [u32; 43] = {
         if s > HEAP_MIN as u32 {
             s = HEAP_MIN as u32;
         }
+        // 1 024 et pas 1 008 : les blocs du bitset clairsemé (1 Kio, alignés sur 64) n'avaient
+        // aucune classe et prenaient chacun un granule entier de 4 Kio
+        if s == 1008 {
+            s = 1024;
+        }
         t[i] = s;
         i += 1;
     }
@@ -1224,6 +1229,7 @@ mod tests {
     #[test]
     fn classes_increase_to_heap_min() {
         assert_eq!(CLASSES[23], 256);
+        assert_eq!(Route::of(1024, 64), Some(Route::Slab(CLASSES.iter().position(|&c| c == 1024).unwrap())), "bloc de bitset");
         for w in CLASSES.windows(2) {
             assert!(w[0] < w[1] || w[1] == HEAP_MIN as u32);
         }
