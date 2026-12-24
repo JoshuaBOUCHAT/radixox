@@ -3389,3 +3389,35 @@ fn drained_throttled_connection_resumes_while_another_holds_the_budget() {
     assert_eq!(f.take(a), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n+OK\r\n");
 }
 
+/// Connexions en attente de place sous `maxmemory` : elles ne dépassent pas les slots
+/// (`RADIXOX_MAXCLIENTS` ou `RLIMIT_NOFILE` bas), sinon « slot libre » panique.
+#[test]
+fn pending_accepts_never_exceed_the_slots() {
+    let mut f = Fake::new(Config {
+        max_conn: 8,
+        reserved: 1,
+        maxmemory: 1 << 30,
+        input_budget: 16 << 20,
+        output_budget: 16 << 20,
+        maxmemory_policy: crate::exec::maxmem::Policy::parse("allkeys-random").unwrap(),
+        min_clients: 64,
+        min_clients_auto: false,
+        ..Config::default()
+    });
+    let c = f.connect();
+    // plus de place : les suivantes attendent
+    f.core.set_maxmemory_for_test(1 << 20);
+    for fd in 0..12 {
+        f.completions.push(Completion::Accept { fd: 1000 + fd, more: false });
+    }
+    f.settle();
+    assert_eq!(f.core.open_conns(), 1);
+    f.core.set_maxmemory_for_test(1 << 30);
+    for _ in 0..20 {
+        advance(&mut f, 2);
+    }
+    assert_eq!((f.core.open_conns(), f.rejected), (7, 6));
+    f.send(c, b"PING\r\n");
+    f.settle();
+    assert_eq!(f.take(c), "+PONG\r\n");
+}

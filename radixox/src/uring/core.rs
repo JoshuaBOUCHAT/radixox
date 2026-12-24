@@ -1981,8 +1981,9 @@ impl Core {
     }
 
     fn accept(&mut self, fd: i32) {
+        // les connexions en attente de place (`accept_wait`) ont déjà leur slot compté
         let available = self.free.len() as u32 + (self.cfg.max_conn - self.fresh);
-        if available <= self.cfg.reserved {
+        if available <= self.cfg.reserved + self.pending_len as u32 {
             self.ops.push(Op::Reject { fd, oom: false });
             return;
         }
@@ -2103,7 +2104,11 @@ impl Core {
     }
 
     fn install(&mut self, fd: i32) {
-        let slot = self.take_slot().expect("slot libre");
+        // Aucun : des liens de réplication ont pris la réserve pendant l'attente de place.
+        let Some(slot) = self.take_slot() else {
+            self.ops.push(Op::Reject { fd, oom: false });
+            return;
+        };
         self.open_slot(slot);
         let o = &mut self.outs[slot as usize];
         // Le premier recv est chaîné à l'installation (Op::Install).
@@ -3049,6 +3054,17 @@ impl Core {
     fn waits_on_output(&self, slot: Slot) -> bool {
         let o = &self.outs[slot as usize];
         o.out.len() + o.segs_len() >= self.cfg.out_backpressure && (o.send_in_flight() || !o.holds.is_empty())
+    }
+
+    #[cfg(test)]
+    pub fn timers_len(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// `maxmemory` changé à chaud, sans les vérifications de `CONFIG SET`.
+    #[cfg(test)]
+    pub fn set_maxmemory_for_test(&mut self, max: u64) {
+        self.cfg.maxmemory = max;
     }
 
     #[cfg(test)]
