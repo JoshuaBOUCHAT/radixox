@@ -3277,6 +3277,21 @@ impl Core {
                 self.close_oom(slot);
             }
         }
+        // Suspendues mais vidées depuis (parquées au moment du dépassement) : elles ne
+        // tiennent plus rien. Les laisser attendre bloquerait tout le monde quand ce sont
+        // elles qui débloqueraient la connexion qui tient le budget (`LPUSH` d'un BLPOP).
+        let drained: Vec<(Slot, u32)> = self
+            .throttled
+            .iter()
+            .filter(|&&(slot, epoch)| {
+                let (o, i) = (&self.outs[slot as usize], &self.ins[slot as usize]);
+                o.epoch == epoch && o.mode == Mode::Normal && !i.refused && i.rx.is_empty()
+            })
+            .copied()
+            .collect();
+        for (slot, epoch) in drained {
+            self.resume(slot, epoch);
+        }
         let mut cands: Vec<(usize, Slot, u32)> = Vec::new();
         for &(slot, epoch) in &self.throttled {
             let s = slot as usize;

@@ -3358,3 +3358,34 @@ fn throttled_connection_that_parks_again_is_resumed() {
     assert_eq!(f.take(c), "+PONG\r\n");
 }
 
+/// Budget d'entrée tenu par une connexion bloquée (frames complètes derrière un BLPOP) :
+/// une autre, suspendue puis vidée, ne tient plus rien et doit repartir, sinon le `LPUSH`
+/// qui débloquerait la première n'est jamais lu.
+#[test]
+fn drained_throttled_connection_resumes_while_another_holds_the_budget() {
+    let mut f = Fake::new(Config { max_conn: 8, input_budget: 30_000, job_budget: 1, ..Config::default() });
+    let (a, b) = (f.connect(), f.connect());
+    for i in 0..600 {
+        f.send(b, &cmd(&["SET", &format!("k{i}"), "v"]));
+    }
+    f.settle();
+    f.take(b);
+    f.send(a, b"BLPOP q 0\r\n");
+    f.settle();
+    let val = "x".repeat(25_000);
+    f.send(a, &cmd(&["SET", "big", &val]));
+    f.settle();
+    f.send(b, &cmd(&["KEYS", "k*"]));
+    f.step();
+    f.step();
+    f.send(b, b"PING\r\n");
+    f.settle();
+    assert!(f.take(b).ends_with("+PONG\r\n"));
+    f.send(b, b"LPUSH q x\r\n");
+    f.settle();
+    advance(&mut f, 200);
+    advance(&mut f, 200);
+    assert_eq!(f.take(b), ":1\r\n");
+    assert_eq!(f.take(a), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n+OK\r\n");
+}
+
