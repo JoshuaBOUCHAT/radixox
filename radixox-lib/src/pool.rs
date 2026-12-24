@@ -2416,6 +2416,9 @@ mod tests {
         assert_eq!(p.release_blocks(BLOCK as u64), BLOCK as u64);
         assert!(p.pages[0].gone & (1 << 7) != 0, "le bloc 7 rendu");
         p.release_block(b(1, 1));
+        // `cargo test` : les suites sales laissées par d'autres tests, rendues par
+        // `take_block`, redonneraient de la place sous le plafond
+        crate::large::release_now();
         let charged = crate::pages::charged();
         crate::pages::set_cap(charged);
         let got = p.take_block();
