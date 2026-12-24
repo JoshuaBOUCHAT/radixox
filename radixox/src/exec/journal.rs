@@ -172,7 +172,9 @@ fn unchanged(reply: &[u8]) -> bool {
     reply == b":0\r\n" || reply == b"$-1\r\n"
 }
 
-pub fn finish(j: Journal<'_>, reply: &[u8], raw: &[u8], now: u64, out: &mut Stream) {
+/// `tail` : grande valeur de la réponse partie de l'arbre (`exec::BIG_REPLY`), dont
+/// `reply` n'a que l'en-tête `$len`.
+pub fn finish(j: Journal<'_>, reply: &[u8], tail: Option<&[u8]>, raw: &[u8], now: u64, out: &mut Stream) {
     if reply.first() == Some(&b'-') {
         return;
     }
@@ -227,7 +229,9 @@ pub fn finish(j: Journal<'_>, reply: &[u8], raw: &[u8], now: u64, out: &mut Stre
         }
         Journal::SRem { key } => {
             let mut members: Vec<&[u8]> = Vec::new();
-            if !spop_members(reply, &mut members) {
+            if let Some(m) = tail {
+                members.push(m);
+            } else if !spop_members(reply, &mut members) {
                 debug_assert!(false, "réponse de SPOP inattendue : {:?}", reply.escape_ascii().to_string());
                 return;
             }
@@ -782,7 +786,7 @@ mod tests {
     fn journaled(raw: &[u8], reply: &[u8]) -> Vec<u8> {
         let Parse::Done(cmd, _) = Cmd::parse(raw) else { panic!("frame") };
         let mut s = Stream::default();
-        finish(plan(&cmd), reply, raw, 1, &mut s);
+        finish(plan(&cmd), reply, None, raw, 1, &mut s);
         s.end_turn();
         let d = concat(&s);
         if d.is_empty() {
