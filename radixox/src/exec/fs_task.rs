@@ -144,6 +144,12 @@ impl FsTask {
         self.err.is_some() || self.pc == self.steps.len()
     }
 
+    /// Un renommage a été fait (la suite a pu échouer après) : le nouveau nom est peut-être
+    /// déjà sur le disque.
+    pub fn renamed(&self) -> bool {
+        self.steps[..self.pc].iter().any(|s| matches!(s, Step::Rename { .. }))
+    }
+
     /// Première erreur : numéro d'étape et `errno`.
     pub fn error(&self) -> Option<Error> {
         self.err.map(|(_, e)| Error::from(radixox_lib::sys::OsError(e)))
