@@ -113,6 +113,9 @@ mod test_structures;
 mod test_save;
 
 #[cfg(test)]
+mod test_gc_fuzz;
+
+#[cfg(test)]
 mod test_binary;
 
 #[cfg(test)]

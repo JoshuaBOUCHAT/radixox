@@ -160,9 +160,18 @@ impl OxidArt {
         (span - self.map.len()) as u64 * size_of::<crate::node::Node>() as u64
     }
 
+    /// Des idx de nœuds sont tenus hors de l'arbre : parcours de la save, sous-arbres
+    /// détachés pendant elle et pas encore libérés (`drain_deferred`). Aucun nœud ne bouge.
+    fn compact_blocked(&self) -> bool {
+        self.is_saving() || !self.save.free_after.is_empty()
+    }
+
     /// Une passe si les trous sous la fin dépassent le seuil ; `force` : toujours, sans
     /// garder de libre (tests).
     pub fn compact_want(&self, force: bool) -> Option<Compaction> {
+        if self.compact_blocked() {
+            return None;
+        }
         let node = size_of::<crate::node::Node>() as u64;
         let span = self.map.last_occupied()? + 1;
         let holes = self.slab_holes_bytes();
@@ -179,6 +188,9 @@ impl OxidArt {
     /// la fin de la slab est rendue au-dessus de ce qui est occupé, en gardant le libre
     /// prévu.
     pub fn compact_step(&mut self, c: &mut Compaction, budget: u32) -> Option<CompactReport> {
+        if self.compact_blocked() {
+            return Some(CompactReport { moved: c.moved, released_bytes: 0 });
+        }
         let mut movers: [Option<Mover>; PIPELINE] = [None; PIPELINE];
         let mut spent = 0;
         // prochaine source : sous la plus basse déjà prise, en partant de la fin
