@@ -193,7 +193,7 @@ pub(in super::super) struct Waiter {
     pub epoch: u32,
     mark: u64,
     replicas: u64,
-    deadline: Option<Instant>,
+    pub deadline: Option<Instant>,
 }
 
 /// Dump d'une synchronisation complète en cours de réception.
@@ -781,7 +781,7 @@ impl Core {
         }
         let deadline = (timeout_ms > 0).then(|| self.now + Duration::from_millis(timeout_ms));
         if let Some(d) = deadline {
-            self.timers.push(Reverse((d, Timer::Wait)));
+            self.push_wait_timer(d, Timer::Wait);
         }
         let epoch = self.outs[s].epoch;
         self.outs[s].repl_wait = true;

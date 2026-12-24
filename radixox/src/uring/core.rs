@@ -1057,6 +1057,9 @@ pub struct Core {
     /// d'oxidart (`art.tick`).
     now: Instant,
     timers: BinaryHeap<Reverse<(Instant, Timer)>>,
+    /// Échéances de clients en attente (`Block`, `Wait`) dans `timers`, dont celles
+    /// d'attentes déjà finies ([`Self::push_wait_timer`]).
+    wait_timers: usize,
     sweep_pos: usize,
     bgsave: Option<BgSave>,
     /// BGSAVE abandonnés (réplica qui recharge un dump) dont une opération de
@@ -1177,6 +1180,7 @@ impl Core {
             cmds_total: 0,
             now,
             timers,
+            wait_timers: 0,
             sweep_pos: 0,
             bgsave: None,
             bgsave_dead: Vec::new(),
@@ -1590,10 +1594,44 @@ impl Core {
                     self.repl_timer();
                     self.timers.push(Reverse((self.now + REPL_EVERY, Timer::Repl)));
                 }
-                Timer::Wait => self.wait_wake(),
-                Timer::Block(id) => self.block_timeout(id),
+                Timer::Wait => {
+                    self.wait_timers -= 1;
+                    self.wait_wake();
+                }
+                Timer::Block(id) => {
+                    self.wait_timers -= 1;
+                    self.block_timeout(id);
+                }
             }
         }
+    }
+
+    /// Pose l'échéance d'un client en attente. Une attente finie avant la sienne laisse son
+    /// entrée dans le tas : dès que les mortes dépassent les vivantes, elles sont retirées
+    /// (O(1) amorti). Sinon un worker en `BLPOP q 3600` servi 10 000 fois par seconde
+    /// gardait 36 millions d'entrées.
+    pub(super) fn push_wait_timer(&mut self, at: Instant, timer: Timer) {
+        const MIN: usize = 64;
+        if self.wait_timers >= MIN + 2 * (self.blocked.len() + self.waiters.len()) {
+            let (blocked, waiters) = (&self.blocked, &self.waiters);
+            let mut kept = 0;
+            self.timers.retain(|Reverse((_, t))| match t {
+                Timer::Block(id) => {
+                    let keep = blocked.contains(*id);
+                    kept += keep as usize;
+                    keep
+                }
+                Timer::Wait => false,
+                _ => true,
+            });
+            for d in waiters.iter().filter_map(|w| w.deadline) {
+                self.timers.push(Reverse((d, Timer::Wait)));
+                kept += 1;
+            }
+            self.wait_timers = kept;
+        }
+        self.timers.push(Reverse((at, timer)));
+        self.wait_timers += 1;
     }
 
     /// Ferme, par tranches, les connexions qui n'ont rien envoyé depuis

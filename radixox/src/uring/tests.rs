@@ -3389,6 +3389,22 @@ fn drained_throttled_connection_resumes_while_another_holds_the_budget() {
     assert_eq!(f.take(a), "*2\r\n$1\r\nq\r\n$1\r\nx\r\n+OK\r\n");
 }
 
+/// Un worker qui attend avec un long délai et se fait servir aussitôt ne laisse pas une
+/// entrée de minuteur par attente jusqu'à l'échéance.
+#[test]
+fn served_waits_do_not_pile_up_timers() {
+    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let (w, p) = (f.connect(), f.connect());
+    for _ in 0..2_000 {
+        f.send(w, b"BLPOP q 3600\r\n");
+        f.settle();
+        f.send(p, b"LPUSH q x\r\n");
+        f.settle();
+    }
+    assert_eq!(f.core.blocked_sizes(), (0, 0));
+    assert!(f.core.timers_len() < 200, "{} minuteurs", f.core.timers_len());
+}
+
 /// Connexions en attente de place sous `maxmemory` : elles ne dépassent pas les slots
 /// (`RADIXOX_MAXCLIENTS` ou `RLIMIT_NOFILE` bas), sinon « slot libre » panique.
 #[test]

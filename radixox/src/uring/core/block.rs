@@ -98,6 +98,11 @@ impl Blocked {
         self.waiters.is_empty()
     }
 
+    /// Inscriptions en attente.
+    pub fn len(&self) -> usize {
+        self.waiters.len()
+    }
+
     /// Des inscrits attendent peut-être `key` (vérifié au service).
     #[inline]
     pub fn watched(&self, key: &[u8]) -> bool {
@@ -394,7 +399,7 @@ impl Core {
         }
         self.spans_to_rx(slot);
         if let Some(d) = self.blocked.deadline(id) {
-            self.timers.push(core::cmp::Reverse((d, super::Timer::Block(id))));
+            self.push_wait_timer(d, super::Timer::Block(id));
         }
     }
 
