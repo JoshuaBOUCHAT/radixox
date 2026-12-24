@@ -902,6 +902,7 @@ impl OxidArt {
                     if exp < now {
                         let v = rd.value(head.ty)?;
                         skip_terms(&mut skipped, rd.key(), exp, &v, rd.version, &rd.holes);
+                        rd.holes.clear(); // pas à la clé gardée suivante
                         stats.expired += 1;
                         continue;
                     }
@@ -980,6 +981,7 @@ impl OxidArt {
                             crate::digest::entry_terms(&mut skipped, rd.key(), Some(exp), &v);
                         } else {
                             skip_terms(&mut skipped, rd.key(), exp, &v, rd.version, &rd.holes);
+                            rd.holes.clear(); // pas à la clé gardée suivante
                             stats.expired += 1;
                         }
                         continue;
