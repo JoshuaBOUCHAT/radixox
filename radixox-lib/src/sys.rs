@@ -13,13 +13,26 @@ use rustix::mm::{self, MapFlags, MremapFlags, ProtFlags};
 
 pub use rustix::mm::Advice;
 
+/// Au-delà, une plage est une réservation virtuelle : hors des core dumps.
+const NO_DUMP_MIN: usize = 256 << 20;
+
 /// `mmap` anonyme, privé, lecture-écriture ; `noreserve` : rien n'est engagé avant d'être
 /// touché (`MAP_NORESERVE`).
+///
+/// Les réservations (≥ [`NO_DUMP_MIN`]) sont exclues des core dumps : le noyau y écrit aussi
+/// les pages jamais touchées, et un crash passait des minutes à pousser ~390 Gio de zéros
+/// dans `systemd-coredump`, le port toujours pris et les clients figés. Piles et registres
+/// restent dans le core.
 #[inline]
 pub fn map_anon(len: usize, noreserve: bool) -> rustix::io::Result<*mut u8> {
     let flags = if noreserve { MapFlags::PRIVATE | MapFlags::NORESERVE } else { MapFlags::PRIVATE };
     // SAFETY: nouvelle plage, aucune adresse imposée.
-    unsafe { mm::mmap_anonymous(null_mut(), len, ProtFlags::READ | ProtFlags::WRITE, flags) }.map(|p| p.cast())
+    let p = unsafe { mm::mmap_anonymous(null_mut(), len, ProtFlags::READ | ProtFlags::WRITE, flags) }?.cast();
+    if len >= NO_DUMP_MIN {
+        // SAFETY: plage à nous ; ne change que le contenu d'un core dump.
+        unsafe { advise(p, len, Advice::LinuxDontDump) };
+    }
+    Ok(p)
 }
 
 /// # Safety
@@ -425,6 +438,29 @@ mod tests {
         let empty = [1, at(0), 0, 0];
         // SAFETY: idem.
         assert!(unsafe { env_block(empty.as_ptr()) }.is_empty());
+    }
+
+    /// Les grandes réservations restent hors des core dumps (`dd` de `VmFlags`).
+    #[test]
+    fn reservations_are_not_dumped() {
+        let flagged = |len: usize| {
+            let p = map_anon(len, true).unwrap() as usize;
+            let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let mut inside = false;
+            for l in maps.lines() {
+                let range = l.split(' ').next().unwrap().split_once('-');
+                if let Some((a, b)) = range
+                    && let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+                {
+                    inside = (a..b).contains(&p);
+                } else if inside && l.starts_with("VmFlags:") {
+                    return l.split(' ').any(|f| f == "dd");
+                }
+            }
+            panic!("plage introuvable");
+        };
+        assert!(flagged(NO_DUMP_MIN));
+        assert!(!flagged(1 << 20));
     }
 
     #[test]
