@@ -2176,3 +2176,67 @@ fn cut_range_big_members_kept_with_their_key() {
     });
     assert_eq!(got, expect);
 }
+
+/// Save complète pilotée comme le BGSAVE : `WINDOWS` fenêtres de commandes (`mutate(art, n)`)
+/// entre deux tranches, chacune suivie de la reprise des correctifs par `save_cow_move`
+/// dans leur propre flux (`BgSave::take_cow`). Rend le fichier (pied compris).
+fn save_two_streams(art: &mut OxidArt, budget: u32, piece: usize, mut mutate: impl FnMut(&mut OxidArt, u32)) -> Vec<u8> {
+    const WINDOWS: usize = 2;
+    let mut out = Vec::new();
+    let mut cur = art.save_start(&mut out);
+    cur.hold_tail();
+    let (mut cow, mut buf) = (Vec::new(), vec![0u8; piece]);
+    let mut n = 0;
+    loop {
+        if cur.at_tail() {
+            out.append(&mut cow);
+            cur.release_tail();
+        } else {
+            for _ in 0..WINDOWS {
+                mutate(art, n);
+                n += 1;
+                art.save_absorb_parts();
+                let k = art.save_cow_move(&mut buf);
+                cow.extend_from_slice(&buf[..k]);
+            }
+        }
+        if art.save_step(&mut cur, &mut out, budget) {
+            break;
+        }
+    }
+    let digest = cur.digest().value();
+    drop(cur);
+    art.finish_save();
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crate::save::format::footer(crc, digest));
+    out
+}
+
+/// Recharge un fichier complet (crc et condensé vérifiés).
+fn reload_file(file: &[u8], now: u64) -> OxidArt {
+    let mut back = OxidArt::new();
+    back.set_now(now);
+    let st = back.load_file(file).expect("reload");
+    assert!(st.digest_checked, "condensé vérifié");
+    back
+}
+
+/// List à trous (bloc vidé pendant la save) expirée au rechargement : ses trous ne
+/// doivent pas passer à la clé gardée suivante.
+#[test]
+fn expired_list_with_holes_does_not_leak_into_next_key() {
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    let vals: Vec<_> = (0..300).map(|i| sb(&format!("item-{i}"))).collect();
+    art.cmd_lpush(b"l", crate::lcommand::End::Right, &vals, false).unwrap();
+    art.expire(sb("l"), Duration::from_secs(5));
+    art.set(sb("m"), Value::from_str("vivante"));
+    let file = save_two_streams(&mut art, 8, 4096, |a, n| {
+        if n == 0 {
+            a.cmd_lset(b"l", 3, sb("neuf")).unwrap();
+        }
+    });
+    let mut back = reload_file(&file, 2_000);
+    assert_eq!(back.get(b"m"), Some(Value::from_str("vivante")));
+    assert_eq!(back.get(b"l"), None);
+}
