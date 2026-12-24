@@ -204,6 +204,8 @@ pub(crate) struct DumpReader<R> {
     /// v9 : bloc du dernier `T_LIST_PART` lu.
     pub(crate) part_block: u32,
     key: Vec<u8>,
+    /// Aucune clé lue : la première peut être vide.
+    first_key: bool,
     /// v5 : section principale lue, la suite est la section de correctifs.
     pub(crate) main_done: bool,
     /// Marqueur de fin lu, pied vérifié.
@@ -231,6 +233,7 @@ impl<R: Source> DumpReader<R> {
             holes: Vec::new(),
             part_block: 0,
             key: Vec::new(),
+            first_key: true,
             main_done: false,
             done: false,
         };
@@ -290,11 +293,12 @@ impl<R: Source> DumpReader<R> {
         self.buf.copy_within(self.pos..self.end, 0);
         self.end -= self.pos;
         self.pos = 0;
-        let cap = READ_CHUNK.max(n);
-        if self.buf.len() < cap {
-            self.buf.resize(cap, 0);
-        }
         while self.end < n {
+            if self.end == self.buf.len() {
+                // une longueur lue dans un dump corrompu ne réserve rien : la fenêtre double
+                // au fil des octets vraiment reçus
+                self.buf.resize(n.min(2 * self.end).max(READ_CHUNK), 0);
+            }
             if self.eof {
                 return Err(match self.footer {
                     Footer::Crc => DumpError("fichier tronqué"),
@@ -396,6 +400,19 @@ impl<R: Source> DumpReader<R> {
             return Err(DumpError("lcp plus long que la clé précédente").into());
         }
         self.ensure(suffix_len)?;
+        // Section principale : ordre strict (constructeur ascendant). Le lcp est exact, la
+        // clé prolonge donc la précédente ou la dépasse à son premier octet propre.
+        if self.version >= format::VERSION_5 && !self.main_done {
+            let ordered = match (self.key.get(lcp), self.buf[self.pos..self.pos + suffix_len].first()) {
+                (_, None) => self.first_key,
+                (None, Some(_)) => true,
+                (Some(prev), Some(new)) => new > prev,
+            };
+            if !ordered {
+                return Err(DumpError("clés hors d'ordre").into());
+            }
+            self.first_key = false;
+        }
         self.key.truncate(lcp);
         self.key.extend_from_slice(&self.buf[self.pos..self.pos + suffix_len]);
         self.pos += suffix_len;
