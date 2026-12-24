@@ -114,13 +114,19 @@ pub fn sync_dir(dir: &str) -> Result<()> {
     rustix::fs::fsync(d).map_err(|e| Error::from(e).ctx(dir))
 }
 
-/// `dir` et ses parents, comme `mkdir -p`.
+/// `dir` et ses parents, comme `mkdir -p` ; chaque dossier créé est rendu durable (fsync
+/// de celui qui le contient).
 pub fn create_dir_all(dir: &str) -> Result<()> {
     let mut end = 0;
     while end < dir.len() {
         end = dir[end + 1..].find('/').map_or(dir.len(), |i| end + 1 + i);
         match rustix::fs::mkdir(&dir[..end], Mode::from_raw_mode(0o777)) {
-            Ok(()) | Err(Errno::EXIST) => {}
+            Ok(()) => sync_dir(match dir[..end].rfind('/') {
+                Some(0) => "/",
+                Some(i) => &dir[..i],
+                None => ".",
+            })?,
+            Err(Errno::EXIST) => {}
             Err(e) => return Err(Error::from(e).ctx(&dir[..end])),
         }
     }
