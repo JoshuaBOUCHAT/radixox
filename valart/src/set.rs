@@ -747,20 +747,26 @@ impl ValTrees {
         Some(key)
     }
 
-    /// SRANDMEMBER : un membre pseudo-aléatoire (mêmes descente et biais que
-    /// [`set_pop`](Self::set_pop)), sans le retirer.
+    /// SRANDMEMBER : un membre pseudo-aléatoire, sans le retirer. Une entrée dont la case
+    /// porte un enfant sort avec le poids d'une entrée de cet enfant : tout membre peut
+    /// sortir ; pas exactement uniforme (les tailles de sous-arbre ne sont pas tenues).
     pub fn set_random(&self, root: u32, rnd: u64) -> Option<&SharedByte> {
         if self.set_node(root).is_empty() {
             return None;
         }
         let mut rnd = rnd;
         let mut idx = root;
-        for _ in 0..DISPATCH_LEVELS {
+        for depth in 1..=DISPATCH_LEVELS {
             let node = self.set_node(idx);
             rnd = mix64(rnd);
             let slot = node.slot_at((rnd % node.len() as u64) as usize);
             let child = node.child(slot);
             if child == NO_CHILD {
+                return Some(node.key(slot));
+            }
+            let below = if depth == DISPATCH_LEVELS { self.set_collisions.get(child).len() } else { self.set_node(child).len() };
+            rnd = mix64(rnd);
+            if rnd % (below as u64 + 1) == 0 {
                 return Some(node.key(slot));
             }
             idx = child;
@@ -1177,6 +1183,25 @@ mod tests {
             }
         }
         assert_eq!(t.set_check(root), reference.len());
+    }
+
+    /// Tirage avec collisions totales : la chaîne d'entrées à enfant et le seau de fin
+    /// sortent tous.
+    #[test]
+    fn random_reaches_every_member() {
+        for mask in [0, 0x0F_FF, u64::MAX] {
+            let mut t = trees();
+            t.hash_mask = mask;
+            let root = t.set_create();
+            for i in 0..12 {
+                t.set_add(root, sb(format!("m{i}")));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for r in 0..20_000 {
+                seen.insert(t.set_random(root, r).unwrap().as_slice().to_vec());
+            }
+            assert_eq!(seen.len(), 12, "masque {mask:#x}");
+        }
     }
 
     #[test]

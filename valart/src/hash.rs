@@ -768,20 +768,24 @@ impl ValTrees {
         true
     }
 
-    /// HRANDFIELD : un champ pseudo-aléatoire (descente aléatoire jusqu'à une
-    /// feuille, mêmes biais que `set_pop`), sans le retirer.
+    /// HRANDFIELD : un champ pseudo-aléatoire, sans le retirer (tirage de `set_random`).
     pub fn hash_random(&self, root: u32, rnd: u64) -> Option<(&SharedByte, &SharedByte)> {
         if self.hash_node(root).is_empty() {
             return None;
         }
         let mut rnd = rnd;
         let mut idx = root;
-        for _ in 0..DISPATCH_LEVELS {
+        for depth in 1..=DISPATCH_LEVELS {
             let node = self.hash_node(idx);
             rnd = mix64(rnd);
             let slot = node.slot_at((rnd % node.len() as u64) as usize);
             let child = node.child(slot);
             if child == NO_CHILD {
+                return Some((node.key(slot), node.val(slot)));
+            }
+            let below = if depth == DISPATCH_LEVELS { self.hash_collisions.get(child).len() } else { self.hash_node(child).len() };
+            rnd = mix64(rnd);
+            if rnd % (below as u64 + 1) == 0 {
                 return Some((node.key(slot), node.val(slot)));
             }
             idx = child;

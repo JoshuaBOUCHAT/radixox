@@ -229,3 +229,24 @@ fn spop_with_count_always_replies_an_array() {
     assert!(matches!(spop("spop:arr", 1), redis::Value::Array(v) if v.len() == 1));
     assert_eq!(redis::cmd("SCARD").arg("spop:arr").query::<i64>(&mut c).unwrap(), 1);
 }
+
+/// SRANDMEMBER / HRANDFIELD : tout élément peut sortir, y compris ceux dont la case porte
+/// un sous-arbre dans la grande forme.
+#[test]
+fn random_draw_can_reach_every_element() {
+    const N: usize = 1000;
+    const DRAWS: usize = 40_000; // 40 par élément en moyenne
+    let mut c = server();
+    let mut p = redis::pipe();
+    for i in 0..N {
+        p.cmd("SADD").arg("rand:s").arg(format!("m{i}")).ignore();
+        p.cmd("HSET").arg("rand:h").arg(format!("m{i}")).arg("v").ignore();
+    }
+    p.exec(&mut c).unwrap();
+    for (cmd, key) in [("SRANDMEMBER", "rand:s"), ("HRANDFIELD", "rand:h")] {
+        let got: Vec<String> = redis::cmd(cmd).arg(key).arg(-(DRAWS as i64)).query(&mut c).unwrap();
+        assert_eq!(got.len(), DRAWS);
+        let seen: std::collections::HashSet<String> = got.into_iter().collect();
+        assert_eq!(seen.len(), N, "{cmd} : éléments jamais tirés");
+    }
+}
