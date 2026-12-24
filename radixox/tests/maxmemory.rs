@@ -745,6 +745,49 @@ fn many_small_cut_frames_stay_within_the_input_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Le budget d'entrée rempli par des clients bloqués qui continuent d'envoyer (leurs frames
+/// complètes attendent) ne ferme pas les autres : avant le 2026-12-24, toute connexion dont
+/// une frame tombait à cheval sur deux réceptions recevait `-OOM` et était fermée, fût-ce
+/// un `PING`.
+#[test]
+fn blocked_clients_filling_the_input_budget_do_not_evict_others() {
+    use std::io::{Read, Write};
+    #[allow(non_snake_case)]
+    let PORT = common::free_port();
+    let dir = test_dir("blockedinput");
+    let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let pings = b"*1\r\n$4\r\nPING\r\n".repeat(300_000);
+    let mut blocked = Vec::new();
+    for _ in 0..4 {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+        s.write_all(b"*3\r\n$5\r\nBLPOP\r\n$4\r\nrien\r\n$1\r\n0\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        s.set_nonblocking(true).unwrap();
+        blocked.push(s);
+    }
+    for _ in 0..20 {
+        for s in &mut blocked {
+            let _ = s.write(&pings);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let m = info(&mut common::conn(PORT));
+    let budget = 2 * MB; // `io_budget_for(64 Mio)`
+    assert!(num(&m, "clients_input_bytes") > budget * 9 / 10, "budget pas rempli : {}", m["clients_input_bytes"]);
+    for i in 0..10 {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"*1\r\n$4\r\nPI").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = s.write_all(b"NG\r\n");
+        let mut buf = [0u8; 128];
+        let n = s.read(&mut buf).unwrap_or(0);
+        assert_eq!(String::from_utf8_lossy(&buf[..n]), "+PONG\r\n", "client {i}");
+    }
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mio", server.peak_anon());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Sous `maxmemory`, HGETALL / HKEYS / HVALS / SMEMBERS / ZRANGE / LRANGE d'une grande
 /// collection partent en flux (MEMORY_ARCH.md §10.6) : réponses complètes et exactes, dans
 /// l'ordre du pipeline, et sortie tenue sous la réserve de la connexion.
