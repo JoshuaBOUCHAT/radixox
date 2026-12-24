@@ -509,6 +509,9 @@ pub struct AofWriter {
     in_fs: Option<FsWork>,
     /// Marque `follow` du manifeste à écrire.
     follow_pending: Option<Option<ReplId>>,
+    /// Promotion : rien n'est écrit au-delà de cet offset tant que le manifeste porte
+    /// l'ancien rôle (un redémarrage prendrait les blocs locaux pour ceux de la source).
+    follow_hold: Option<u64>,
     /// Fichiers que le manifeste ne cite plus : à supprimer hors de la boucle.
     trash: Vec<String>,
     /// Numéro du prochain manifeste temporaire (noms uniques : une suite d'un
@@ -570,16 +573,18 @@ impl AofWriter {
             pending_base: None,
             in_fs: None,
             follow_pending: None,
+            follow_hold: None,
             trash: Vec::new(),
             tmp_seq: 0,
             generation: 0,
         })
     }
 
-    /// Réplica / promotion : marque (ou démarque) le manifeste `follow`. Écrit
-    /// hors de la boucle, après les suites déjà demandées.
-    pub fn set_follow(&mut self, follow: Option<ReplId>) {
-        self.follow_pending = Some(follow);
+    /// Promotion : démarque le manifeste `follow`, hors de la boucle. Les blocs d'après
+    /// `from` (fin de l'histoire suivie) attendent qu'il soit sur disque.
+    pub fn end_follow(&mut self, from: u64) {
+        self.follow_pending = Some(None);
+        self.follow_hold = Some(from);
     }
 
     /// Une opération est en vol (le noyau lit `writing` ou le fichier).
@@ -596,7 +601,15 @@ impl AofWriter {
             return None;
         }
         let mut t = FsTask::new();
-        let work = if let Some(rot) = &self.rotation {
+        // Le rôle d'abord : une rotation ou une base demandée depuis la promotion attend des
+        // blocs qu'il retient.
+        let work = if let Some(follow) = self.follow_pending {
+            if !self.retry_due(now) {
+                return None;
+            }
+            self.follow_pending = None;
+            FsWork::Follow { manifest: Manifest { follow, ..self.manifest.clone() } }
+        } else if let Some(rot) = &self.rotation {
             if !rot.synced || !self.retry_due(now) {
                 return None;
             }
@@ -625,8 +638,6 @@ impl AofWriter {
                 follow: self.manifest.follow,
             };
             FsWork::Publish { manifest, pos }
-        } else if let Some(follow) = self.follow_pending.take() {
-            FsWork::Follow { manifest: Manifest { follow, ..self.manifest.clone() } }
         } else {
             return None;
         };
@@ -688,10 +699,15 @@ impl AofWriter {
                 rx_eprintln!("[aof] réécriture publiée : {base} (seq {}), {} segment(s)", pos.seq, self.manifest.incrs.len());
             }
             FsWork::Follow { manifest } => match err {
-                None => self.manifest = manifest,
-                Some(e) => rx_eprintln!(
-                    "[aof] manifeste (follow) : {e} ; au redémarrage, le serveur reprendrait son ancien rôle"
-                ),
+                None => {
+                    self.manifest = manifest;
+                    self.follow_hold = None;
+                    self.files_ok();
+                }
+                Some(e) => {
+                    self.follow_pending = Some(manifest.follow);
+                    self.fail_write(format!("manifeste (promotion) : {e}"), now);
+                }
             },
         }
     }
@@ -798,6 +814,7 @@ impl AofWriter {
                 Some(r) => r.boundary - self.written,
                 None => u64::MAX,
             };
+            let limit = limit.min(self.follow_hold.map_or(u64::MAX, |from| from.saturating_sub(self.written)));
             stream.take_closed(&mut self.writing, WRITE_MAX, limit);
             if self.writing.is_empty() {
                 return false;
@@ -1013,6 +1030,17 @@ impl AofWriter {
         fs::pwrite_all(&self.file, &rest, self.file_end)?;
         self.file_end += rest.len() as u64;
         self.written += rest.len() as u64;
+        if self.follow_hold.is_some() {
+            self.retry_at = None;
+            let now = radixox_lib::sys::Instant::now();
+            if let Some(mut t) = self.next_fs(now) {
+                t.run_blocking();
+                self.fs_done(t, now);
+            }
+            if self.follow_hold.is_some() {
+                return Err(Error::msg(self.write_err.clone().unwrap_or_default()));
+            }
+        }
         if let Some(rot) = &self.rotation {
             let mut before = Vec::new();
             stream.take_closed(&mut before, usize::MAX, rot.boundary - self.written);

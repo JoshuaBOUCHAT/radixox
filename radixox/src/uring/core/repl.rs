@@ -1043,10 +1043,9 @@ impl Core {
             j.follow = false;
             j.observe_now(self.art.now);
         }
-        // Manifeste démarqué hors de la boucle (en cas d'échec, l'écrivain le
-        // dit : un redémarrage reviendrait en réplica).
+        // Manifeste démarqué hors de la boucle ; d'ici là, rien de local n'est écrit.
         if let Some(w) = &mut self.aof {
-            w.set_follow(None);
+            w.end_follow(f.cur.offset);
         }
         self.aof_pump();
         if let Some(l) = self.loading.take() {
