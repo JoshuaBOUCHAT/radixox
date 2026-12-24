@@ -81,6 +81,22 @@ fn huge_spop_count_is_replayable() {
     assert_eq!(state(&mut art), [r#"s set ["reste"] KeyWithoutTtl"#]);
 }
 
+/// Une frame d'un gibioctet derrière une petite commande du même tour : le bloc dépasse
+/// `MAX_FRAME`. Illisible à la reprise, il passait pour une fin de fichier coupée et tout ce
+/// qui suivait était jeté. 2 Gio de mémoire : à la demande (`--ignored`).
+#[test]
+#[ignore = "2 Gio de mémoire"]
+fn block_with_the_biggest_frame_is_readable() {
+    use crate::exec::journal::{Cursor, MAX_FRAME, read_block};
+    let mut s = Stream::default();
+    s.push(1, b"SET a 1\r\n");
+    s.push(1, &vec![b'x'; MAX_FRAME]);
+    s.end_turn();
+    let b = s.closed.pop_front().unwrap();
+    let (_, payload) = read_block(&b, &mut Cursor::default()).expect("bloc lisible");
+    assert_eq!(payload.len(), MAX_FRAME + 9);
+}
+
 // ── Écrivain de l'AOF : erreurs (DURABILITY_DESIGN.md §7.7, §8) ─────────────
 
 use crate::exec::aof::{self, AofOp, AofWriter, Fsync};
@@ -262,4 +278,3 @@ fn wait_does_not_count_a_replica_still_loading_its_dump() {
     net.assert_same("chargé");
     let _ = std::fs::remove_dir_all(&dir);
 }
-
