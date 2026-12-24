@@ -1,0 +1,198 @@
+diff --git a/radixox/src/direct.rs b/radixox/src/direct.rs
+index 9a289e6..5992b3f 100644
+--- a/radixox/src/direct.rs
++++ b/radixox/src/direct.rs
+@@ -92,6 +92,16 @@ pub struct Direct {
+ }
+ 
+ impl Direct {
++    /// Écriture au début d'un fichier : la fin retenue sous ce numéro est celle d'un autre
++    /// fichier, fermé depuis (segment précédent de l'AOF). Gardée, plus lointaine que celle
++    /// du nouveau, elle ne serait pas remplacée : une relecture bloquante du disque à chaque
++    /// écriture, et une fausse taille pour [`take_end`](Self::take_end).
++    fn start(&mut self, fd: RawFd, off: u64) {
++        if off == 0 {
++            self.tails.remove(&fd);
++        }
++    }
++
+     /// Prépare l'écriture de `data` à `off` dans `fd` (passé en `O_DIRECT`), CQE attendu
+     /// sous `ud` : (tampon, longueur, offset) alignés et la taille du tampon à compter.
+     /// `None` : le fichier refuse `O_DIRECT`, écriture ordinaire.
+@@ -102,6 +112,7 @@ impl Direct {
+         if !fl.contains(OFlags::DIRECT) {
+             rustix::fs::fcntl_setfl(f, fl | OFlags::DIRECT).ok()?;
+         }
++        self.start(fd, off);
+         let aligned = off & !(BLOCK as u64 - 1);
+         let prefix = (off - aligned) as usize;
+         let total = (prefix + data.len()).next_multiple_of(BLOCK);
+@@ -141,6 +152,7 @@ impl Direct {
+         if !fl.contains(OFlags::DIRECT) {
+             rustix::fs::fcntl_setfl(f, fl | OFlags::DIRECT).ok()?;
+         }
++        self.start(fd, off);
+         let total = len.next_multiple_of(BLOCK);
+         self.inflight.insert(ud, InFlight { buf: None, ptr, total, fd, aligned: off, prefix: 0, len });
+         Some((ptr, total as u32, off))
+@@ -190,3 +202,27 @@ impl Direct {
+         self.tails.remove(&fd).map(|t| t.end)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use rustix::fd::AsRawFd;
++
++    #[test]
++    fn a_reused_descriptor_forgets_the_previous_file() {
++        let f = std::env::temp_dir().join(format!("radixox-direct-{}", std::process::id()));
++        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&f).unwrap();
++        let fd = file.as_raw_fd();
++        let mut d = Direct::default();
++        let mut write = |off: u64, n: usize| {
++            d.prepare(1, fd, off, &vec![b'x'; n]).expect("O_DIRECT");
++            d.complete(1, (off as usize % BLOCK + n).next_multiple_of(BLOCK) as i32).unwrap();
++            d.tails.get(&fd).map(|t| (t.end, t.bytes.len()))
++        };
++        assert_eq!(write(0, 10_000), Some((10_000, 10_000 % BLOCK)));
++        // même numéro, nouveau fichier : sa fin remplace l'ancienne, pourtant plus lointaine
++        assert_eq!(write(0, 100), Some((100, 100)));
++        assert_eq!(write(100, 50), Some((150, 150)));
++        let _ = std::fs::remove_file(&f);
++    }
++}
+diff --git a/radixox/src/exec/aof.rs b/radixox/src/exec/aof.rs
+index 4268a3e..4434430 100644
+--- a/radixox/src/exec/aof.rs
++++ b/radixox/src/exec/aof.rs
+@@ -247,6 +247,18 @@ pub fn replay_segment(art: &mut OxidArt, path: &str, cur: &mut Cursor) -> error:
+     }
+ }
+ 
++/// Le segment sera relu du disque, pas du cache de pages. Après une écriture en échec
++/// (EIO), le noyau garde en cache des pages propres que le disque n'a pas : le processus
++/// arrêté par `always` les relirait, y ajouterait des blocs accusés, et une coupure
++/// perdrait tout ce qui suit le trou. Ce qui n'est pas encore écrit (`kill -9`) l'est
++/// d'abord.
++fn settle_on_disk(path: &str) -> error::Result<()> {
++    let f = fs::open_read(path)?;
++    rustix::fs::fdatasync(&f).map_err(|e| Error::from(e).ctx(path))?;
++    fs::forget_cache(&f, 0, 0);
++    Ok(())
++}
++
+ // ── Reprise (§9) ────────────────────────────────────────────────────────────
+ 
+ /// État repris : de quoi continuer le flux.
+@@ -296,6 +308,7 @@ pub fn recover(art: &mut OxidArt, dir: &str, load_truncated: bool) -> error::Res
+         let last = i + 1 == m.incrs.len();
+         let path = fs::join(dir, name);
+         let start_offset = cur.offset;
++        settle_on_disk(&path)?;
+         let (end, how, blocks) = replay_segment(art, &path, &mut cur)?;
+         match how {
+             SegEnd::Clean => {}
+@@ -662,7 +675,12 @@ impl AofWriter {
+                 let Some(file) = err.is_none().then(|| t.take_file(seg)).flatten() else {
+                     let e = err.map_or_else(|| "segment non ouvert".into(), |e| e.to_string());
+                     // Nouvel essai après le délai d'erreur (la suite recommence
+-                    // par supprimer un segment à moitié créé).
++                    // par supprimer un segment à moitié créé). Manifeste déjà renommé
++                    // (fsync du dossier en échec) : le segment y est cité, on n'y touche
++                    // plus, l'essai suivant prend un autre numéro.
++                    if manifest.is_some() && t.renamed() && let Some(rot) = &mut self.rotation {
++                        rot.index += 1;
++                    }
+                     self.fail_write(format!("rotation vers {name} : {e}"), now);
+                     return;
+                 };
+@@ -1157,6 +1175,44 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ 
++    /// fsync du dossier en échec après le renommage du manifeste, puis nouvel essai : à
++    /// chaque étape, tous les segments cités existent (avant : le segment cité était
++    /// supprimé puis recréé, une coupure entre les deux empêchait de redémarrer).
++    #[test]
++    fn rotation_retry_never_unlinks_a_cited_segment() {
++        let d = std::env::temp_dir().join(format!("radixox-aof-retry-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        let dir = d.to_str().unwrap();
++        let mut art = OxidArt::new();
++        let res = create(&mut art, dir).unwrap();
++        let mut w = AofWriter::open(dir, &res, Fsync::EverySec).unwrap();
++        let mut st = super::super::journal::Stream::new(res.cursor);
++        w.begin_rewrite(&mut st);
++        st.take_closed(&mut w.writing, usize::MAX, u64::MAX);
++        w.write_rest_sync().unwrap();
++        w.rotation.as_mut().unwrap().synced = true;
++        let cited = || Manifest::read(dir).unwrap().unwrap().incrs.iter().all(|n| d.join(n).exists());
++        let now = radixox_lib::sys::Instant::now();
++        let mut t = w.next_fs(now).unwrap();
++        while let Some(step) = t.step() {
++            let eio = t.renamed() && matches!(step, super::super::fs_task::StepRef::Fsync { .. });
++            let res = if eio { -rustix::io::Errno::IO.raw_os_error() } else { FsTask::exec_blocking(step) };
++            t.done(res);
++        }
++        assert!(t.error().is_some());
++        w.fs_done(t, now);
++        let later = now + core::time::Duration::from_secs(2);
++        let mut t = w.next_fs(later).unwrap();
++        while let Some(step) = t.step() {
++            let res = FsTask::exec_blocking(step);
++            t.done(res);
++            assert!(cited(), "segment cité absent pendant le nouvel essai");
++        }
++        w.fs_done(t, later);
++        assert!(w.rotation.is_none() && cited());
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
+     #[test]
+     fn names_and_replid() {
+         assert_eq!(file_index("journal.12.rxj"), Some(12));
+diff --git a/radixox/src/exec/fs_task.rs b/radixox/src/exec/fs_task.rs
+index 402eb41..9ec5995 100644
+--- a/radixox/src/exec/fs_task.rs
++++ b/radixox/src/exec/fs_task.rs
+@@ -144,6 +144,12 @@ impl FsTask {
+         self.err.is_some() || self.pc == self.steps.len()
+     }
+ 
++    /// Un renommage a été fait (la suite a pu échouer après) : le nouveau nom est peut-être
++    /// déjà sur le disque.
++    pub fn renamed(&self) -> bool {
++        self.steps[..self.pc].iter().any(|s| matches!(s, Step::Rename { .. }))
++    }
++
+     /// Première erreur : numéro d'étape et `errno`.
+     pub fn error(&self) -> Option<Error> {
+         self.err.map(|(_, e)| Error::from(radixox_lib::sys::OsError(e)))
+diff --git a/radixox/src/fs.rs b/radixox/src/fs.rs
+index 05adc71..de48899 100644
+--- a/radixox/src/fs.rs
++++ b/radixox/src/fs.rs
+@@ -114,13 +114,19 @@ pub fn sync_dir(dir: &str) -> Result<()> {
+     rustix::fs::fsync(d).map_err(|e| Error::from(e).ctx(dir))
+ }
+ 
+-/// `dir` et ses parents, comme `mkdir -p`.
++/// `dir` et ses parents, comme `mkdir -p` ; chaque dossier créé est rendu durable (fsync
++/// de celui qui le contient).
+ pub fn create_dir_all(dir: &str) -> Result<()> {
+     let mut end = 0;
+     while end < dir.len() {
+         end = dir[end + 1..].find('/').map_or(dir.len(), |i| end + 1 + i);
+         match rustix::fs::mkdir(&dir[..end], Mode::from_raw_mode(0o777)) {
+-            Ok(()) | Err(Errno::EXIST) => {}
++            Ok(()) => sync_dir(match dir[..end].rfind('/') {
++                Some(0) => "/",
++                Some(i) => &dir[..i],
++                None => ".",
++            })?,
++            Err(Errno::EXIST) => {}
+             Err(e) => return Err(Error::from(e).ctx(&dir[..end])),
+         }
+     }

@@ -1,0 +1,21 @@
+total : 751947 écritures, 8200 avant T0, 753760 évictions, 0 -OOM, pic 46200 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.72s
+total : 1174069 écritures, 10400 avant T0, 1174688 évictions, 2 -OOM, pic 50188 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 6.07s
+total : 175589 écritures, 4800 avant T0, 193170 évictions, 0 -OOM, pic 46696 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.71s
+total : 824236 écritures, 6500 avant T0, 827050 évictions, 0 -OOM, pic 50220 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 4.00s
+total : 1357040 écritures, 9000 avant T0, 1357008 évictions, 2 -OOM, pic 50008 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 7.27s
+total : 698142 écritures, 6100 avant T0, 697698 évictions, 2 -OOM, pic 51084 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.42s
+thread '<unnamed>' (116555) panicked at radixox/tests/maxmemory.rs:988:55:
+thread 'writes_keep_evicting_during_a_throttled_save' (116525) panicked at radixox/tests/maxmemory.rs:1006:22:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 6.39s
+total : 261929 écritures, 10200 avant T0, 264220 évictions, 0 -OOM, pic 46168 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.48s
+total : 1896448 écritures, 10600 avant T0, 1900180 évictions, 0 -OOM, pic 48664 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 5.33s
+total : 6049537 écritures, 8400 avant T0, 6035192 évictions, 8 -OOM, pic 53988 Kio
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 19.95s

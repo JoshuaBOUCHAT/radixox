@@ -1,0 +1,5 @@
+# radixox aof manifest
+version 1
+replid 63f351352b389ad5638bf2f95a75b113301939b3
+base base.1.rxdb seq 0 offset 0
+incr journal.1.rxj

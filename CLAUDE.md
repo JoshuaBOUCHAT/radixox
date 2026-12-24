@@ -4,6 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > **À chaque session** : lire [`ARCHITECTURE.md`](ARCHITECTURE.md) (vue d'ensemble point
 > par point, invariants, carte des documents), puis le document du sujet touché :
+> - **travail à faire en priorité : l'audit du 2026-12-24** (60 défauts, dont des critiques encore dans `main`) →
+>   [`AUDIT.md`](AUDIT.md) (défauts, origines, décisions) puis [`audit/COMPTE_RENDU.md`](audit/COMPTE_RENDU.md) (ordre de
+>   reprise, correctifs sur les branches `origin/audit` et `origin/audit-*`) ; avant de corriger un bug, vérifier qu'il n'y est pas déjà ;
 > - serveur réseau, connexions, Pub/Sub, commandes bloquantes, boucle io_uring →
 >   [`RUNTIME_ARCH.md`](RUNTIME_ARCH.md) ;
 > - persistance, mutations d'`oxidart/src/lib.rs`, `valart/`,

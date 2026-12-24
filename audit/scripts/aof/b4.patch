@@ -1,0 +1,263 @@
+diff --git a/radixox/src/exec/aof.rs b/radixox/src/exec/aof.rs
+index dba6493..37a80dc 100644
+--- a/radixox/src/exec/aof.rs
++++ b/radixox/src/exec/aof.rs
+@@ -495,6 +495,8 @@ pub struct AofWriter {
+     pub durable: u64,
+     write_err: Option<String>,
+     fsync_err: Option<String>,
++    /// Fin de ce que le fsync raté a pu perdre : une base la contenant lève l'erreur.
++    fsync_err_upto: u64,
+     /// Après une erreur d'écriture : pas de nouvel essai avant.
+     retry_at: Option<radixox_lib::sys::Instant>,
+     base_size: u64,
+@@ -554,6 +556,7 @@ impl AofWriter {
+             durable: res.cursor.offset,
+             write_err: None,
+             fsync_err: None,
++            fsync_err_upto: 0,
+             retry_at: None,
+             base_size,
+             delayed_fsync: 0,
+@@ -673,7 +676,10 @@ impl AofWriter {
+                 }
+                 // Tout ce qui précède la base est dans un fichier neuf, fsyncé : un
+                 // fsync raté plus tôt ne compte plus que pour les blocs d'après.
+-                if self.fsync_err.take().is_some() {
++                // Raté dans un segment d'après la coupure : la base ne contient pas ces
++                // blocs, il faut encore une réécriture.
++                if self.fsync_err.is_some() && pos.offset >= self.fsync_err_upto {
++                    self.fsync_err = None;
+                     rx_eprintln!("[aof] nouvelle base publiée : écritures de nouveau acceptées");
+                 }
+                 rx_eprintln!("[aof] réécriture publiée : {base} (seq {}), {} segment(s)", pos.seq, self.manifest.incrs.len());
+@@ -882,6 +888,8 @@ impl AofWriter {
+             }
+             rx_eprintln!("[aof] fsync en échec : {e} ; écritures refusées jusqu'à la prochaine réécriture réussie");
+             self.fsync_err = Some(format!("fsync : {e}"));
++            // écriture en vol comprise : ses pages ont pu être du lot perdu
++            self.fsync_err_upto = self.written + (self.writing.len() - self.done) as u64;
+             if let Some(rot) = &mut self.rotation {
+                 // La rotation réessaiera son fsync au prochain tour.
+                 rot.sync_sent = false;
+diff --git a/radixox/src/uring/tests/journal_audit.rs b/radixox/src/uring/tests/journal_audit.rs
+index d160e24..ba07054 100644
+--- a/radixox/src/uring/tests/journal_audit.rs
++++ b/radixox/src/uring/tests/journal_audit.rs
+@@ -80,3 +80,216 @@ fn huge_spop_count_is_replayable() {
+     finish_and_replay(format!("SPOP s {n}\r\n").as_bytes(), &reply, &mut art);
+     assert_eq!(state(&mut art), [r#"s set ["reste"] KeyWithoutTtl"#]);
+ }
++
++// ── Écrivain de l'AOF : erreurs (DURABILITY_DESIGN.md §7.7, §8) ─────────────
++
++use crate::exec::aof::{self, AofOp, AofWriter, Fsync};
++use crate::exec::journal::Stream;
++
++/// Un écrivain sur un AOF neuf, conduit à la main.
++struct Bench {
++    dir: std::path::PathBuf,
++    w: AofWriter,
++    s: Stream,
++    now: Instant,
++}
++
++impl Bench {
++    fn new(name: &str) -> Self {
++        let dir = test_dir(name);
++        let res = aof::create(&mut OxidArt::new(), p(&dir)).unwrap();
++        let w = AofWriter::open(p(&dir), &res, Fsync::EverySec).unwrap();
++        Self { dir, w, s: Stream::new(res.cursor), now: Instant::now() }
++    }
++
++    fn push(&mut self, cmd: &str) {
++        self.s.push(1, format!("{cmd}\r\n").as_bytes());
++        self.s.end_turn();
++    }
++
++    /// Exécute tout ce que l'écrivain demande ; les fsync rendent `sync`.
++    fn drive(&mut self, sync: i32) {
++        loop {
++            let mut idle = true;
++            while let Some(op) = self.w.next_op(&mut self.s, self.now) {
++                idle = false;
++                match op {
++                    AofOp::Write { fd, off, .. } => {
++                        let n = kpwrite(fd, self.w.writing(), off);
++                        self.w.write_done(n, self.now);
++                    }
++                    AofOp::Sync { .. } => self.w.sync_done(sync),
++                }
++            }
++            if let Some(mut t) = self.w.next_fs(self.now) {
++                idle = false;
++                t.run_blocking();
++                self.w.fs_done(t, self.now);
++            }
++            if idle {
++                return;
++            }
++        }
++    }
++
++    fn second(&mut self) {
++        self.now += Duration::from_secs(1);
++        self.w.tick();
++    }
++}
++
++impl Drop for Bench {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++/// Un fsync raté sur le segment d'après la coupure : la base publiée ensuite ne contient pas
++/// ces blocs, l'erreur reste jusqu'à une base qui les contient.
++#[test]
++fn published_base_only_clears_the_fsync_errors_it_covers() {
++    const EIO: i32 = -5;
++    let mut b = Bench::new("aof-fsync-err");
++    b.push("SET a 1");
++    let first = b.w.begin_rewrite(&mut b.s);
++    b.drive(0);
++    // rotation finie, la base se fabrique encore ; le fsync du nouveau segment échoue
++    b.push("SET a 2");
++    b.second();
++    b.drive(EIO);
++    assert!(b.w.error().is_some());
++    b.w.rewrite_done(&first, true);
++    b.drive(0);
++    assert!(b.w.error().is_some(), "SET a 2 n'est ni fsyncé, ni dans la base");
++    // la réécriture suivante le contient
++    let second = b.w.begin_rewrite(&mut b.s);
++    b.drive(0);
++    b.w.rewrite_done(&second, true);
++    b.drive(0);
++    assert_eq!(b.w.error(), None);
++}
++
++/// Rotation ratée une fois (disque plein…) sans rien d'autre à écrire : une fois refaite,
++/// les écritures sont de nouveau acceptées.
++#[test]
++fn rotation_that_succeeds_on_retry_accepts_writes_again() {
++    let mut b = Bench::new("aof-rot-retry");
++    b.push("SET a 1");
++    let obstacle = b.dir.join(aof::segment_name(2));
++    std::fs::create_dir_all(obstacle.join("x")).unwrap();
++    let t = b.w.begin_rewrite(&mut b.s);
++    b.drive(0);
++    assert!(b.w.error().is_some());
++    std::fs::remove_dir_all(&obstacle).unwrap();
++    b.second();
++    b.second();
++    b.drive(0);
++    b.w.rewrite_done(&t, true);
++    b.drive(0);
++    assert_eq!(manifest_of(&b.dir).incrs, [aof::segment_name(2)]);
++    assert_eq!(b.w.error(), None, "plus rien ne lève l'erreur : aucune écriture n'est acceptée");
++}
++
++// ── Promotion, WAIT (§10) ───────────────────────────────────────────────────
++
++/// Deux nœuds reliés et synchronisés, le second avec un AOF dans `dir/aof`.
++fn synced_pair(dir: &std::path::Path) -> (Net, Slot) {
++    let cfg = Config { max_conn: 16, reserved: 1, ..Config::default() };
++    let mut net = Net::with_dirs(cfg.clone(), 2, dir);
++    net.n[1] = fake_with_aof(&dir.join("aof"), Config { dir: Some(p(&dir.join("n1")).into()), ..cfg });
++    net.n[0].wall = Some(1_000);
++    let c = net.n[0].connect();
++    Net::cmd(&mut net.n[0], c, b"SET a 1\r\n");
++    Net::cmd(&mut net.n[0], c, b"REPLICATE 127.0.0.1 7001\r\n");
++    net.settle_all();
++    net.assert_same("synchronisé");
++    (net, c)
++}
++
++/// Promotion d'un réplica avec AOF : tant que son manifeste le dit réplica, aucune écriture
++/// locale n'est dans ses fichiers. Sinon, relancé à ce moment, il se dirait à jour de
++/// l'ancienne source à un `seq` qui n'est pas le sien : reprise partielle sur un autre état.
++#[test]
++fn promoted_replica_writes_nothing_local_before_its_manifest_says_so() {
++    let dir = test_dir("aof-promote");
++    let (mut net, c) = synced_pair(&dir);
++    let aof_dir = dir.join("aof");
++    let seq = |f: &mut Fake, c: Slot| info_field(&Net::cmd(f, c, b"INFO\r\n"), "repl_seq").unwrap();
++    let r = net.n[1].connect();
++    let source_seq: u64 = seq(&mut net.n[0], c).parse().unwrap();
++    // disque lent pour les manifestes ; le segment, lui, s'écrit
++    net.n[1].fs_stalled = true;
++    assert_eq!(Net::cmd(&mut net.n[1], r, b"REPLICAOF NO ONE\r\nSET a local\r\nSET b local\r\n"), "+OK\r\n+OK\r\n+OK\r\n");
++    net.settle();
++    assert!(manifest_of(&aof_dir).follow.is_some());
++    let mut art = OxidArt::new();
++    let res = aof::recover(&mut art, p(&aof_dir), true).unwrap().unwrap();
++    assert_eq!(res.cursor.seq, source_seq, "blocs locaux sous l'histoire de la source");
++    // le manifeste passe : tout part
++    net.n[1].fs_stalled = false;
++    net.settle();
++    assert_eq!(manifest_of(&aof_dir).follow, None);
++    assert_eq!(net.n[1].core.aof_pending(), 0);
++    let (got, _) = recover_state(&aof_dir, 1_000, false).unwrap();
++    assert_eq!(got, ["a str local KeyWithoutTtl", "b str local KeyWithoutTtl"]);
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// `WAIT` : une cible à qui le dump est parti mais qui ne l'a pas chargé n'a rien.
++#[test]
++fn wait_does_not_count_a_replica_still_loading_its_dump() {
++    let dir = test_dir("aof-wait-load");
++    let mut net = Net::with_dirs(Config { max_conn: 16, reserved: 1, ..Config::default() }, 2, &dir);
++    net.n[0].wall = Some(1_000);
++    let c = net.n[0].connect();
++    Net::cmd(&mut net.n[0], c, b"SET a 1\r\n");
++    let admin = net.n[0].connect();
++    net.n[0].send(admin, b"REPLICATE 127.0.0.1 7001\r\n");
++    while !net.n[0].core.bgsave_running() {
++        net.step();
++    }
++    // la suite reste sur le fil
++    net.hold = true;
++    net.settle_all();
++    let info = Net::cmd(&mut net.n[0], admin, b"INFO\r\n");
++    assert!(info_field(&info, "replica0").unwrap().contains("state=online"), "{info}");
++    net.n[0].send(c, b"WAIT 1 0\r\n");
++    net.settle();
++    assert_eq!(net.n[0].take(c), "", "le réplica n'a pas encore `a`");
++    net.hold = false;
++    net.settle();
++    assert_eq!(net.n[0].take(c), ":1\r\n");
++    net.assert_same("chargé");
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// Réplica du milieu promu, puis sa cible rattachée à l'ancienne source.
++#[test]
++fn target_of_a_promoted_replica_reattached_to_the_old_source() {
++    let dir = test_dir("aof-chain-promote");
++    let mut net = Net::with_dirs(Config { max_conn: 16, reserved: 1, ..Config::default() }, 3, &dir);
++    net.n[0].wall = Some(1_000);
++    let (c0, c1) = (net.n[0].connect(), net.n[1].connect());
++    Net::cmd(&mut net.n[0], c0, b"SET a 1\r\nREPLICATE 127.0.0.1 7001\r\n");
++    Net::cmd(&mut net.n[1], c1, b"REPLICATE 127.0.0.1 7002\r\n");
++    for _ in 0..3 {
++        net.second();
++        net.settle_all();
++    }
++    net.assert_same("chaîne");
++    Net::cmd(&mut net.n[1], c1, b"REPLICAOF NO ONE\r\n");
++    Net::cmd(&mut net.n[1], c1, b"SET a promu\r\n");
++    net.settle_all();
++    Net::cmd(&mut net.n[0], c0, b"SET b source\r\n");
++    Net::cmd(&mut net.n[0], c0, b"SET c source\r\n");
++    Net::cmd(&mut net.n[1], c1, b"REPLICATE STOP 127.0.0.1 7002\r\n");
++    net.settle_all();
++    Net::cmd(&mut net.n[0], c0, b"REPLICATE STOP 127.0.0.1 7001\r\nREPLICATE 127.0.0.1 7002\r\n");
++    for _ in 0..3 {
++        net.second();
++        net.settle_all();
++    }
++    let want = state(&mut net.n[0].core.art);
++    assert_eq!(state(&mut net.n[2].core.art), want);
++    let _ = std::fs::remove_dir_all(&dir);
++}

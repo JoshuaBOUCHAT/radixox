@@ -1,0 +1,4 @@
+#!/bin/bash
+d=/home/joshua/rust/radixox-audit/maxmem/target/mm/srv
+echo "pid $$ start $(date +%T)" > $d/$$.log
+exec ${REALBIN:-/home/joshua/rust/radixox-audit/maxmem/target/release/radixox} >>$d/$$.log 2>&1

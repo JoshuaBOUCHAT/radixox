@@ -16,6 +16,7 @@
 | Document | Sujet | État |
 |---|---|---|
 | **ARCHITECTURE.md** (ici) | vue d'ensemble, invariants, checklist de revue | à jour |
+| [`AUDIT.md`](AUDIT.md) | audit de justesse du 2026-12-24 : 60 défauts avec origine, 9 décisions ; reprise : [`audit/COMPTE_RENDU.md`](audit/COMPTE_RENDU.md) | **à traiter en priorité** : 2 correctifs vérifiés (branche `audit`), 48 à vérifier (branches `audit-*`), 10 défauts ouverts |
 | [`README.md`](README.md) | présentation, commandes supportées, configuration (`RADIXOX_*`), benchs de référence, layout du dépôt | à jour (public, en anglais) |
 | [`RUNTIME_ARCH.md`](RUNTIME_ARCH.md) | boucle io_uring maison : connexions, réception, émission, lot, équité, jobs, jamais bloquant, déploiement, migration, mesures | **implémentée** (étapes 0–6, 2026-10-19) ; reste l'étape 7+ (optimisations) ; mesures du 2026-10-22 et pistes chiffrées : §12.7, §17.6 |
 | [`SAVE_DESIGN.md`](SAVE_DESIGN.md) | save progressive : COW applicatif par nœud, format du dump, BGSAVE / SAVE / reload | **implémenté** (étapes 1–8) et saves automatiques ; AOF : DURABILITY_DESIGN.md |
@@ -32,6 +33,10 @@
 Ordre de lecture conseillé : ce fichier → le document du sujet touché. Avant de toucher
 au serveur réseau : RUNTIME_ARCH.md. Avant de toucher à une mutation d'`oxidart` ou de
 `valart` : SAVE_DESIGN.md (toute mutation passe par un point de passage avec barrière).
+
+**Travail à faire en premier (2026-12-24) : l'audit.** Suivre la liste d'[`audit/COMPTE_RENDU.md`](audit/COMPTE_RENDU.md) : intégrer les correctifs
+critiques un par un, trancher les décisions d'[`AUDIT.md`](AUDIT.md), finir ce qui n'a pas été couvert. Pas de nouvelle version avant.
+Les affirmations de ce document que l'audit réfute y sont listées (« Ce qui est vrai ou non »).
 
 **Reprise (état au 2026-10-22).** Dernier code : opérations de fichier hors de la boucle
 (dc79ca2, DURABILITY_DESIGN.md §8.6), horloge du TTL en `CLOCK_REALTIME_COARSE` (bbc518c),

@@ -1,0 +1,43 @@
+--- getrange_conns noeviction
+b'OK'
+['8388608', '8388608', '8388608', '8388608', '8388608', '8388608', '8388608', '8388608', '8388608', '8388608', '8388608', '8388608']
+== getrange_conns noeviction: *** DEPASSE peak=110.1 cur=12.3 /64mb charged=27.1 pk=111.6 viol=39 over=52.9 oom=0 evict=0 keys=1
+--- setbit noeviction
+err 0
+== setbit noeviction: peak=41.1 cur=40.8 /64mb charged=42.3 pk=42.3 viol=0 over=0.0 oom=0 evict=0 keys=1
+--- setbit0_keys noeviction
+ plein: peak=45.1 cur=45.1 /64mb charged=43.9 pk=43.9 viol=0 over=0.0 oom=858 evict=0 keys=182142
+err 0
+== setbit0_keys noeviction: peak=46.0 cur=45.4 /64mb charged=44.0 pk=44.0 viol=0 over=0.0 oom=858 evict=0 keys=182142
+--- bitop noeviction
+0
+ avant: peak=8.3 cur=8.3 /64mb charged=10.6 pk=10.6 viol=0 over=0.0 oom=0 evict=0 keys=1
+524962501
+ apres NOT: *** DEPASSE peak=1012.6 cur=511.0 /64mb charged=515.8 pk=1017.0 viol=15017 over=956.7 oom=0 evict=0 keys=2
+== bitop noeviction: *** DEPASSE peak=1012.6 cur=510.5 /64mb charged=515.8 pk=1017.0 viol=15045 over=956.7 oom=0 evict=0 keys=2
+--- bitop_or noeviction
+283244
+ avant: peak=44.0 cur=42.7 /64mb charged=43.9 pk=43.9 viol=0 over=0.0 oom=283244 evict=0 keys=1
+["OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'."]
+== bitop_or noeviction: peak=44.0 cur=43.2 /64mb charged=44.0 pk=44.0 viol=0 over=0.0 oom=283256 evict=0 keys=1
+--- zunionstore noeviction
+0
+ avant: peak=40.0 cur=40.0 /64mb charged=41.6 pk=41.6 viol=0 over=0.0 oom=0 evict=0 keys=1
+['15000', "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'."]
+== zunionstore noeviction: peak=61.6 cur=60.8 /64mb charged=62.7 pk=63.4 viol=58 over=3.0 oom=3 evict=0 keys=2
+--- zunionstore_set noeviction
+0
+ avant: peak=27.1 cur=27.1 /64mb charged=27.8 pk=27.8 viol=0 over=0.0 oom=0 evict=0 keys=1
+['120000', "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'.", "OOM command not allowed when used memory > 'maxmemory'."]
+== zunionstore_set noeviction: peak=60.0 cur=50.4 /64mb charged=52.9 pk=62.6 viol=2 over=2.3 oom=3 evict=0 keys=2
+--- zunion noeviction
+0
+ avant: peak=23.9 cur=23.9 /64mb charged=31.3 pk=31.3 viol=0 over=0.0 oom=0 evict=0 keys=1
+100000
+== zunion noeviction: peak=43.4 cur=33.0 /64mb charged=30.8 pk=56.0 viol=0 over=0.0 oom=0 evict=0 keys=1
+--- mget noeviction
+b'OK'
+10000
+== mget noeviction: *** DEPASSE peak=240.3 cur=148.1 /64mb charged=9.2 pk=361.5 viol=13 over=301.1 oom=0 evict=0 keys=1
+--- hmget noeviction
+1

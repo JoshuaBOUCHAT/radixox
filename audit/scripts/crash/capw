@@ -1,0 +1,4 @@
+#!/bin/bash
+# attend que audit.slice soit dégelée avant de lancer
+until [ "$(systemctl --user show audit.slice -p FreezerState --value)" = running ]; do sleep 2; done
+exec ../../../bin/cap crash "$@"
