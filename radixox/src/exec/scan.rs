@@ -310,13 +310,13 @@ pub fn cmd_scan(
 }
 
 /// Curseur côté serveur, commun à SCAN et ZSCAN : `cursor` repris (0 : neuf), `page(from)`
-/// rend sa page et la position (octets) où reprendre, `None` à la fin. Rend le curseur
+/// rend sa page et la position (octets) où reprendre, `None` au départ et à la fin. Rend le curseur
 /// suivant (0 : fini) et la page.
 pub fn with_cursor<R>(
     client_id: u64,
     cursor: &[u8],
     now: u64,
-    page: impl FnOnce(&[u8]) -> (R, Option<Vec<u8>>),
+    page: impl FnOnce(Option<&[u8]>) -> (R, Option<Vec<u8>>),
 ) -> Result<(u64, R), Frame> {
     let cursor: u64 = core::str::from_utf8(cursor)
         .ok()
@@ -326,7 +326,7 @@ pub fn with_cursor<R>(
         // Reprise : le slot sort de la liste le temps de l'appel ; il garde
         // son propriétaire, même repris depuis une autre connexion.
         let (slot, from) = if cursor == 0 {
-            (None, Vec::new())
+            (None, None)
         } else {
             let idx = c
                 .lookup(cursor)
@@ -334,10 +334,10 @@ pub fn with_cursor<R>(
             c.unlink(idx);
             let owner = c.slots[idx as usize].owner;
             let from = c.deactivate(idx).expect("slot actif");
-            (Some((idx, owner)), from)
+            (Some((idx, owner)), Some(from))
         };
 
-        let (page, next) = page(&from);
+        let (page, next) = page(from.as_deref());
 
         let Some(next) = next else {
             if let Some((idx, _)) = slot {
@@ -386,7 +386,7 @@ pub fn cmd_zscan(
     let now = art.now;
     let mut err = None;
     let r = with_cursor(client_id, cursor, now, |from| {
-        let from = (from.len() >= 8).then(|| (u64::from_be_bytes(from[..8].try_into().unwrap()), &from[8..]));
+        let from = from.filter(|f| f.len() >= 8).map(|from| (u64::from_be_bytes(from[..8].try_into().unwrap()), &from[8..]));
         match art.zscan_page(key, from, count.unwrap_or(10)) {
             Ok((items, next)) => (
                 items,
@@ -424,8 +424,9 @@ pub fn cmd_zscan(
 }
 
 /// Position de reprise de SSCAN / HSCAN : clé d'ordre (8 octets, gros-boutiste) puis membre.
-fn member_pos(from: &[u8]) -> Option<(u64, &[u8])> {
-    (from.len() >= 8).then(|| (u64::from_be_bytes(from[..8].try_into().unwrap()), &from[8..]))
+fn member_pos(from: Option<&[u8]>) -> Option<(u64, &[u8])> {
+    let from = from.filter(|f| f.len() >= 8)?;
+    Some((u64::from_be_bytes(from[..8].try_into().unwrap()), &from[8..]))
 }
 
 fn encode_member_pos((k, m): (u64, Vec<u8>)) -> Vec<u8> {
@@ -525,7 +526,7 @@ pub fn cmd_hscan(
 
 fn scan_page(
     art: &OxidArt,
-    from: &[u8],
+    from: Option<&[u8]>,
     pattern: Option<&[u8]>,
     count: usize,
     ty: Option<RedisType>,

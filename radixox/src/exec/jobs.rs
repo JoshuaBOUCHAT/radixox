@@ -119,7 +119,7 @@ impl KeysJob {
         };
         let budget = budget.max(KEYS_BUDGET);
         if st.counting {
-            let from = self.from.as_deref().unwrap_or(b"");
+            let from = self.from.as_deref();
             let page = art.scan_keys(prefix, from, budget, budget, |key, _| exact || glob_match(pat, key));
             st.total += page.len();
             self.from = page.next;
@@ -135,7 +135,7 @@ impl KeysJob {
         // pages examinées par tranche : un motif creux ne retient pas la boucle
         let mut pages = 0;
         while !self.done && out.len() < max && self.count < st.total && pages < 8 {
-            let from = self.from.as_deref().unwrap_or(b"");
+            let from = self.from.as_deref();
             let n = STREAM_STEP.min(st.total - self.count);
             let page = art.scan_keys(prefix, from, n, budget, |key, _| exact || glob_match(pat, key));
             for key in page.iter() {
@@ -177,7 +177,7 @@ impl KeysJob {
             GlobKind::Prefix(p) => (p, true),
             GlobKind::Pattern => (glob_literal_prefix(pat), false),
         };
-        let from = self.from.as_deref().unwrap_or(b"");
+        let from = self.from.as_deref();
         let page = art.scan_keys(prefix, from, budget, budget, |key, _| exact || glob_match(pat, key));
         for key in page.iter() {
             self.out.push_bulk(key);

@@ -59,3 +59,26 @@ fn per_connection_cursor_limit() {
     assert!(scan(&mut a, 0, &["COUNT", "1"]).unwrap().0 != 0, "la place libérée est rendue à `a`");
     let _ = c2;
 }
+
+/// La clé vide est une clé : un scan clé par clé la rend une fois, et finit.
+#[test]
+fn scan_ends_with_an_empty_key() {
+    let port = common::free_port();
+    common::start_server(port);
+    let mut c = common::conn(port);
+    for k in ["", "a", "b"] {
+        redis::cmd("SET").arg(k).arg("v").exec(&mut c).unwrap();
+    }
+    let (mut cursor, mut got) = (0u64, Vec::new());
+    for _ in 0..4 {
+        let (next, keys): (u64, Vec<String>) =
+            redis::cmd("SCAN").arg(cursor).arg("COUNT").arg(1).query(&mut c).unwrap();
+        got.extend(keys);
+        cursor = next;
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(got, ["", "a", "b"]);
+    assert_eq!(cursor, 0, "le scan ne termine pas");
+}

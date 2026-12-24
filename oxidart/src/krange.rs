@@ -459,6 +459,7 @@ impl OxidArt {
             },
             count,
         };
+        let from = (!from.is_empty()).then_some(from);
         self.range_walk(prefix, from, rev, sink, |_| ()).0.out
     }
 
@@ -475,16 +476,17 @@ impl OxidArt {
     fn range_walk<'a, S: Sink<'a>, R>(
         &'a self,
         prefix: &[u8],
-        from: &[u8],
+        from: Option<&[u8]>,
         rev: bool,
         sink: S,
         on_stop: impl FnOnce(&[u8]) -> R,
     ) -> (S, Option<R>) {
         // SAFETY: mono-thread ; aucune référence à SCRATCH ne survit à cette ligne.
         let sc = unsafe { core::mem::take(&mut *(&raw mut SCRATCH)) };
+        let bounded = from.is_some();
         let mut w = Walker {
             art: self,
-            from,
+            from: from.unwrap_or_default(),
             rev,
             key: sc.key,
             stack: sc.stack,
@@ -493,12 +495,12 @@ impl OxidArt {
         match self.find_prefix(prefix, &mut w.key) {
             PrefixHit::None => {}
             PrefixHit::Node(idx) => {
-                w.enter(idx, !from.is_empty(), true);
+                w.enter(idx, bounded, true);
                 w.run();
             }
             PrefixHit::Leaf { node, radix } => {
                 if let Some(EntryRef::Leaf { tag, val, ttl, .. }) = self.node(node).get(radix)
-                    && (from.is_empty() || w.past_from())
+                    && (!bounded || w.past_from())
                 {
                     w.emit(tag, val, ttl);
                 }
@@ -516,7 +518,8 @@ impl OxidArt {
     }
 
     /// Une page de SCAN : clés de tout type sous `prefix`, en ordre croissant,
-    /// strictement après `from`, retenues par `keep(clé, type)`.
+    /// strictement après `from` (`None` : depuis le début ; la clé vide `""` est une
+    /// position comme une autre), retenues par `keep(clé, type)`.
     ///
     /// S'arrête après `count` clés retenues ou `budget` clés examinées
     /// (expirées et rejetées comprises : un MATCH qui ne retient presque rien
@@ -525,7 +528,7 @@ impl OxidArt {
     pub fn scan_keys(
         &self,
         prefix: &[u8],
-        from: &[u8],
+        from: Option<&[u8]>,
         count: usize,
         budget: usize,
         keep: impl FnMut(&[u8], RedisType) -> bool,
@@ -856,18 +859,18 @@ mod tests {
                         .map(|(k, _)| k.clone())
                         .collect();
                     let mut got = Vec::new();
-                    let mut from = Vec::new();
+                    let mut from: Option<Vec<u8>> = None;
                     let mut pages = 0;
                     loop {
-                        let page = art.scan_keys(prefix, &from, count, budget, keep);
+                        let page = art.scan_keys(prefix, from.as_deref(), count, budget, keep);
                         assert!(page.len() <= count);
                         got.extend(page.iter().map(<[u8]>::to_vec));
                         pages += 1;
                         assert!(pages <= 2 * model.len() + 2, "le scan ne termine pas");
                         match page.next {
                             Some(n) => {
-                                assert!(n.as_slice() > from.as_slice(), "la reprise doit avancer");
-                                from = n;
+                                assert!(from.as_ref().is_none_or(|f| n > *f), "la reprise doit avancer");
+                                from = Some(n);
                             }
                             None => break,
                         }
@@ -876,6 +879,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// La clé vide est une position de reprise : la page qui s'arrête dessus ne repart pas
+    /// du début.
+    #[test]
+    fn scan_resumes_after_the_empty_key() {
+        let mut art = OxidArt::new();
+        let want: [&[u8]; 4] = [b"", b"a", b"ab", b"b"];
+        for k in want {
+            art.set(SharedByte::from_slice(k), Value::Int(1));
+        }
+        let mut got = Vec::new();
+        let mut from: Option<Vec<u8>> = None;
+        for _ in 0..want.len() + 1 {
+            let page = art.scan_keys(b"", from.as_deref(), 1, 1000, |_, _| true);
+            got.extend(page.iter().map(<[u8]>::to_vec));
+            from = page.next;
+            if from.is_none() {
+                break;
+            }
+        }
+        assert_eq!(got, want);
+        assert_eq!(from, None, "le scan ne termine pas");
     }
 
     /// Écritures entre les pages : une clé présente du début à la fin du scan
@@ -897,12 +923,12 @@ mod tests {
         let initial = live.clone();
         let mut touched = alloc::collections::BTreeSet::new();
         let mut seen = Vec::new();
-        let mut from = Vec::new();
+        let mut from: Option<Vec<u8>> = None;
         loop {
-            let page = art.scan_keys(b"", &from, 13, 40, |_, _| true);
+            let page = art.scan_keys(b"", from.as_deref(), 13, 40, |_, _| true);
             seen.extend(page.iter().map(<[u8]>::to_vec));
             let Some(n) = page.next else { break };
-            from = n;
+            from = Some(n);
             for _ in 0..20 {
                 let k = key(&mut rnd);
                 if rnd() % 2 == 0 {
