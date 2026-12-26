@@ -27,10 +27,16 @@ testée. Les images disque et noyaux des VM n'ont pas été copiés.
    Suite glibc debug 795/795 ; intégration no_std release 214/215, l'échec étant l'ancien `writes_keep_evicting_during_a_save`, remplacé ensuite par
    2228966 (3/3 sur ce binaire). Builds no_std bons. Bug 12 sur serveur (`audit/repro/bitset_t0.py`) : 16 dumps faux sur 16 avant, 0 sur 16 après.
    Débit pipeline 64, 1 Gio de maxmemory, 4 passages alternés : SET 3,74 → 3,70 M/s, GET 3,63 → 3,67 M/s (dans le bruit).
-2. - [ ] **Les autres « haute »** : AOF et fsync (branche crash, puis aof), connexions (loop), puis admission maxmemory (bb9dfdd).
-3. - [ ] **Doublons, n'en garder qu'un** : 0a0151d / 1541d59, 05d4ac1 / 9dd074a, 6db4e10 / 677d3d0, a372408 / 117ab85. `core.rs` à fusionner à la main.
+2. - [x] **Les 38 autres correctifs intégrés le 2026-12-26** (tous sauf 54, f193d41, qui attend la décision 8). Bug 32 sans sa partie RENAME (décision 4).
+   Preuves : correctifs désactivés, 38 des 47 tests lancés échouent ; avec, tous passent. Un essai à la main pour 5, 6, 3 (lenteurs), 7 (EAGAIN
+   injecté), 37 (binaire illisible), 29 et 35. **20** : seul le vidage du cache avant relecture est vérifié (strace), la VM n'a pas été rejouée.
+3. - [x] **Doublons** : gardés 0a0151d, 05d4ac1 (complété : l'erreur de fsync compte l'écriture en vol), 6db4e10, et 117ab85 réuni avec a372408.
+   a372408 seul perdait la mémoire d'un UNLINK long d'une connexion coupée (test `unlink_of_a_cut_connection_still_frees_its_keys`).
 4. - [ ] **Trancher les 9 décisions** d'`AUDIT.md`. Ne pas intégrer f193d41 (INCR sur "007") avant la décision 8.
-5. - [ ] **Tout relancer** : suite complète, intégration no_std release et debug, builds `--no-default-features`, débit avant / après.
+5. - [x] **Relancé** au code de 15119b4 : suite glibc debug 846/846, intégration no_std release 230/230 et debug 230/230, builds no_std bons, fuzz
+   (cœur hostile 4 000 graines, GC, dumps abîmés, différentiel de save) bon. Débit pipeline 64, 3 passages alternés : SET 3,87 → 3,85 M/s,
+   GET 3,80 → 3,86 M/s (dans le bruit). Test instable, **déjà avant ces correctifs** : `bgsave_starts_on_a_full_base_under_writes` (machine chargée,
+   debug : 2 échecs sur 31 avant, 1 sur 30 après) : BGSAVE refusé à tort sur une base pleine, à corriger.
 6. - [ ] Fusionner `audit` dans `main`, puis publier. **Pas de nouvelle version avant l'étape 1** : ces bugs sont dans `main`.
 7. - [ ] **Finir l'audit** : TTL (script `struct/ttl.py` faux, à corriger), LRU / LFU, AMAC avec éviction, graine 5 du différentiel AMAC, graine 32
    du différentiel ZSet, SQPOLL, Miri, coupure pendant une synchro de réplica, chasse libre dans le code fouillis, contre-vérification croisée.
