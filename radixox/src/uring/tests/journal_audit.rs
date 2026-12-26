@@ -687,13 +687,13 @@ fn block_image_inside_a_value_is_not_a_proof() {
     let mut b = Bench::new("aof-image");
     numbered(&mut b, 2, false);
     let cut = b.s.cursor().offset;
-    b.push("SET lost 1");
     let mut set = format!("*3\r\n$3\r\nSET\r\n$1\r\nv\r\n${}\r\n", image.len()).into_bytes();
     set.extend_from_slice(&image);
     set.extend_from_slice(b"\r\n");
     b.s.push(1, &set);
     b.s.end_turn();
     b.drive(0);
+    // Le bloc de la valeur lui-même : son contenu est alors fouillé.
     flip(&b.dir.join(SEG), cut + 50);
     assert_eq!(reload(&b.dir, Damaged::Unsynced).unwrap().0, 2);
     let _ = std::fs::remove_dir_all(&b.dir);
