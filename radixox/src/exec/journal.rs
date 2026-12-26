@@ -323,8 +323,17 @@ fn spop_members<'r>(reply: &'r [u8], into: &mut Vec<&'r [u8]>) -> bool {
 
 pub const MAGIC: &[u8; 4] = b"RXJ1";
 /// Sémantique des commandes + format. Une version inconnue refuse de démarrer.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+/// Début commun à toutes les versions. Le reste de l'en-tête ([`EXT`]) est compté dans `len` :
+/// un binaire qui ne connaît pas la version trouve quand même un CRC exact, donc refuse le bloc
+/// au lieu de le prendre pour une écriture coupée (et de tronquer l'AOF).
 pub const HEADER: usize = 40;
+/// Suite de l'en-tête depuis la version 2 : « durable jusqu'à » (8 octets).
+const EXT: usize = 8;
+/// Octets avant les commandes, dans les blocs écrits par ce binaire.
+pub const PREFIX: usize = HEADER + EXT;
+/// `now` d'un bloc : secondes en version 1, millisecondes ensuite.
+const MS_PER_SEC: u64 = 1000;
 /// Remplissage d'un bloc : fermé dès qu'il atteint 1 MiB. Une commande plus
 /// grosse fait un bloc à elle seule (une frame reçue est bornée par
 /// `query_limit`, 1 Gio).
@@ -332,21 +341,32 @@ pub const FILL: usize = 1 << 20;
 /// Plus grosse charge acceptée à la relecture : un bloc presque plein, puis la plus grosse
 /// frame, dont `SMOVE` écrit deux fois la clé et le membre (`Uncond::SMove`).
 pub const MAX_PAYLOAD: usize = 2 * MAX_FRAME + 2 * FILL;
+/// Plus grand champ `len` accepté.
+pub const MAX_LEN: usize = MAX_PAYLOAD + EXT;
 /// Plus grosse frame reçue (`Config::query_limit`).
 pub const MAX_FRAME: usize = 1 << 30;
 
 pub const F_CONT: u16 = 1 << 0;
 pub const F_CUT: u16 = 1 << 1;
 const F_KNOWN: u16 = F_CONT | F_CUT;
+/// Drapeaux qu'un binaire peut ignorer sans se tromper sur l'état (octet haut). Un inconnu de
+/// l'octet bas refuse le bloc.
+const F_OPTIONAL: u16 = 0xff00;
 
 /// En-tête d'un bloc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Block {
+    pub version: u16,
     pub flags: u16,
+    /// Octets après [`HEADER`] : suite de l'en-tête, puis commandes.
     pub len: u32,
     pub seq: u64,
     pub offset: u64,
+    /// Secondes (l'unité de l'arbre).
     pub now: u64,
+    /// Le flux était durable jusqu'à cet offset, sur le disque de **celui qui a écrit** le bloc,
+    /// quand il l'a fermé. 0 : rien d'affirmé (version 1, pas d'AOF).
+    pub durable: u64,
 }
 
 impl Block {
@@ -354,26 +374,64 @@ impl Block {
     pub fn size(&self) -> u64 {
         HEADER as u64 + self.len as u64
     }
+
+    /// Champs lus au début de `d` (au moins [`PREFIX`] octets), sans rien vérifier d'autre que
+    /// le magic, la version et la longueur : pour chercher un bloc dans une zone abîmée. Le CRC
+    /// reste à vérifier avec [`crc_head`].
+    pub fn probe(d: &[u8]) -> Option<Self> {
+        let b = Self::fields(d);
+        (d.starts_with(MAGIC) && b.version == VERSION && (EXT..=MAX_LEN).contains(&(b.len as usize))).then(|| Self {
+            durable: le64(d, HEADER),
+            ..b
+        })
+    }
+
+    fn fields(d: &[u8]) -> Self {
+        let u16_at = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+        let version = u16_at(4);
+        let now = le64(d, 32);
+        Self {
+            version,
+            flags: u16_at(6),
+            len: u32::from_le_bytes(d[8..12].try_into().unwrap()),
+            seq: le64(d, 16),
+            offset: le64(d, 24),
+            now: if version == 1 { now } else { now / MS_PER_SEC },
+            durable: 0,
+        }
+    }
 }
 
-fn crc(head: &[u8], payload: &[u8]) -> u32 {
+fn le64(d: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(d[i..i + 8].try_into().unwrap())
+}
+
+/// CRC attendu, et calcul commencé sur l'en-tête : à poursuivre avec les `len` octets suivants.
+pub fn crc_head(head: &[u8]) -> (u32, crc32fast::Hasher) {
     let mut h = crc32fast::Hasher::new();
     h.update(&head[0..12]);
     h.update(&head[16..HEADER]);
-    h.update(payload);
+    (u32::from_le_bytes(head[12..16].try_into().unwrap()), h)
+}
+
+fn crc(head: &[u8], body: &[u8]) -> u32 {
+    let mut h = crc_head(head).1;
+    h.update(body);
     h.finalize()
 }
 
-/// Écrit l'en-tête de `b` dans `head` (CRC compris, sur `payload`).
-fn write_header(head: &mut [u8], b: &Block, payload: &[u8]) {
+/// Écrit l'en-tête de `b` au début de `blk` (commandes déjà en place), CRC compris.
+fn write_header(blk: &mut [u8], b: &Block) {
+    let (head, body) = blk.split_at_mut(HEADER);
+    body[..EXT].copy_from_slice(&b.durable.to_le_bytes());
     head[0..4].copy_from_slice(MAGIC);
-    head[4..6].copy_from_slice(&VERSION.to_le_bytes());
+    head[4..6].copy_from_slice(&b.version.to_le_bytes());
     head[6..8].copy_from_slice(&b.flags.to_le_bytes());
     head[8..12].copy_from_slice(&b.len.to_le_bytes());
     head[16..24].copy_from_slice(&b.seq.to_le_bytes());
     head[24..32].copy_from_slice(&b.offset.to_le_bytes());
-    head[32..40].copy_from_slice(&b.now.to_le_bytes());
-    let c = crc(head, payload);
+    head[32..40].copy_from_slice(&(b.now * MS_PER_SEC).to_le_bytes());
+    let c = crc(head, body);
     head[12..16].copy_from_slice(&c.to_le_bytes());
 }
 
@@ -389,6 +447,8 @@ pub enum BadBlock {
     Flags(u16),
     TooBig,
     Crc,
+    /// `len` trop petit pour l'en-tête de sa version.
+    Short,
     /// `seq`, `offset` ou `now` ne suit pas le bloc précédent.
     Sequence,
 }
@@ -423,24 +483,26 @@ pub fn read_block<'d>(d: &'d [u8], cur: &mut Cursor) -> Result<(Block, &'d [u8])
     if &head[0..4] != MAGIC {
         return Err(BadBlock::Magic);
     }
-    let u16_at = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
-    let u32_at = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
-    let u64_at = |i: usize| u64::from_le_bytes(head[i..i + 8].try_into().unwrap());
-    let b = Block { flags: u16_at(6), len: u32_at(8), seq: u64_at(16), offset: u64_at(24), now: u64_at(32) };
-    if b.len as usize > MAX_PAYLOAD {
+    let mut b = Block::fields(head);
+    if b.len as usize > MAX_LEN {
         return Err(BadBlock::TooBig);
     }
-    let payload = d.get(HEADER..HEADER + b.len as usize).ok_or(BadBlock::Truncated)?;
+    let body = d.get(HEADER..HEADER + b.len as usize).ok_or(BadBlock::Truncated)?;
     // Le CRC d'abord : un en-tête coupé (suivi des zéros de la préallocation)
     // n'est pas « une autre version » ; seul un bloc intact l'est.
-    if crc(head, payload) != u32_at(12) {
+    if crc(head, body) != crc_head(head).0 {
         return Err(BadBlock::Crc);
     }
-    let version = u16_at(4);
-    if version != VERSION {
-        return Err(BadBlock::Version(version));
-    }
-    if b.flags & !F_KNOWN != 0 {
+    let payload = match b.version {
+        1 => body,
+        VERSION => {
+            let (ext, payload) = body.split_at_checked(EXT).ok_or(BadBlock::Short)?;
+            b.durable = le64(ext, 0);
+            payload
+        }
+        v => return Err(BadBlock::Version(v)),
+    };
+    if b.flags & !(F_KNOWN | F_OPTIONAL) != 0 {
         return Err(BadBlock::Flags(b.flags));
     }
     if b.seq != cur.seq + 1 || b.offset != cur.offset || b.now < cur.now {
@@ -481,6 +543,9 @@ pub struct Stream {
     offset: u64,
     /// Plus grand `now` posé sur l'arbre, écrit ou non (monotonie, §4).
     last_now: u64,
+    /// Offset durable sur le disque de ce serveur, tenu par l'écrivain de l'AOF ; écrit dans
+    /// chaque bloc fermé ([`Block::durable`]).
+    pub durable: u64,
 }
 
 impl Default for Stream {
@@ -493,7 +558,7 @@ impl Stream {
     /// Reprend après le bloc décrit par `at` (rejeu ou base).
     pub fn new(at: Cursor) -> Self {
         Self {
-            cur: vec![0; HEADER],
+            cur: vec![0; PREFIX],
             cur_now: 0,
             cur_flags: 0,
             closed: VecDeque::new(),
@@ -504,6 +569,7 @@ impl Stream {
             next_seq: at.seq + 1,
             offset: at.offset,
             last_now: at.now,
+            durable: 0,
         }
     }
 
@@ -525,12 +591,12 @@ impl Stream {
     /// pas arriver dans un tour) ferme le bloc.
     pub fn push(&mut self, now: u64, cmd: &[u8]) {
         let now = self.observe_now(now);
-        if self.cur.len() > HEADER && now != self.cur_now {
+        if self.cur.len() > PREFIX && now != self.cur_now {
             self.close(0);
         }
         self.cur_now = now;
         self.cur.extend_from_slice(cmd);
-        if self.cur.len() - HEADER >= FILL {
+        if self.cur.len() - PREFIX >= FILL {
             // Suite du même tour : même `now`, drapeau CONT sur le suivant.
             self.close(0);
             self.cur_flags = F_CONT;
@@ -584,7 +650,7 @@ impl Stream {
 
     /// Le bloc en cours n'a pas de commande.
     pub fn is_empty(&self) -> bool {
-        self.cur.len() == HEADER
+        self.cur.len() == PREFIX
     }
 
     /// Fin de tour : ferme le bloc en cours s'il n'est pas vide.
@@ -615,15 +681,16 @@ impl Stream {
     fn close(&mut self, extra: u16) {
         let len = self.cur.len() - HEADER;
         let b = Block {
+            version: VERSION,
             flags: self.cur_flags | extra,
             len: len as u32,
             seq: self.next_seq,
             offset: self.offset,
             now: self.cur_now,
+            durable: self.durable,
         };
-        let mut blk = core::mem::replace(&mut self.cur, vec![0; HEADER]);
-        let (head, payload) = blk.split_at_mut(HEADER);
-        write_header(head, &b, payload);
+        let mut blk = core::mem::replace(&mut self.cur, vec![0; PREFIX]);
+        write_header(&mut blk, &b);
         let blk = Rc::new(blk);
         if let Some(tap) = &mut self.tap {
             tap.push(blk.clone());
@@ -782,7 +849,7 @@ mod tests {
     fn every_corruption_is_refused() {
         let s = stream_with(&[(10, b"SET a 1\r\n"), (11, b"SET b 2\r\n")]);
         let d = concat(&s);
-        let first = HEADER + 9;
+        let first = PREFIX + 9;
         // Troncature à chaque offset du premier bloc.
         for cut in 0..first {
             let mut cur = Cursor::default();
@@ -811,6 +878,59 @@ mod tests {
         let d = concat(&s);
         let mut cur = Cursor::default();
         assert_eq!(read_block(&d, &mut cur), Err(BadBlock::Flags(1 << 5)));
+        // Octet haut : ignorable.
+        let mut s = Stream::default();
+        s.push(1, b"SET a 1\r\n");
+        s.close(1 << 12);
+        assert_eq!(read_block(&concat(&s), &mut Cursor::default()).unwrap().1, b"SET a 1\r\n");
+    }
+
+    /// Bloc de la version 1 (0.7 et avant), octet pour octet.
+    fn v1_block(seq: u64, offset: u64, now: u64, payload: &[u8]) -> Vec<u8> {
+        let mut d = MAGIC.to_vec();
+        d.extend(1u16.to_le_bytes());
+        d.extend(0u16.to_le_bytes());
+        d.extend((payload.len() as u32).to_le_bytes());
+        d.extend([0; 4]);
+        for v in [seq, offset, now] {
+            d.extend(v.to_le_bytes());
+        }
+        let c = crc(&d, payload);
+        d[12..16].copy_from_slice(&c.to_le_bytes());
+        d.extend(payload);
+        d
+    }
+
+    /// Un segment commencé par une ancienne version et continué par celle-ci se lit d'un trait.
+    #[test]
+    fn version_1_blocks_are_read_and_continued() {
+        let mut d = v1_block(1, 0, 10, b"SET a 1\r\n");
+        let mut cur = Cursor::default();
+        let (b, p) = read_block(&d, &mut cur).unwrap();
+        assert_eq!((b.version, b.now, b.durable, p), (1, 10, 0, &b"SET a 1\r\n"[..]));
+        let mut s = Stream::new(cur);
+        s.durable = 49;
+        s.push(11, b"SET b 2\r\n");
+        s.end_turn();
+        let first = d.len();
+        d.extend(concat(&s));
+        let (b, p) = read_block(&d[first..], &mut cur).unwrap();
+        assert_eq!((b.version, b.now, b.durable, p), (2, 11, 49, &b"SET b 2\r\n"[..]));
+        assert_eq!(cur, s.cursor());
+        assert_eq!(Block::probe(&d[first..]), Some(b));
+    }
+
+    /// Une version future garde un CRC exact pour nous : refus net, jamais « écriture coupée ».
+    #[test]
+    fn unknown_version_is_never_taken_for_a_torn_write() {
+        let s = stream_with(&[(10, b"SET a 1\r\n")]);
+        let mut d = concat(&s);
+        d[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let c = crc(&d[..HEADER], &d[HEADER..]);
+        d[12..16].copy_from_slice(&c.to_le_bytes());
+        let e = read_block(&d, &mut Cursor::default()).unwrap_err();
+        assert_eq!(e, BadBlock::Version(3));
+        assert!(!e.is_torn());
     }
 
     /// Journal d'une frame exécutée avec la réponse `reply`.

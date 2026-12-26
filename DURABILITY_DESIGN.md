@@ -284,20 +284,25 @@ Tous les entiers en **little-endian**. CRC = CRC32 IEEE (`crc32fast`).
 ```
 off  taille  champ
  0     4     magic      "RXJ1"
- 4     2     version    sémantique des commandes + format (1)
+ 4     2     version    sémantique des commandes + format (2 ; la version 1 se relit)
  6     2     flags      bit 0 CONT : suite du bloc précédent (même tour, même now)
                         bit 1 CUT  : un BGSAVE a figé son T0 juste après ce bloc (§8)
-                        autres bits : 0 (un bit inconnu = bloc refusé)
- 8     4     len        octets de la charge
-12     4     crc        CRC32 des octets 0..12, puis 16..40, puis de la charge
+                        bits 2 à 7 inconnus = bloc refusé ; bits 8 à 15 : ignorables
+ 8     4     len        octets après le 40e : suite de l'en-tête (version 2) et charge
+12     4     crc        CRC32 des octets 0..12, puis 16..40, puis des len octets suivants
                         (tout le bloc sauf ce champ)
 16     8     seq
 24     8     offset     octets du flux avant ce bloc
-32     8     now        secondes
-40   len     charge     commandes RESP (tableaux de bulk strings), à la suite
+32     8     now        millisecondes (version 1 : secondes)
+40     8     durable    (version 2) le flux était durable jusqu'à cet offset, sur le disque de
+                        celui qui a écrit le bloc ; 0 : rien d'affirmé
+48           charge     commandes RESP (tableaux de bulk strings), à la suite
 ```
 
-- Taille d'en-tête : 40 octets. **Remplissage : 1 MiB** (taille d'un tampon du pool, §7.2) :
+- En-tête : 40 octets communs à toutes les versions, 48 en version 2. La suite est comptée dans
+  `len` : un binaire qui ne connaît pas la version trouve un CRC exact et refuse le bloc. Avec un
+  en-tête simplement plus long, il verrait un CRC faux, donc une écriture coupée, et tronquerait.
+- **Remplissage : 1 MiB** (taille d'un tampon du pool, §7.2) :
   le bloc est fermé dès qu'il l'atteint ; un tour plus gros produit plusieurs blocs, les
   suivants avec `CONT`, même `now`. Une commande seule plus grosse (une frame va jusqu'à
   `query_limit`, 1 Gio) fait un bloc à elle seule : le pool devra servir ce cas hors tampons
@@ -701,10 +706,23 @@ débit faussé) ; sous `strace`, plus aucun appel fichier lent sur la boucle pen
    - `art.set_now(bloc.now)`, puis chaque commande de la charge par l'exécuteur normal, avec un
      client interne authentifié, sans réponse, sans journalisation (on ne réécrit pas ce qu'on
      relit) ;
-5. Bloc invalide **à la fin du dernier segment** (écriture coupée par le crash, `is_torn`) :
-   tronquer le segment à la fin du dernier bloc valide, continuer, journaliser un avertissement
-   (`RADIXOX_AOF_LOAD_TRUNCATED=yes`, défaut). Bloc invalide **ailleurs**, ou bloc intact
-   incohérent : refus de démarrer. Fait : le dernier segment est toujours ramené à sa fin
+5. **Bloc invalide** (2026-12-26, bug 21) : on garde tous les blocs d'avant, jamais un bloc d'après.
+   Le reste du segment est examiné (`scan_rest`, trous de la préallocation sautés) :
+   - un bloc intact plus loin dit durable un offset au-delà de la zone abîmée, ou un autre segment
+     suit : **corruption**, refus de démarrer ;
+   - sinon, **coupure normale** : en `everysec`, le disque peut avoir gardé un bloc et pas celui
+     d'avant. Reprise, avec un avertissement. Même chose quand le bloc perdu n'est que des zéros
+     (pris avant pour une fin normale, sans rien dire).
+   `RADIXOX_AOF_LOAD_TRUNCATED` : `yes` (défaut) ; `no` refuse aussi la coupure ; `force` accepte la
+   corruption. Avant toute troncature, la fin est copiée dans `<segment>.damaged-<octet>`
+   (segments suivants : `.damaged-0`), que le serveur ne supprime jamais.
+   Bloc intact mais incohérent (segment manquant, autre histoire) : toujours refusé.
+   - **Réplica** : ses blocs sont ceux de la source, leur champ `durable` parle du disque de la
+     source. Il ne prouve rien tant que le manifeste dit `follow` ; après une promotion, la ligne
+     `local <offset>` du manifeste dit à partir d'où les blocs sont les siens.
+   - Limite : sans bloc intact après, une corruption passe pour une coupure ; et le dernier bloc
+     n'affirme que ce qui était durable à sa fermeture (en `everysec`, environ 1 s de retard).
+   Le dernier segment est toujours ramené à sa fin
    logique (`set_len`) ; le prochain palier est préalloué à l'écriture.
 6. Reprendre `replid`, `seq`, `offset`, `last_now` ; l'horloge réelle reprend avec
    `max(last_now, horloge)`.
@@ -942,7 +960,7 @@ réplica décalée de ±1 h, coupures du réseau, BGSAVE des clients ; 3000 grai
 | `RADIXOX_APPENDFSYNC` | `everysec` | `appendfsync` |
 | `RADIXOX_AUTO_AOF_REWRITE_PERCENTAGE` | `100` | `auto-aof-rewrite-percentage` |
 | `RADIXOX_AUTO_AOF_REWRITE_MIN_SIZE` | `64mb` | `auto-aof-rewrite-min-size` |
-| `RADIXOX_AOF_LOAD_TRUNCATED` | `yes` | `aof-load-truncated` |
+| `RADIXOX_AOF_LOAD_TRUNCATED` | `yes` | `aof-load-truncated` (`no`, `yes`, `force` : §9) |
 | `RADIXOX_AOF_MAX_PENDING_MB` | `64` | (pas d'équivalent ; retard d'`everysec`) |
 | `RADIXOX_AOF_SYNC_MB` | `32` | (pas d'équivalent ; fsync anticipé d'`everysec`) |
 | `RADIXOX_AOF_CYCLE_MS` / `RADIXOX_AOF_CYCLE_MIN_KB` | `10` / `4` | (pas d'équivalent ; `continuous`) |
@@ -1151,6 +1169,11 @@ points de départ.
 ### 17.1 Disque lent (bug 26) : fait, §7.6
 
 ### 17.2 Format des blocs, version 2 (bug 21) : un seul changement pour tout
+
+**Fait le 2026-12-26** : format (§6.1), reprise (§9). Reste : l'arbre et le dump en millisecondes (les
+blocs le sont déjà), et le drapeau de `FLSYNC`, qui prendra un bit ignorable.
+Montée de version : les réplicas d'abord (un ancien réplica refuse les blocs d'un master récent) ;
+pas de retour en arrière sur le même AOF.
 
 - **Règle de reprise** : tous les blocs valides avant le premier invalide ; jamais de bloc sauté.
 - **« Durable jusqu'à »** dans chaque bloc : l'offset couvert par le dernier fsync réussi. Si un

@@ -1100,7 +1100,10 @@ pub fn main() -> Result<()> {
             .map_err(|e| Error::msg(format!("RADIXOX_APPENDFSYNC : {e}")))?;
         let dir = aof::aof_dir();
         let start = Instant::now();
-        let res = match aof::recover(&mut art, &dir, env_yes("RADIXOX_AOF_LOAD_TRUNCATED", true))? {
+        let damaged = env("RADIXOX_AOF_LOAD_TRUNCATED")
+            .map_or(Ok(aof::Damaged::Unsynced), |v| aof::Damaged::parse(&v))
+            .map_err(|e| Error::msg(format!("RADIXOX_AOF_LOAD_TRUNCATED : {e}")))?;
+        let res = match aof::recover(&mut art, &dir, damaged)? {
             Some(res) => {
                 rx_println!(
                     "[aof] {} : base {} + {} segment(s), {} blocs, {:.1} MB de flux, en {:.2?}",

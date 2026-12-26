@@ -1651,7 +1651,7 @@ fn write_aof(dir: &std::path::Path, parts: &[&[Vec<u8>]]) {
 
 fn recover_state(dir: &std::path::Path, now: u64, truncated: bool) -> crate::Result<(Vec<String>, crate::exec::aof::Resume)> {
     let mut art = OxidArt::new();
-    let res = crate::exec::aof::recover(&mut art, p(dir), truncated)?.expect("manifeste");
+    let res = crate::exec::aof::recover(&mut art, p(dir), if truncated { crate::exec::aof::Damaged::Unsynced } else { crate::exec::aof::Damaged::Refuse })?.expect("manifeste");
     art.set_now(now);
     Ok((state(&mut art), res))
 }
@@ -1736,7 +1736,7 @@ fn aof_unlisted_files_are_removed() {
     std::fs::write(dir.join("base.9.rxdb.tmp"), b"reste").unwrap();
     std::fs::write(dir.join("notes.txt"), b"pas a nous").unwrap();
     let mut art = OxidArt::new();
-    let res = aof::recover(&mut art, p(&dir), true).unwrap().unwrap();
+    let res = aof::recover(&mut art, p(&dir), crate::exec::aof::Damaged::Unsynced).unwrap().unwrap();
     aof::remove_unlisted(p(&dir), &res.manifest).unwrap();
     let mut names: Vec<String> =
         std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -1791,7 +1791,7 @@ fn aof_files_replay_to_the_served_state() {
         f.settle();
         assert_eq!(f.core.aof_pending(), 0);
         let mut back = OxidArt::new();
-        crate::exec::aof::recover(&mut back, p(&dir), false).unwrap().unwrap();
+        crate::exec::aof::recover(&mut back, p(&dir), crate::exec::aof::Damaged::Refuse).unwrap().unwrap();
         back.set_now(f.core.art.now);
         assert_eq!(state(&mut back), state(&mut f.core.art), "graine {seed}");
     }
@@ -1827,7 +1827,7 @@ fn aof_backlog_parks_writers_not_readers() {
     f.settle();
     assert_eq!(f.take(r), "$2\r\n19\r\n");
     let mut back = OxidArt::new();
-    crate::exec::aof::recover(&mut back, p(&dir), false).unwrap().unwrap();
+    crate::exec::aof::recover(&mut back, p(&dir), crate::exec::aof::Damaged::Refuse).unwrap().unwrap();
     back.set_now(f.core.art.now);
     assert_eq!(state(&mut back), state(&mut f.core.art));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1910,7 +1910,7 @@ fn continuous_cycles_never_overlap_and_replay() {
         let w = f.core.aof().unwrap();
         assert_eq!((f.core.aof_pending(), w.durable), (0, w.written), "graine {seed}");
         let mut back = OxidArt::new();
-        crate::exec::aof::recover(&mut back, p(&dir), false).unwrap().unwrap();
+        crate::exec::aof::recover(&mut back, p(&dir), crate::exec::aof::Damaged::Refuse).unwrap().unwrap();
         back.set_now(f.core.art.now);
         assert_eq!(state(&mut back), state(&mut f.core.art), "graine {seed}");
         rewritten += u32::from(manifest_of(&dir).base != "base.1.rxdb");
@@ -2760,7 +2760,7 @@ fn wait_counts_acknowledged_replicas() {
 fn fake_recover(dir: &std::path::Path, cfg: Config) -> Fake {
     use crate::exec::aof;
     let mut f = Fake::new(cfg);
-    let res = aof::recover(&mut f.core.art, p(dir), true).unwrap().expect("manifeste");
+    let res = aof::recover(&mut f.core.art, p(dir), crate::exec::aof::Damaged::Unsynced).unwrap().expect("manifeste");
     let w = aof::AofWriter::open(p(dir), &res, aof::Fsync::EverySec).unwrap();
     f.core.set_aof(crate::exec::journal::Stream::new(res.cursor), w);
     f
@@ -2822,7 +2822,7 @@ fn replica_with_aof_restarts_as_replica() {
         let m = crate::exec::aof::Manifest::read(p(&rdir)).unwrap().unwrap();
         assert!(m.follow.is_some(), "graine {seed} : manifeste du réplica");
         let mut back = OxidArt::new();
-        crate::exec::aof::recover(&mut back, p(&rdir), false).unwrap().unwrap();
+        crate::exec::aof::recover(&mut back, p(&rdir), crate::exec::aof::Damaged::Refuse).unwrap().unwrap();
         back.set_now(net.n[0].core.art.now);
         assert_eq!(state(&mut back), state(&mut net.n[0].core.art), "graine {seed} : fichiers du réplica");
         // Redémarrage du réplica sur ses fichiers.
@@ -3718,7 +3718,7 @@ fn slow_fsync_parks_writers_until_it_ends() {
             assert_eq!(ok, 8 - accepted, "{after:?}");
             one_second(&mut f);
             let mut back = OxidArt::new();
-            crate::exec::aof::recover(&mut back, p(&dir), false).unwrap().unwrap();
+            crate::exec::aof::recover(&mut back, p(&dir), crate::exec::aof::Damaged::Refuse).unwrap().unwrap();
             back.set_now(f.core.art.now);
             assert_eq!(state(&mut back), state(&mut f.core.art));
         }

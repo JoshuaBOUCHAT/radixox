@@ -23,7 +23,7 @@ use crate::error::{self, Error};
 use crate::fs::{self, FdSource};
 
 use super::fs_task::{FdRef, FsTask};
-use super::journal::{BadBlock, Cursor, HEADER, MAX_PAYLOAD, apply, read_block};
+use super::journal::{BadBlock, Block, Cursor, HEADER, MAGIC, MAX_LEN, PREFIX, apply, crc_head, read_block};
 use super::persist::{Target, save_dir, save_sync_to};
 
 pub const DIR_NAME: &str = "appendonlydir";
@@ -99,11 +99,15 @@ pub struct Manifest {
     /// Réplica : l'histoire de la source suivie (DURABILITY_DESIGN.md §10.7) ;
     /// le serveur redémarre en mode suivi.
     pub follow: Option<ReplId>,
+    /// Réplica promu : avant cet offset, les blocs viennent de l'ancienne source, et ce qu'ils
+    /// disent durable l'était sur **son** disque ([`Block::durable`]).
+    pub local_from: u64,
 }
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Self, String> {
         let (mut version, mut replid, mut base, mut incrs, mut follow) = (None, None, None, Vec::new(), None);
+        let mut local_from = 0;
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -125,6 +129,7 @@ impl Manifest {
                     incrs.push(name.to_string());
                 }
                 ["follow", id] => follow = Some(unhex(id).ok_or_else(bad)?),
+                ["local", off] => local_from = off.parse().map_err(|_| bad())?,
                 _ => return Err(bad()),
             }
         }
@@ -134,7 +139,7 @@ impl Manifest {
             None => return Err("version absente".into()),
         }
         let (base, base_seq, base_offset) = base.ok_or("base absente")?;
-        Ok(Self { replid: replid.ok_or("replid absent")?, base, base_seq, base_offset, incrs, follow })
+        Ok(Self { replid: replid.ok_or("replid absent")?, base, base_seq, base_offset, incrs, follow, local_from })
     }
 
     pub fn render(&self) -> String {
@@ -150,6 +155,9 @@ impl Manifest {
         }
         if let Some(id) = &self.follow {
             s += &format!("follow {}\n", hex(id));
+        }
+        if self.local_from > 0 {
+            s += &format!("local {}\n", self.local_from);
         }
         s
     }
@@ -230,7 +238,7 @@ pub fn replay_segment(art: &mut OxidArt, path: &str, cur: &mut Cursor) -> error:
             return Ok((end, if zero { SegEnd::Clean } else { SegEnd::Bad(BadBlock::Truncated) }, blocks));
         }
         let len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        if len <= MAX_PAYLOAD && !buf.iter().all(|&b| b == 0) {
+        if len <= MAX_LEN && !buf.iter().all(|&b| b == 0) {
             buf.resize(HEADER + len, 0);
             let got = rd.read_full(&mut buf[HEADER..]).map_err(read_err)?;
             buf.truncate(HEADER + got);
@@ -277,12 +285,139 @@ fn invalid(msg: String) -> Error {
     Error::msg(msg)
 }
 
+/// `RADIXOX_AOF_LOAD_TRUNCATED` : que faire d'un journal abîmé. Jamais de bloc sauté : on
+/// garde ceux d'avant le premier invalide, et le reste est copié à part ([`set_aside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Damaged {
+    /// `no` : toujours refuser de démarrer.
+    Refuse,
+    /// `yes` : accepter une fin de journal que le disque n'avait jamais confirmée (coupure
+    /// normale), refuser une corruption.
+    Unsynced,
+    /// `force` : accepter aussi de perdre des écritures qui étaient durables.
+    Force,
+}
+
+impl Damaged {
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.to_ascii_lowercase().as_str() {
+            "no" | "0" | "false" | "off" => Ok(Self::Refuse),
+            "yes" | "1" | "true" | "on" => Ok(Self::Unsynced),
+            "force" => Ok(Self::Force),
+            _ => Err(format!("{v:?} inconnu (no, yes, force)")),
+        }
+    }
+}
+
+/// Ce qui suit la fin logique d'un segment.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Rest {
+    /// Fin du dernier octet non nul (0 : rien d'écrit).
+    end: u64,
+    /// Blocs intacts après la zone abîmée.
+    blocks: u64,
+    /// L'un d'eux dit que la zone abîmée était durable : (son `seq`, son « durable jusqu'à »).
+    proof: Option<(u64, u64)>,
+}
+
+const SCAN_BUF: usize = 1 << 20;
+
+/// Examine le segment après sa fin logique `end`, où le flux est à `cur`. `trusted` : premier
+/// offset dont les blocs parlent de **ce** disque (`None` : aucun, réplica). Les trous de la
+/// préallocation sont sautés.
+fn scan_rest(fd: impl AsFd, end: u64, cur: &Cursor, trusted: Option<u64>) -> core::result::Result<Rest, rustix::io::Errno> {
+    use rustix::fs::{SeekFrom, seek};
+    let len = fs::len(&fd)?;
+    let mut rest = Rest::default();
+    let mut buf = vec![0u8; SCAN_BUF];
+    let mut pos = end;
+    // Les blocs sont cherchés à partir d'ici (après un bloc intact : à sa fin).
+    let mut search = end;
+    while pos < len {
+        pos = match seek(&fd, SeekFrom::Data(pos)) {
+            Ok(p) => p,
+            Err(rustix::io::Errno::NXIO) => break,
+            // Système de fichiers sans SEEK_DATA : tout lire.
+            Err(_) => pos,
+        };
+        let got = fs::pread_full(&fd, &mut buf, pos)?;
+        if got == 0 {
+            break;
+        }
+        let d = &buf[..got];
+        if let Some(i) = d.iter().rposition(|&b| b != 0) {
+            rest.end = rest.end.max(pos + i as u64 + 1);
+            let mut i = search.saturating_sub(pos) as usize;
+            while i + PREFIX <= got {
+                let Some(k) = d[i..].iter().position(|&b| b == MAGIC[0]) else { break };
+                i += k;
+                let Some(head) = d.get(i..i + PREFIX) else { break };
+                let at = pos + i as u64;
+                // La place dans le segment doit être celle que le bloc annonce : une valeur qui
+                // contient l'image d'un bloc n'en est pas un.
+                let found = Block::probe(head).filter(|b| b.seq > cur.seq && b.offset.checked_sub(cur.offset) == Some(at - end));
+                if let Some(b) = found
+                    && intact(&fd, at, head, &b)?
+                {
+                    rest.blocks += 1;
+                    if b.durable > cur.offset && trusted.is_some_and(|from| b.offset >= from) && rest.proof.is_none() {
+                        rest.proof = Some((b.seq, b.durable));
+                    }
+                    search = at + b.size();
+                    i = (search - pos).min(got as u64) as usize;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // Un en-tête à cheval est relu au début du tampon suivant.
+        pos += if got < buf.len() { got } else { got - PREFIX + 1 } as u64;
+    }
+    Ok(rest)
+}
+
+/// CRC du bloc `b` écrit à `at`, sans le charger en mémoire.
+fn intact(fd: impl AsFd, at: u64, head: &[u8], b: &Block) -> core::result::Result<bool, rustix::io::Errno> {
+    let (want, mut h) = crc_head(head);
+    let mut buf = vec![0u8; SCAN_BUF.min(b.len as usize)];
+    let (mut pos, end) = (at + HEADER as u64, at + b.size());
+    while pos < end {
+        let n = buf.len().min((end - pos) as usize);
+        if fs::pread_full(&fd, &mut buf[..n], pos)? < n {
+            return Ok(false);
+        }
+        h.update(&buf[..n]);
+        pos += n as u64;
+    }
+    Ok(h.finalize() == want)
+}
+
+/// Copie `[from, to)` du segment dans `<segment>.damaged-<from>`, durable, avant que la fin ne
+/// soit tronquée : elle peut encore servir. Jamais supprimée par le serveur.
+fn set_aside(path: &str, from: u64, to: u64) -> error::Result<String> {
+    let copy = format!("{path}.damaged-{from}");
+    let (src, dst) = (fs::open_read(path)?, fs::create(&copy)?);
+    let err = |e: rustix::io::Errno| Error::from(e).ctx(&copy);
+    let mut buf = vec![0u8; SCAN_BUF];
+    let mut pos = from;
+    while pos < to {
+        let n = buf.len().min((to - pos) as usize);
+        let got = fs::pread_full(&src, &mut buf[..n], pos).map_err(err)?;
+        if got == 0 {
+            break;
+        }
+        fs::write_all(&dst, &buf[..got]).map_err(err)?;
+        pos += got as u64;
+    }
+    rustix::fs::fsync(&dst).map_err(err)?;
+    Ok(copy)
+}
+
 /// Charge la base et rejoue les segments du manifeste. `None` : pas de
-/// manifeste (premier démarrage avec l'AOF). Un bloc invalide en fin du
-/// dernier segment (écriture coupée) est tronqué si `load_truncated` ;
-/// ailleurs, refus de démarrer.
-pub fn recover(art: &mut OxidArt, dir: &str, load_truncated: bool) -> error::Result<Option<Resume>> {
-    let Some(m) = Manifest::read(dir)? else { return Ok(None) };
+/// manifeste (premier démarrage avec l'AOF). Un bloc invalide arrête le rejeu ;
+/// `damaged` dit si l'état d'avant lui est accepté.
+pub fn recover(art: &mut OxidArt, dir: &str, damaged: Damaged) -> error::Result<Option<Resume>> {
+    let Some(mut m) = Manifest::read(dir)? else { return Ok(None) };
     let base_path = fs::join(dir, &m.base);
     // Toutes les clés de la base, même expirées depuis : une commande du
     // journal les a peut-être vues vivantes (DURABILITY_DESIGN.md §6.3).
@@ -304,36 +439,83 @@ pub fn recover(art: &mut OxidArt, dir: &str, load_truncated: bool) -> error::Res
     let mut cur = Cursor { seq: m.base_seq, offset: m.base_offset, now: stats.t0 };
     art.set_now(stats.t0);
     let (mut tail_end, mut tail_start_offset) = (0, cur.offset);
-    for (i, name) in m.incrs.iter().enumerate() {
-        let last = i + 1 == m.incrs.len();
+    let trusted = m.follow.is_none().then_some(m.local_from);
+    for i in 0..m.incrs.len() {
+        let name = m.incrs[i].clone();
+        let name = name.as_str();
+        let mut last = i + 1 == m.incrs.len();
         let path = fs::join(dir, name);
         let start_offset = cur.offset;
         settle_on_disk(&path)?;
         let (end, how, blocks) = replay_segment(art, &path, &mut cur)?;
+        let rest = if last || how != SegEnd::Clean {
+            scan_rest(fs::open_read(&path)?, end, &cur, trusted).map_err(|e| Error::from(e).ctx(&path))?
+        } else {
+            Rest::default()
+        };
         match how {
-            SegEnd::Clean => {}
+            // Des octets après un en-tête nul : le bloc manquant n'a jamais atteint le disque.
+            SegEnd::Clean if rest.end == 0 => {}
             SegEnd::Bad(BadBlock::Version(v)) => {
                 return Err(invalid(format!(
                     "{path} : bloc de version {v}, ce binaire lit la version {} ; faire BGREWRITEAOF avec l'ancienne version avant la montée",
                     super::journal::VERSION
                 )));
             }
-            SegEnd::Bad(e) if last && load_truncated && e.is_torn() => {
-                rx_eprintln!(
-                    "[aof] {path} : fin coupée après {blocks} blocs ({e:?}), tronqué à {end} octets (RADIXOX_AOF_LOAD_TRUNCATED=yes)"
-                );
-            }
-            SegEnd::Bad(e) => {
+            SegEnd::Bad(e) if !e.is_torn() => {
                 return Err(invalid(format!(
-                    "{path} : bloc invalide à l'octet {end} ({e:?}){}",
-                    if !e.is_torn() {
-                        " : bloc intact mais incohérent (segment manquant ou d'une autre histoire ?)"
-                    } else if last {
-                        " ; RADIXOX_AOF_LOAD_TRUNCATED=yes pour tronquer"
-                    } else {
-                        " au milieu du journal"
-                    }
+                    "{path} : bloc invalide à l'octet {end} ({e:?}) : bloc intact mais incohérent (segment manquant ou d'une autre histoire ?)"
                 )));
+            }
+            how => {
+                let e = if let SegEnd::Bad(e) = how { e } else { BadBlock::Zero };
+                // Un segment suivi d'un autre était durable en entier (§8.3).
+                let lost = if !last {
+                    Some("le journal continue dans un autre segment".to_string())
+                } else {
+                    rest.proof.map(|(seq, upto)| format!("le bloc {seq}, intact plus loin, dit le flux durable jusqu'à l'offset {upto}"))
+                };
+                let whats = format!("{path} : bloc {} invalide à l'octet {end} ({e:?})", cur.seq + 1);
+                match (&lost, damaged) {
+                    (Some(why), Damaged::Refuse | Damaged::Unsynced) => {
+                        return Err(invalid(format!(
+                            "{whats}, dans une zone qui était durable ({why}) : corruption du disque, pas une coupure. \
+                             Restaurer une copie ou un réplica ; ou RADIXOX_AOF_LOAD_TRUNCATED=force pour repartir \
+                             de l'état d'avant ce bloc (la suite est copiée à part)"
+                        )));
+                    }
+                    (None, Damaged::Refuse) => {
+                        return Err(invalid(format!("{whats} ; RADIXOX_AOF_LOAD_TRUNCATED=yes pour repartir de l'état d'avant ce bloc")));
+                    }
+                    _ => {}
+                }
+                let copy = set_aside(&path, end, rest.end.max(end))?;
+                rx_eprintln!(
+                    "[aof] {whats}, {} : {blocks} blocs rejoués dans ce segment, {} bloc(s) intact(s) ensuite non rejoués ; \
+                     fin copiée dans {copy} (à supprimer à la main)",
+                    if lost.is_some() {
+                        "ÉCRITURES DURABLES PERDUES (RADIXOX_AOF_LOAD_TRUNCATED=force)"
+                    } else {
+                        "fin coupée que rien ne dit durable"
+                    },
+                    rest.blocks
+                );
+                if !last {
+                    // Les segments suivants : gardés sous un autre nom, puis plus cités.
+                    for later in &m.incrs[i + 1..] {
+                        let from = fs::join(dir, later);
+                        let to = format!("{from}.damaged-0");
+                        let _ = rustix::fs::unlink(&to);
+                        rustix::fs::link(&from, &to).map_err(|e| Error::from(e).ctx(&to))?;
+                        rx_eprintln!("[aof] {from} : gardé dans {to}, non rejoué");
+                    }
+                }
+                fs::sync_dir(dir)?;
+                if !last {
+                    m.incrs.truncate(i + 1);
+                    m.write(dir)?;
+                    last = true;
+                }
             }
         }
         if last {
@@ -344,6 +526,7 @@ pub fn recover(art: &mut OxidArt, dir: &str, load_truncated: bool) -> error::Res
             rustix::fs::fsync(&f)?;
             tail_end = end;
             tail_start_offset = start_offset;
+            break;
         }
     }
     Ok(Some(Resume { manifest: m, cursor: cur, tail_end, tail_start_offset }))
@@ -363,7 +546,7 @@ pub fn create(art: &mut OxidArt, dir: &str) -> error::Result<Resume> {
     // Un reste d'une tentative précédente (crash avant le manifeste).
     let _ = rustix::fs::unlink(&fs::join(dir, &seg));
     create_segment(dir, &seg)?;
-    let manifest = Manifest { replid, base, base_seq: 0, base_offset: 0, incrs: vec![seg], follow: None };
+    let manifest = Manifest { replid, base, base_seq: 0, base_offset: 0, incrs: vec![seg], follow: None, local_from: 0 };
     manifest.write(dir)?;
     Ok(Resume {
         manifest,
@@ -640,7 +823,7 @@ impl AofWriter {
                 return None;
             }
             self.follow_pending = None;
-            FsWork::Follow { manifest: Manifest { follow, ..self.manifest.clone() } }
+            FsWork::Follow { manifest: Manifest { follow, local_from: self.follow_hold.unwrap_or(0), ..self.manifest.clone() } }
         } else if let Some(rot) = &self.rotation {
             if !rot.synced || !self.retry_due(now) {
                 return None;
@@ -671,6 +854,7 @@ impl AofWriter {
                 base_offset: pos.offset,
                 incrs: self.manifest.incrs.iter().chain(&self.uncited).filter(|n| file_index(n).is_some_and(|i| i >= from)).cloned().collect(),
                 follow: self.manifest.follow,
+                local_from: self.manifest.local_from,
             };
             FsWork::Publish { manifest, pos }
         } else {
@@ -773,6 +957,7 @@ impl AofWriter {
     /// `everysec`. À rappeler tant qu'elle rend quelque chose.
     pub fn next_op(&mut self, stream: &mut super::journal::Stream, now: radixox_lib::sys::Instant) -> Option<AofOp> {
         self.note_behind(stream.cursor().offset, now);
+        stream.durable = self.durable;
         if core::mem::take(&mut self.link_next) {
             // Couvre l'écriture liée, rendue juste avant.
             self.syncing = Some(self.written + (self.writing.len() - self.done) as u64);
@@ -1193,9 +1378,10 @@ mod tests {
             base_offset: 9_876_543,
             incrs: vec![segment_name(18), segment_name(19)],
             follow: None,
+            local_from: 0,
         };
         assert_eq!(Manifest::parse(&m.render()).unwrap(), m);
-        let f = Manifest { follow: Some([0x5c; 20]), ..m.clone() };
+        let f = Manifest { follow: Some([0x5c; 20]), local_from: 77, ..m.clone() };
         assert_eq!(Manifest::parse(&f.render()).unwrap(), f);
         assert_eq!(m.last_index(), 19);
         assert!(Manifest::parse("version 2\n").is_err());
@@ -1241,7 +1427,7 @@ mod tests {
         st.push(1, b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n");
         w.flush_sync(&mut st).unwrap();
         let mut back = OxidArt::new();
-        let r = recover(&mut back, dir, true).unwrap().unwrap();
+        let r = recover(&mut back, dir, Damaged::Unsynced).unwrap().unwrap();
         assert_eq!(r.cursor.seq, 2);
         assert!(back.get(b"a").is_some() && back.get(b"b").is_some());
         let _ = std::fs::remove_dir_all(&d);

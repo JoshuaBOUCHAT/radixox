@@ -1081,6 +1081,7 @@ impl Core {
             base_offset: pos.offset,
             incrs: vec![seg],
             follow: Some(follow),
+            local_from: 0,
         };
         manifest.write(&dir)?;
         let trash = aof::unlisted(&dir, &manifest)?;

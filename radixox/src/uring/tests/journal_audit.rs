@@ -239,7 +239,7 @@ fn promoted_replica_writes_nothing_local_before_its_manifest_says_so() {
     net.settle();
     assert!(manifest_of(&aof_dir).follow.is_some());
     let mut art = OxidArt::new();
-    let res = aof::recover(&mut art, p(&aof_dir), true).unwrap().unwrap();
+    let res = aof::recover(&mut art, p(&aof_dir), crate::exec::aof::Damaged::Unsynced).unwrap().unwrap();
     assert_eq!(res.cursor.seq, source_seq, "blocs locaux sous l'histoire de la source");
     // le manifeste passe : tout part
     net.n[1].fs_stalled = false;
@@ -485,7 +485,7 @@ fn every_write_command_converges_on_replica_and_disk() {
         for i in 0..2 {
             assert_eq!(net.n[i].core.aof_pending(), 0);
             let mut back = OxidArt::new();
-            aof::recover(&mut back, p(&dir.join(format!("aof{i}"))), false).unwrap().unwrap();
+            aof::recover(&mut back, p(&dir.join(format!("aof{i}"))), crate::exec::aof::Damaged::Refuse).unwrap().unwrap();
             back.set_now(now);
             if let Some(d) = first_difference(&want, &full_state(&mut back)) {
                 panic!("graine {seed}, fichiers du nœud {i} :{d}");
@@ -549,3 +549,237 @@ fn expired_keys_are_absent_for_every_command() {
         }
     }
 }
+
+// ── Journal abîmé : coupure ou corruption (bug 21, DURABILITY_DESIGN.md §9) ──
+
+use crate::exec::aof::{Damaged, Manifest};
+use crate::exec::journal::Cursor;
+
+const SEG: &str = "journal.1.rxj";
+
+/// Écrit `n` blocs `SET k<i> <i>` ; chacun est durable avant le suivant si `synced`.
+fn numbered(b: &mut Bench, n: usize, synced: bool) -> Vec<(u64, u64)> {
+    let mut at = Vec::new();
+    for i in 0..n {
+        let start = b.s.cursor().offset;
+        b.push(&format!("SET k{i} {i}"));
+        at.push((start, b.s.cursor().offset));
+        if synced {
+            b.w.tick();
+        }
+        b.drive(0);
+    }
+    at
+}
+
+fn keys(art: &mut OxidArt) -> usize {
+    state(art).len()
+}
+
+fn reload(dir: &std::path::Path, damaged: Damaged) -> Result<(usize, aof::Resume), String> {
+    let mut art = OxidArt::new();
+    let res = aof::recover(&mut art, p(dir), damaged).map_err(|e| e.to_string())?.expect("manifeste");
+    Ok((keys(&mut art), res))
+}
+
+fn flip(path: &std::path::Path, at: u64) {
+    let f = std::fs::File::options().read(true).write(true).open(path).unwrap();
+    let mut b = [0];
+    crate::fs::pread_full(&f, &mut b, at).unwrap();
+    crate::fs::pwrite_all(&f, &[b[0] ^ 1], at).unwrap();
+}
+
+/// Les `n` premiers octets du segment, sans sa préallocation.
+fn head_of(path: &std::path::Path, n: usize) -> Vec<u8> {
+    let mut d = vec![0; n];
+    let got = crate::fs::pread_full(std::fs::File::open(path).unwrap(), &mut d, 0).unwrap();
+    d.truncate(got);
+    d
+}
+
+/// Segment dont le début est `d`, suivi d'une préallocation vide (un trou).
+fn put_segment(path: &std::path::Path, d: &[u8]) {
+    std::fs::write(path, d).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_len(d.len() as u64 + aof::PREALLOC).unwrap();
+}
+
+/// Un octet abîmé dans ce que le disque avait confirmé : refus par défaut, sans rien toucher ;
+/// `force` rend l'état d'avant, la fin est gardée à part et le serveur suivant repart propre.
+#[test]
+fn damage_in_the_durable_part_refuses_to_start() {
+    let mut b = Bench::new("aof-corrupt");
+    let at = numbered(&mut b, 6, true);
+    let seg = b.dir.join(SEG);
+    flip(&seg, at[2].0 + 50);
+    let end = at[5].1 as usize;
+    let (before, len) = (head_of(&seg, end), std::fs::metadata(&seg).unwrap().len());
+    for d in [Damaged::Refuse, Damaged::Unsynced] {
+        let e = reload(&b.dir, d).unwrap_err();
+        assert!(e.contains("corruption"), "{e}");
+        assert!(head_of(&seg, end) == before && std::fs::metadata(&seg).unwrap().len() == len, "fichier intact");
+    }
+    let (n, res) = reload(&b.dir, Damaged::Force).unwrap();
+    assert_eq!((n, res.tail_end), (2, at[2].0));
+    let copy = b.dir.join(format!("{SEG}.damaged-{}", at[2].0));
+    assert!(std::fs::read(&copy).unwrap() == before[at[2].0 as usize..]);
+    aof::remove_unlisted(p(&b.dir), &res.manifest).unwrap();
+    assert!(copy.exists(), "la copie n'est pas à supprimer");
+    assert_eq!(reload(&b.dir, Damaged::Refuse).unwrap().0, 2);
+    let _ = std::fs::remove_dir_all(&b.dir);
+}
+
+/// Les mêmes dégâts sans fsync depuis : la coupure normale d'`everysec` (un bloc perdu, les
+/// suivants arrivés), même quand le bloc perdu n'est que des zéros.
+#[test]
+fn damage_after_the_last_fsync_is_a_normal_cut() {
+    for zeros in [false, true] {
+        let mut b = Bench::new("aof-unsynced");
+        let at = numbered(&mut b, 6, false);
+        let seg = b.dir.join(SEG);
+        if zeros {
+            let mut d = head_of(&seg, at[5].1 as usize);
+            d[at[2].0 as usize..at[2].1 as usize].fill(0);
+            put_segment(&seg, &d);
+        } else {
+            flip(&seg, at[2].0 + 50);
+        }
+        assert!(reload(&b.dir, Damaged::Refuse).is_err());
+        let (n, res) = reload(&b.dir, Damaged::Unsynced).unwrap();
+        assert_eq!((n, res.tail_end), (2, at[2].0));
+        assert!(b.dir.join(format!("{SEG}.damaged-{}", at[2].0)).exists());
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+}
+
+/// Réplica : ses blocs sont ceux de la source, « durable » y parle du disque de la source.
+/// Promu, seuls ceux qu'il a écrits depuis comptent.
+#[test]
+fn blocks_of_the_source_prove_nothing_about_this_disk() {
+    let mut b = Bench::new("aof-follow-cut");
+    let at = numbered(&mut b, 6, true);
+    let m = Manifest::read(p(&b.dir)).unwrap().unwrap();
+    flip(&b.dir.join(SEG), at[2].0 + 50);
+    let image = head_of(&b.dir.join(SEG), at[5].1 as usize);
+    for (follow, local_from, accepted) in
+        [(Some([7; 20]), 0, true), (None, at[5].1, true), (None, at[5].0, false), (None, 0, false)]
+    {
+        put_segment(&b.dir.join(SEG), &image);
+        Manifest { follow, local_from, ..m.clone() }.write(p(&b.dir)).unwrap();
+        let got = reload(&b.dir, Damaged::Unsynced);
+        assert_eq!(got.is_ok(), accepted, "follow {follow:?}, local {local_from}");
+    }
+    // La promotion pose la marque.
+    let end = b.s.cursor().offset;
+    b.w.end_follow(end);
+    b.drive(0);
+    assert_eq!(Manifest::read(p(&b.dir)).unwrap().unwrap().local_from, end);
+    let _ = std::fs::remove_dir_all(&b.dir);
+}
+
+/// Un client range l'image d'un bloc « durable jusqu'au bout » dans une valeur : pas une preuve.
+#[test]
+fn block_image_inside_a_value_is_not_a_proof() {
+    let mut fake = Stream::new(Cursor { seq: 90, offset: 5_000, now: 1 });
+    fake.durable = 1 << 40;
+    fake.push(1, b"SET x 1\r\n");
+    fake.end_turn();
+    let image = fake.closed.pop_front().unwrap();
+    let mut b = Bench::new("aof-image");
+    numbered(&mut b, 2, false);
+    let cut = b.s.cursor().offset;
+    b.push("SET lost 1");
+    let mut set = format!("*3\r\n$3\r\nSET\r\n$1\r\nv\r\n${}\r\n", image.len()).into_bytes();
+    set.extend_from_slice(&image);
+    set.extend_from_slice(b"\r\n");
+    b.s.push(1, &set);
+    b.s.end_turn();
+    b.drive(0);
+    flip(&b.dir.join(SEG), cut + 50);
+    assert_eq!(reload(&b.dir, Damaged::Unsynced).unwrap().0, 2);
+    let _ = std::fs::remove_dir_all(&b.dir);
+}
+
+/// Un segment qui n'est pas le dernier était durable en entier : refus, et `force` garde les
+/// suivants sous un autre nom.
+#[test]
+fn force_keeps_the_segments_it_drops() {
+    let mut b = Bench::new("aof-force-middle");
+    let at = numbered(&mut b, 4, true);
+    let next = "journal.2.rxj";
+    let mut m = Manifest::read(p(&b.dir)).unwrap().unwrap();
+    b.push("SET later 1");
+    b.drive(0);
+    let (cut, end) = (at[3].1 as usize, b.s.cursor().offset as usize);
+    let all = head_of(&b.dir.join(SEG), end);
+    std::fs::write(b.dir.join(SEG), &all[..cut]).unwrap();
+    std::fs::write(b.dir.join(next), &all[cut..end]).unwrap();
+    m.incrs.push(next.into());
+    m.write(p(&b.dir)).unwrap();
+    flip(&b.dir.join(SEG), at[1].0 + 50);
+    assert!(reload(&b.dir, Damaged::Unsynced).unwrap_err().contains("corruption"));
+    let (n, res) = reload(&b.dir, Damaged::Force).unwrap();
+    assert_eq!((n, res.manifest.incrs.as_slice()), (1, &[SEG.to_string()][..]));
+    aof::remove_unlisted(p(&b.dir), &res.manifest).unwrap();
+    assert!(!b.dir.join(next).exists());
+    assert!(std::fs::read(b.dir.join(format!("{next}.damaged-0"))).unwrap() == all[cut..end]);
+    assert_eq!(reload(&b.dir, Damaged::Refuse).unwrap().0, 1);
+    let _ = std::fs::remove_dir_all(&b.dir);
+}
+
+/// Coupure de courant au hasard : ce qui était fsyncé reste, chaque page d'après garde ou non son
+/// contenu. Jamais prise pour une corruption, rien de durable ne manque, et l'état est un préfixe.
+/// L'inverse : un octet changé dans ce qu'un bloc suivant dit durable est toujours refusé.
+#[test]
+fn power_cuts_are_never_taken_for_corruption() {
+    const PAGE: usize = 4096;
+    let (mut holes, mut refused) = (0, 0);
+    for seed in 1..=150u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut b = Bench::new("aof-power");
+        let mut ends = vec![0];
+        let mut claims = Vec::new();
+        let mut on_disk = Vec::new();
+        for i in 0..5 + rng.below(20) {
+            claims.push((b.s.cursor().offset, b.s.durable));
+            let v = "x".repeat(rng.below(3 * PAGE as u64) as usize + 1);
+            b.push(&format!("SET k{i} {v}"));
+            ends.push(b.s.cursor().offset);
+            let synced = b.w.durable;
+            if rng.below(3) == 0 {
+                b.w.tick();
+            }
+            b.drive(0);
+            if b.w.durable > synced {
+                on_disk = head_of(&b.dir.join(SEG), b.w.durable as usize);
+            }
+        }
+        let durable = b.w.durable as usize;
+        let end = b.s.cursor().offset as usize;
+        let written = head_of(&b.dir.join(SEG), end);
+        let mut image = vec![0; written.len()];
+        image[..on_disk.len()].copy_from_slice(&on_disk);
+        for page in (0..end).step_by(PAGE) {
+            if rng.below(3) > 0 {
+                let to = (page + PAGE).min(end);
+                image[page..to].copy_from_slice(&written[page..to]);
+            }
+        }
+        put_segment(&b.dir.join(SEG), &image);
+        let (n, res) = reload(&b.dir, Damaged::Unsynced).unwrap_or_else(|e| panic!("graine {seed} : {e}"));
+        assert!(res.cursor.offset as usize >= durable, "graine {seed} : du durable manque");
+        assert_eq!(ends[n], res.cursor.offset, "graine {seed} : préfixe exact");
+        holes += usize::from((res.cursor.offset as usize) < end);
+        // Corruption.
+        let proven = claims.iter().map(|c| c.1).max().unwrap();
+        if proven > 0 {
+            put_segment(&b.dir.join(SEG), &written);
+            flip(&b.dir.join(SEG), rng.below(proven));
+            let e = reload(&b.dir, Damaged::Unsynced).expect_err("corruption acceptée");
+            assert!(e.contains("corruption"), "graine {seed} : {e}");
+            refused += 1;
+        }
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+    assert!(holes > 30 && refused > 30, "{holes} coupures avec perte, {refused} corruptions : le test ne prouve rien");
+}
+

@@ -36,7 +36,7 @@
 | 18 | haute | fsync raté (EIO) effacé par une réécriture : écritures reprises après un trou | src/exec/aof.rs:676 : la base publiée efface toute erreur | **intégré** f49d8fe |
 | 19 | haute | fsync raté refait par la rotation, réussi à tort, puis coupure : refus de démarrer | src/exec/aof.rs:887 | **intégré** f49d8fe |
 | 20 | haute, rare | `always`, EIO, relance sans reboot : écritures accusées perdues à la coupure suivante (49 sur 49) | src/exec/aof.rs:299 `recover` : relit le cache de pages, pas le disque (fsyncgate) | **intégré** 5608807 (relecture vérifiée par strace ; l'essai en VM est celui de l'agent) |
-| 21 | haute | Zone abîmée au milieu du dernier segment : toute la suite est jetée et détruite (306 écritures accusées sur 400) | src/exec/aof.rs:308, 330 : tout bloc invalide est pris pour une fin coupée | **ouvert**, décision 1 |
+| 21 | haute | Zone abîmée au milieu du dernier segment : toute la suite est jetée et détruite (306 écritures accusées sur 400) | src/exec/aof.rs:308, 330 : tout bloc invalide est pris pour une fin coupée | corrigé le 2026-12-26 (corruption prouvée = refus ; fin copiée ; DURABILITY_DESIGN §9) |
 | 22 | haute | Réplica du milieu d'une chaîne promu : ses cibles gardent des données fausses | src/uring/core/repl.rs:1036 : replid changé sans prévenir les cibles (cause lue) | **ouvert**, décision 3 |
 | 23 | haute | Réplica promu puis tué aussitôt : reprend sur un état divergent (suite déduite) | src/uring/core/repl.rs:1036, src/exec/aof.rs:681 | **intégré** 950099f |
 | 24 | haute | Rotation ratée puis réussie : écritures refusées (MISCONF) | src/exec/aof.rs:658 : l'erreur n'est levée que par `write_done` | **intégré** 21096b4 |

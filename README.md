@@ -598,6 +598,7 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_SAVE_MERGE_NICE` | `0` | `nice` of the save's compression thread; a high value keeps clients' throughput but the save may not finish while the CPU stays busy |
 | `RADIXOX_SAVE_RESERVE` | `0` | memory kept free under `maxmemory` for a save's copies |
 | `RADIXOX_APPENDONLY` / `RADIXOX_APPENDFSYNC` | `no` / `everysec` | AOF |
+| `RADIXOX_AOF_LOAD_TRUNCATED` | `yes` | damaged AOF at startup: `yes` accepts a tail the disk never confirmed (power cut) and refuses proven corruption, `no` refuses both, `force` accepts both. Blocks before the damage are kept; the rest is copied to `*.damaged-*` first |
 | `RADIXOX_AUTO_AOF_REWRITE_PERCENTAGE` / `_MIN_SIZE` | `100` / `64mb` | log rewrite trigger |
 | `RADIXOX_REPLICATE` / `RADIXOX_REPLICATE_AUTH` | unset | replicas to push to |
 | `RADIXOX_REPL_BACKLOG_MB` | `64` | backlog for partial resyncs |
