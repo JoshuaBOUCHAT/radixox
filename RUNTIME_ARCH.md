@@ -1960,6 +1960,13 @@ dans la même zone.
 - (Leçons reprises de l'ancien `BENCH_ANALYSIS.md` du 2026-06, supprimé le 2026-10-19 ;
   ses chiffres étaient biaisés par l'absence de `--distinct-client-seed`.)
 
+**Débit qui varie : d'abord le voisin SMT (2026-12-26).** Mesuré par tranches de 250 ms, serveur
+épinglé sur le CPU 0 : GET stable à 1 ou 2 % près, sauf des creux de 8 à 25 % aux moments où un autre
+programme occupe le CPU 6 (même cœur physique ; 30 à 65 % d'occupation). Fréquence et instructions
+par commande ne bougent pas. D'un démarrage à l'autre, 3 à 6 % d'écart, avec les défauts de cache par
+commande (18,2 à 18,9). Pour comparer deux binaires : instructions par commande (écart < 1 % en GET),
+passages alternés, et regarder `/proc/stat` du CPU voisin.
+
 ### 12.2 Comparaison Valkey 9.1.2 (base 10 M, uniforme, 1:4, 1 cœur chacun)
 
 | | p1 (80 conns) | p32 | p256 | RSS | rechargement |
