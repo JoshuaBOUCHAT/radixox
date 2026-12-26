@@ -2,9 +2,9 @@
 
 60 bugs et défauts : 50 ont un correctif, 10 n'en ont pas. Audit arrêté faute de temps : il ne prouve pas l'absence d'autres bugs.
 
-- **Pour reprendre** : [`audit/COMPTE_RENDU.md`](audit/COMPTE_RENDU.md) (fait, pas fait, ordre de travail). Les correctifs sont sur les branches
-  `origin/audit` et `origin/audit-*`, **pas dans `main`**.
-- **Statut « intégré »** : vérifié par l'agent principal, dans la branche `audit`. **« branche »** : corrigé par un agent sur sa branche, pas revérifié
+- **Pour reprendre** : [`audit/COMPTE_RENDU.md`](audit/COMPTE_RENDU.md) (fait, pas fait, ordre de travail). Les 49 correctifs intégrés sont
+  dans `main` depuis le 2026-12-26 ; les branches `origin/audit-*` gardent les originaux des agents.
+- **Statut « intégré »** : vérifié par l'agent principal, dans `audit` et `main`. **« branche »** : corrigé par un agent sur sa branche, pas revérifié
   ni fusionné. **« ouvert »** : pas de correctif.
 - Sauf mention, chaque bug a été reproduit par l'agent. Origines : fichier:ligne sur a664d33. Détails et preuves : `audit/<agent>.md`.
 - `src/` = `radixox/src/`, `lib/` = `radixox-lib/src/`.

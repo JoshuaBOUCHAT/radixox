@@ -8,7 +8,7 @@ Lire d'abord [`../AUDIT.md`](../AUDIT.md) : les 60 défauts, leur origine, les d
   des agents mais ni revérifiés par l'agent principal ni fusionnés, 10 sans correctif.
 - `audit` au code de 5b5040f : suite complète glibc debug 784/784 ; intégration no_std release 210/211 (l'échec est
   `writes_keep_evicting_during_a_save`, test trop faible en release, réécrit dans 2228966, pas fusionné).
-- `main` n'a reçu que ces documents : **aucun correctif**. Les branches `audit` et `audit-*` sont sur `origin`.
+- Au 2026-12-24, `main` n'avait reçu que ces documents ; les correctifs y sont depuis le 2026-12-26. Les branches `audit` et `audit-*` sont sur `origin`.
 
 ## Où est quoi
 | Quoi | Où |
@@ -37,7 +37,8 @@ testée. Les images disque et noyaux des VM n'ont pas été copiés.
    (cœur hostile 4 000 graines, GC, dumps abîmés, différentiel de save) bon. Débit pipeline 64, 3 passages alternés : SET 3,87 → 3,85 M/s,
    GET 3,80 → 3,86 M/s (dans le bruit). Test instable, **déjà avant ces correctifs** : `bgsave_starts_on_a_full_base_under_writes` (machine chargée,
    debug : 2 échecs sur 31 avant, 1 sur 30 après) : BGSAVE refusé à tort sur une base pleine, à corriger.
-6. - [ ] Fusionner `audit` dans `main`, puis publier. **Pas de nouvelle version avant l'étape 1** : ces bugs sont dans `main`.
+6. - [x] `audit` fusionnée dans `main` le 2026-12-26.
+   - [ ] Publier une nouvelle version : les versions déjà publiées ont ces bugs.
 7. - [ ] **Finir l'audit** : TTL (script `struct/ttl.py` faux, à corriger), LRU / LFU, AMAC avec éviction, graine 5 du différentiel AMAC, graine 32
    du différentiel ZSet, SQPOLL, Miri, coupure pendant une synchro de réplica, chasse libre dans le code fouillis, contre-vérification croisée.
 8. - [ ] Corriger les écarts de doc listés en fin de chaque rapport (ARCHITECTURE.md surtout : List, mémoire, save sans COW).
