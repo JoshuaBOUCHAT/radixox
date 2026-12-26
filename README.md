@@ -565,7 +565,7 @@ a one-second resolution (`PTTL`, `PEXPIRE` are rounded to the second); `INCRBYFL
   a failed save.
 - **AOF** (`RADIXOX_APPENDONLY=yes`): commands are logged in blocks, one per loop turn,
   each with the clock of its turn, so TTLs replay identically. `RADIXOX_APPENDFSYNC` takes
-  `everysec` (default), `always` (replies wait for their fsync, group commit), `no`, or
+  `everysec` (default; writes wait once the oldest unsynced one is 3 s old), `always` (replies wait for their fsync, group commit), `no`, or
   `continuous` (back-to-back write and fsync cycles, replies don't wait: a few ms lost on a
   power cut instead of a second). The log is rewritten in the background, and a block cut by
   a crash is truncated at load.

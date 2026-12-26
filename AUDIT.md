@@ -41,7 +41,7 @@
 | 23 | haute | Réplica promu puis tué aussitôt : reprend sur un état divergent (suite déduite) | src/uring/core/repl.rs:1036, src/exec/aof.rs:681 | **intégré** 950099f |
 | 24 | haute | Rotation ratée puis réussie : écritures refusées (MISCONF) | src/exec/aof.rs:658 : l'erreur n'est levée que par `write_done` | **intégré** 21096b4 |
 | 25 | haute, rare | Horloge qui recule pendant la save : dump refusé | oxidart/src/save.rs:281, 291 : conteneur expiré à T0 relié à tort | **intégré** 0ca73d8 |
-| 26 | moyenne | `everysec` : si un fsync traîne, la perte n'est plus bornée à 1 s (442 écritures en 9 s) | src/exec/aof.rs:730 : aucune limite sur l'écrit non fsyncé | **ouvert**, décision 2 |
+| 26 | moyenne | `everysec` : si un fsync traîne, la perte n'est plus bornée à 1 s (442 écritures en 9 s) | src/exec/aof.rs:730 : aucune limite sur l'écrit non fsyncé | corrigé le 2026-12-26 (perte bornée à 3 s, DURABILITY_DESIGN §7.6) |
 | 27 | moyenne | Dump abîmé ou hostile : panic ou grosse prise de mémoire | oxidart/src/load.rs:286 `refill`, ordre des clés non vérifié | **intégré** 9bf5312 |
 | 28 | moyenne | `WAIT` compte un réplica qui charge encore | repl.rs:762 : cible en ligne dès le dump envoyé, marque 0 | **intégré** b9aba3a |
 | 29 | moyenne, rare | Frame d'environ 1 Gio : la suite de l'AOF est jetée (lu, non reproduit avant correctif) | src/exec/journal.rs:301 `MAX_PAYLOAD` | **intégré** 6258562 |
@@ -120,6 +120,9 @@ L'instant exact du fsync n'a pas été visé : les paniques tombaient au hasard 
 | Structures = leur modèle | **faux** (1, 48 à 52) | tenu en test, sauf 51 et 52 ; TTL pas fini |
 
 ## Décisions
+**Tranchées par l'utilisateur le 2026-12-26** : 1 à 4 et 8 en DURABILITY_DESIGN §17 ; 5 : POLL_ADD ; 6 : parcours par hash ; 7 : mesurer d'abord ;
+8 : refuser aux clients, accepter au rejeu ; 9 : ne rien changer. Les options ci-dessous sont gardées pour mémoire.
+
 1. **AOF abîmé au milieu** (21) : copier la fin avant de tronquer, refuser de démarrer si un bloc valide suit (comme Valkey), ou noter l'offset durable (change le format).
 2. **fsync lent** (26) : faire attendre les écrivains après 2 s, comme Valkey.
 3. **Promotion en chaîne** (22) : couper les cibles (resynchronisation complète) ou étendre le protocole.

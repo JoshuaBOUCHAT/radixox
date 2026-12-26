@@ -489,8 +489,8 @@ partielle à chaque fsync sous faible trafic (usure). Un cycle enchaîne plusieu
 sinon le journal plafonnerait à 4 Mio par fsync. Écriture partielle : le fsync lié revient
 `-ECANCELED`, le cycle reprend le reste. `INFO aof_fsyncs` compte les fsync réussis.
 
-`everysec` : si le fsync précédent dure plus de 2 s, Valkey retarde les écritures ; ici le
-plafond du §7.6 joue ce rôle sans bloquer la boucle.
+`everysec` : si le fsync précédent dure plus de 2 s, Valkey retarde les écritures ; ici les deux
+plafonds du §7.6 (octets et temps) jouent ce rôle sans bloquer la boucle.
 
 ### 7.5 Commit groupé (`always`) et marquage des réponses
 
@@ -527,6 +527,13 @@ plafond du §7.6 joue ce rôle sans bloquer la boucle.
   2 Mio, MEMORY_ARCH §10.5 ; SET pipeliné + AOF −1 à −3 % contre 64, dans le bruit) de blocs fermés non écrits, **les
   écritures des clients sont parquées** (la connexion attend, comme un job) ; les lectures
   continuent ; reprise quand le retard repasse sous la moitié.
+- **Plafond en temps (2026-12-26, bug 26 de l'audit)**, `everysec` et `continuous` : quand une
+  écriture acceptée n'est toujours pas durable après `LOSS_MAX` = 3 s (1 s de timer + 2 s
+  d'attente du disque), les suivantes sont parquées de la même façon jusqu'à ce que le durable
+  rattrape. C'est l'âge du retard qui compte (`AofWriter::late`), pas la durée du fsync : une
+  écriture ou une rotation qui traîne compte aussi. Le plafond en octets ne suffisait pas : il
+  ne voit que ce qui n'est pas **écrit**. Tests : `slow_fsync_parks_writers_until_it_ends`,
+  `healthy_or_unpromised_fsync_never_parks_writers`.
 
 ### 7.7 Erreurs d'écriture
 
@@ -805,7 +812,7 @@ tampon propre à l'envoi) puis le tampon partagé du bloc, puis `\r\n`.
 Opérateur ou orchestrateur, sur le réplica choisi : `REPLICAOF NO ONE`, puis `REPLICATE` vers
 les autres. Les autres réplicas répondent `:-1` à `RXHELLO` (nouveau `replid`) : synchronisation
 complète. (Reprise partielle après basculement = « second identifiant » du PSYNC2 de Redis : le
-nouveau primaire accepterait l'ancien `replid` jusqu'au `seq` de sa promotion. Plus tard.)
+nouveau primaire accepterait l'ancien `replid` jusqu'au `seq` de sa promotion : décidé, §17.3.)
 
 ### 10.9 Fait (étape 7)
 
@@ -1090,7 +1097,7 @@ Configuration, commandes supportées).
   un jour ; le `now` des blocs passera alors en millisecondes (nouvelle `version`).
 - Reprise partielle après basculement (second identifiant, §10.8), et après un redémarrage
   propre du primaire (§10.9 : `replid` neuf à chaque démarrage).
-- `min-replicas-to-write` : la conception (§10.6) en fait une réplication synchrone (réponses
+- `min-replicas-to-write` (remplacé par `FLSYNC`, garantie par commande, §17.5) : la conception (§10.6) en fait une réplication synchrone (réponses
   retenues jusqu'à `n` acquittements, le marquage du §7.5) ; dans Valkey, c'est un refus des
   écritures (`-NOREPLICAS`) quand moins de `n` réplicas sont à jour. Même nom, sémantiques
   différentes : à trancher avant de l'écrire. Les deux se combinent (refus si moins de `n`
@@ -1132,3 +1139,100 @@ Configuration, commandes supportées).
   transmis aux réplicas avec la synchronisation complète. Mesure avant de trancher : un vrai
   segment, entraîner sur une moitié, tester sur l'autre, ratios et CPU/Mo par taille de bloc
   (bloc `continuous` typique, 4 Ko, 64 Ko) sans dictionnaire / générique / par instance.
+
+---
+
+## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
+
+Rien n'est codé ici sauf §17.1. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
+lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Valeurs marquées « à mesurer » :
+points de départ.
+
+### 17.1 Disque lent (bug 26) : fait, §7.6
+
+### 17.2 Format des blocs, version 2 (bug 21) : un seul changement pour tout
+
+- **Règle de reprise** : tous les blocs valides avant le premier invalide ; jamais de bloc sauté.
+- **« Durable jusqu'à »** dans chaque bloc : l'offset couvert par le dernier fsync réussi. Si un
+  bloc valide plus loin prouve que la zone abîmée était durable, c'est une **corruption** : refus de
+  démarrer par défaut, option pour accepter l'état plus ancien. Sinon, coupure normale (en
+  `everysec`, une coupure de courant peut garder le bloc 5 sans le 4). Un « bloc valide après la
+  zone abîmée » ne suffit donc pas à refuser. Sans bloc valide après, la corruption ne se voit pas.
+- **La fin coupée est copiée à part** avant d'être tronquée, dans les deux cas.
+- **Heure en millisecondes** : `now` des blocs, échéances de l'arbre et du dump. Aucune RAM : une
+  feuille a 64 bits, la valeur propre d'un nœud 56 (2,3 millions d'années). Le dump note déjà
+  son unité ; 1 à 2 octets de plus par TTL. `PX` / `PEXPIRE` ne sont plus arrondis.
+- **Demande de fsync** (drapeau, pour `FLSYNC`) : le réplica fsync ce bloc tout de suite.
+- **Drapeaux ignorables** distincts des obligatoires : aujourd'hui tout bit inconnu refuse le bloc,
+  donc tout ajout casse la compatibilité.
+- **Relire la version 1** (heures × 1 000).
+
+### 17.3 Promotion (bug 22)
+
+- Pas de commandes inverses. Le promu garde l'ancien `replid` et le `seq` de sa promotion :
+  réplica de cette histoire à un `seq` inférieur ou égal, et blocs manquants encore dans le
+  backlog → **patch** ; en avance, autre histoire, ou trop en retard → **rechargement complet**. Ses liens
+  sont coupés à la promotion et reviennent par la poignée de main. Le réplica adopte la nouvelle
+  histoire (manifeste compris) avant d'appliquer un nouveau bloc.
+- Un réplica garde donc un **backlog** : 64 Mio au plus, 1/64 de `maxmemory` si c'est moins.
+- **Numéro d'époque**, augmenté à chaque promotion : un réplica refuse une source plus ancienne
+  (ancien master qui revient).
+- Promotion **manuelle**, du réplica au plus grand `seq`. L'automatique (3 votants) : plus tard.
+
+### 17.4 Synchronisation complète
+
+- BGSAVE **au retour** du réplica, seulement si le patch est impossible, un pour tous ceux qui
+  attendent.
+- **Dump envoyé pendant sa création** : le thread de compression démarre pendant le parcours, lit
+  ce qui est déjà écrit et produit un fichier compressé unique, que chaque lien envoie à mesure qu'il
+  grandit. Le disque découple : un réplica lent ne freine ni la save ni les autres. Taille
+  inconnue au départ → marqueur de fin. Save en échec : le réplica jette tout.
+  - CPU (limites du conteneur comprises) : 1 → l'un après l'autre, comme avant ; 2 → en
+    parallèle, zstd plus léger ; 3 et plus → niveau normal. Forçable. Pas de `nice` (mesuré : la
+    compression n'avance plus). Un seul thread.
+  - Mémoire : un budget pour chaque (8 Mio au plus au lieu de 4), réservé dès 512 Mio de
+    `maxmemory` ; en dessous, l'un après l'autre sauf réglage.
+- **Les blocs partent en même temps**, sur la même connexion ; le réplica les met dans un fichier,
+  lit le réseau entre deux morceaux du dump (1 Mio), puis rejoue. Le master ne garde presque rien.
+  Avec l'AOF, le dump devient la base et ce fichier son segment : rien n'est écrit deux fois.
+- **À reproduire d'abord** (lu dans le code) : dès le dump parti, le lien est « en ligne » et son
+  plafond tombe de 256 à 6 Mio alors que le réplica charge encore ; il serait coupé en boucle.
+
+### 17.5 `FLSYNC <commande>` : garantie par commande
+
+- Réponse seulement quand le master **et** au moins un réplica (réglable) ont fsyncé. Les deux
+  fsync partent en même temps ; plusieurs `FLSYNC` partagent le leur.
+- Pas assez de réplicas avec AOF : refusé **avant** d'exécuter. Délai (5 s, réglable) dépassé :
+  erreur « non confirmé », l'écriture a pu être appliquée, rien n'est annulé.
+- `FLSYNC GET k` : la réponse attend que tout ce qui précède soit confirmé.
+- Redis : `WAITAOF`, envoyé après coup. Remplace un mode synchrone global.
+
+### 17.6 `maxmemory` et réplicas
+
+Constat (lu dans le code) : un réplica plein évince de son côté sans le dire, ou dépasse sa limite
+en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il diverge en silence.
+
+- **Seul le master évince.** Un réplica n'évince jamais, ne refuse jamais.
+- **Marge selon le rôle, conteneurs identiques** : un master qui a des réplicas garde une marge
+  (5 %, à mesurer), un réplica utilise toute sa limite, un serveur seul n'en perd rien.
+- Réplica plein quand même : il cesse d'appliquer, compacte, et garde les blocs sur disque.
+  Toujours plein : hors service (ni `FLSYNC`, ni promotion), avec une alerte.
+- Une commande en échec à l'application → resynchronisation.
+- Réplica à `maxmemory` plus petit que celui du master : refusé, sauf option.
+
+### 17.7 Commandes sous `maxmemory` (bugs 31 à 34)
+
+- `MGET` et les autres lectures restent **atomiques**. Taille calculée avant d'écrire ; grosses
+  valeurs par référence, petites recopiées ; pas assez de tampon libre → attendre ; ne tiendra
+  jamais dans le budget de sortie → refuser. Une valeur référencée compte dans le budget.
+- `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas.
+
+### 17.8 Master plus rapide que ses réplicas : **proposition, à valider**
+
+1. Une pointe va sur le disque du réplica (fichier de 17.4), pas dans la RAM du master.
+2. Si **tous** les réplicas vivants prennent trop de retard, les écritures du master attendent
+   (même frein que §7.6). Il se règle sur le **plus rapide** : un seul réplica lent est lâché.
+3. Un réplica muet ne freine personne : il est déclaré perdu.
+4. Une seule synchronisation complète à la fois, avec un délai croissant entre deux essais.
+5. Piste : `apply_into` rejoue les commandes une à une, sans les descentes entrelacées (AMAC) du
+   master ; à mesurer, le réplica peut être plus lent que lui à matériel égal.
