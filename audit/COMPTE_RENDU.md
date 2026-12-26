@@ -4,7 +4,7 @@ Lire d'abord [`../AUDIT.md`](../AUDIT.md) : les 60 défauts, leur origine, les d
 
 ## Fait
 - Huit agents en parallèle, un par domaine : save, gc, maxmem, aof, input, struct, loop, crash. Base a664d33. Cible : le binaire sans libc.
-- 60 défauts : 2 intégrés dans `audit` et revérifiés (1 : crash ZSet, 5b5040f ; 8 : memset en debug, 1cc9629), 48 corrigés sur les branches
+- 60 défauts, au 2026-12-24 (suite : « À faire », étape 1) : 2 intégrés dans `audit` et revérifiés (1 : crash ZSet, 5b5040f ; 8 : memset en debug, 1cc9629), 48 corrigés sur les branches
   des agents mais ni revérifiés par l'agent principal ni fusionnés, 10 sans correctif.
 - `audit` au code de 5b5040f : suite complète glibc debug 784/784 ; intégration no_std release 210/211 (l'échec est
   `writes_keep_evicting_during_a_save`, test trop faible en release, réécrit dans 2228966, pas fusionné).
@@ -23,13 +23,10 @@ sont des builds, supprimables, sauf `crash/.target/crashvm` (images des VM). Les
 testée. Les images disque et noyaux des VM n'ont pas été copiés.
 
 ## À faire, dans l'ordre
-1. **Intégrer les critiques**, un `git cherry-pick -x` à la fois dans `audit` : reproduire sans, vérifier avec, relancer les tests du domaine.
-   - [ ] 2 `BLPOP` : 5809d75
-   - [ ] 9 et 10 rechargement : cd0ccc9, 21a8dda, puis le test 2a1b45f
-   - [ ] 11 ZSet relu vide : d1c3923
-   - [ ] 12 bitset après T0 : 0cc4bf0 (rejouer l'essai serveur, jamais fait sur le binaire corrigé)
-   - [ ] 13 et 14 `SPOP` : 18b92b9, 3d857a8
-   - [ ] 15 commandes jouées deux fois : 6bed2a9 (mesurer le débit)
+1. - [x] **Critiques intégrés le 2026-12-26** dans `audit` : 2, 9 à 15, plus 48 (même code que 2). Chaque test échoue sans son correctif et passe avec.
+   Suite glibc debug 795/795 ; intégration no_std release 214/215, l'échec étant l'ancien `writes_keep_evicting_during_a_save`, remplacé ensuite par
+   2228966 (3/3 sur ce binaire). Builds no_std bons. Bug 12 sur serveur (`audit/repro/bitset_t0.py`) : 16 dumps faux sur 16 avant, 0 sur 16 après.
+   Débit pipeline 64, 1 Gio de maxmemory, 4 passages alternés : SET 3,74 → 3,70 M/s, GET 3,63 → 3,67 M/s (dans le bruit).
 2. - [ ] **Les autres « haute »** : AOF et fsync (branche crash, puis aof), connexions (loop), puis admission maxmemory (bb9dfdd).
 3. - [ ] **Doublons, n'en garder qu'un** : 0a0151d / 1541d59, 05d4ac1 / 9dd074a, 6db4e10 / 677d3d0, a372408 / 117ab85. `core.rs` à fusionner à la main.
 4. - [ ] **Trancher les 9 décisions** d'`AUDIT.md`. Ne pas intégrer f193d41 (INCR sur "007") avant la décision 8.

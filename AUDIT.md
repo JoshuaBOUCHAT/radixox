@@ -13,7 +13,7 @@
 | # | Gravité | Bug | Origine | Correctif |
 |---|---|---|---|---|
 | 1 | critique | Pipeline ordinaire sur un gros ZSet à scores égaux (DEL, ZADD, ZADD) : SIGSEGV | oxidart/src/zset/btree.rs:708 `insert_finger` : lit les membres d'une feuille notée par AMAC avant de vérifier qu'elle vit | **intégré** 5b5040f |
-| 2 | critique | `BLPOP k 1e19` (toutes les bloquantes) : panic | src/uring/core/block.rs:123 `Duration::from_secs_f64` ; lib/cmd.rs:1033 ne borne pas | branche input 5809d75 |
+| 2 | critique | `BLPOP k 1e19` (toutes les bloquantes) : panic | src/uring/core/block.rs:123 `Duration::from_secs_f64` ; lib/cmd.rs:1033 ne borne pas | **intégré** e3ea1ea |
 | 3 | haute | `CONFIG GET ****…b` : serveur figé | src/exec/maxmem.rs:105 `glob` : récursion exponentielle | branche input 0a0151d (doublon maxmem 1541d59) |
 | 4 | haute | maxmemory et peu de slots : panic « slot libre » | src/uring/core.rs:1983, 2106 : accepts en attente non décomptés | branche loop 93daae7 |
 | 5 | haute | `BLPOP` à 100 000 clés : figé 10,7 s | src/uring/core/block.rs:113 : dédoublonnage quadratique | branche input 2f0de8e |
@@ -24,13 +24,13 @@
 ## 2. Données perdues, fausses, ou redémarrage impossible
 | # | Gravité | Bug | Origine | Correctif |
 |---|---|---|---|---|
-| 9 | critique | List avec TTL modifiée pendant un BGSAVE puis expirée : panic au démarrage sur un dump valide | oxidart/src/load.rs:904, 982 (panic en 1037) : ses trous passent à la clé suivante | branche save cd0ccc9 |
-| 10 | critique | Même cas avec Hash ou Set (sessions) : dump valide refusé | oxidart/src/load.rs:1187 `skip_terms` : cardinal partiel dans le condensé | branche save 21a8dda |
-| 11 | critique | SAVE répond OK, un ZSet d'environ 930 membres est relu vide | oxidart/src/zset/btree.rs:1825 `header_of` (utilisé en 1910) : table racine → en-tête périmée entre deux tranches de compactage | branche gc d1c3923 |
-| 12 | critique | Des bits écrits après T0 entrent dans le dump, sommes de contrôle justes | oxidart/src/bitset/save.rs:39 : une seule position pour deux sérialiseurs | branche save 0cc4bf0 (essai serveur à rejouer) |
-| 13 | critique | `SPOP k` d'un grand membre absent de l'AOF et du réplica : il revit | src/exec/journal.rs:228 : lit le membre dans `out`, qui n'a que l'en-tête des grandes valeurs (exec/mod.rs:132) | branche aof 18b92b9 |
-| 14 | critique | `SPOP` de plus de 1 048 574 membres : l'AOF empêche de redémarrer | src/exec/journal.rs:228 : un seul SREM, au-delà de la limite du parseur (cmd.rs:629) | branche aof 3d857a8 |
-| 15 | critique | maxmemory : commandes jouées deux fois et réponses décalées derrière une écriture en attente | src/uring/core/window.rs:657 : la branche AMAC ignore `aof_stopped` | branche aof 6bed2a9 |
+| 9 | critique | List avec TTL modifiée pendant un BGSAVE puis expirée : panic au démarrage sur un dump valide | oxidart/src/load.rs:904, 982 (panic en 1037) : ses trous passent à la clé suivante | **intégré** 427b389 |
+| 10 | critique | Même cas avec Hash ou Set (sessions) : dump valide refusé | oxidart/src/load.rs:1187 `skip_terms` : cardinal partiel dans le condensé | **intégré** 2071d05 |
+| 11 | critique | SAVE répond OK, un ZSet d'environ 930 membres est relu vide | oxidart/src/zset/btree.rs:1825 `header_of` (utilisé en 1910) : table racine → en-tête périmée entre deux tranches de compactage | **intégré** d81baf4 |
+| 12 | critique | Des bits écrits après T0 entrent dans le dump, sommes de contrôle justes | oxidart/src/bitset/save.rs:39 : une seule position pour deux sérialiseurs | **intégré** ad8265b |
+| 13 | critique | `SPOP k` d'un grand membre absent de l'AOF et du réplica : il revit | src/exec/journal.rs:228 : lit le membre dans `out`, qui n'a que l'en-tête des grandes valeurs (exec/mod.rs:132) | **intégré** c4f00ce |
+| 14 | critique | `SPOP` de plus de 1 048 574 membres : l'AOF empêche de redémarrer | src/exec/journal.rs:228 : un seul SREM, au-delà de la limite du parseur (cmd.rs:629) | **intégré** f0123ec |
+| 15 | critique | maxmemory : commandes jouées deux fois et réponses décalées derrière une écriture en attente | src/uring/core/window.rs:657 : la branche AMAC ignore `aof_stopped` | **intégré** fb88573 |
 | 16 | haute | maxmemory + AOF sur XFS : chaque arrêt propre perd la fin de l'AOF | src/exec/aof.rs:997 `flush_sync` : `pwrite` non aligné sur un fichier O_DIRECT | branche crash 7c49241 |
 | 17 | haute | SHUTDOWN refusé (disque plein), puis le serveur ne redémarre plus | src/exec/aof.rs:995 : blocs oubliés avant l'écriture | branche crash 7c49241 |
 | 18 | haute | fsync raté (EIO) effacé par une réécriture : écritures reprises après un trou | src/exec/aof.rs:676 : la base publiée efface toute erreur | branche crash 05d4ac1 (doublon aof 9dd074a) |
@@ -75,7 +75,7 @@
 ## 5. Résultats faux
 | # | Gravité | Bug | Origine | Correctif |
 |---|---|---|---|---|
-| 48 | moyenne | `DECRBY k -9223372036854775808` écrit une valeur fausse | lib/cmd.rs:1438, oxidart/src/counter.rs:57 | branche input bc43800 |
+| 48 | moyenne | `DECRBY k -9223372036854775808` écrit une valeur fausse | lib/cmd.rs:1438, oxidart/src/counter.rs:57 | **intégré** 9eaed6d |
 | 49 | moyenne | SCAN sans fin si la clé vide existe | oxidart/src/krange.rs:475, 525 | branche struct 8da176e |
 | 50 | moyenne | SRANDMEMBER / HRANDFIELD : 241 membres sur 1 000 jamais tirés | valart/src/set.rs:752, hash.rs:773 | branche struct b39528e |
 | 51 | faible | SPOP : même biais (lu) | valart/src/set.rs:720 | **ouvert**, décision 7 |
