@@ -3608,3 +3608,80 @@ fn pending_accepts_never_exceed_the_slots() {
     f.settle();
     assert_eq!(f.take(c), "+PONG\r\n");
 }
+
+/// `RxBuf` contre un `Vec` : consommer par l'avant ne change que l'instant de la recopie.
+#[test]
+fn rx_buf_matches_a_vec() {
+    let mut rng = Rng(77);
+    let mut below = |n: usize| rng.below(n as u64) as usize;
+    let (mut b, mut v) = (super::conn::RxBuf::default(), Vec::new());
+    for i in 0..20_000u32 {
+        match below(5) {
+            0 | 1 => {
+                let d = vec![i as u8; below(50)];
+                b.extend_from_slice(&d);
+                v.extend_from_slice(&d);
+            }
+            2 | 3 => {
+                let n = below(v.len() + 1);
+                b.advance(n);
+                v.drain(..n);
+            }
+            _ => {
+                let n = v.len() - below(v.len().min(8) + 1);
+                b.truncate(n);
+                v.truncate(n);
+                b.reserve_exact(below(64));
+            }
+        }
+        assert_eq!(&b[..], &v[..]);
+    }
+}
+
+/// Abonné fermé par le `PUBLISH` d'une fenêtre où il a lui-même une commande (une trame au
+/// delà de sa limite de sortie) : sa suite ne s'applique plus (un abonnement restait dans
+/// l'arbre sur un slot libre, et la connexion suivante du slot passait pour déjà abonnée).
+#[test]
+fn subscriber_closed_by_its_own_window_leaves_nothing() {
+    // au-delà de `PUBSUB_HARD` à elle seule
+    let msg = "x".repeat(33 << 20);
+    let publish = format!("*3\r\n$7\r\nPUBLISH\r\n$2\r\nch\r\n${}\r\n{msg}\r\n", msg.len());
+    let (head, tail) = publish.as_bytes().split_at(publish.len() - 2);
+    for cmd in ["SUBSCRIBE other", "PSUBSCRIBE p*"] {
+        let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+        // l'éditeur d'abord : sa commande précède celle de l'abonné dans la fenêtre
+        let publ = f.connect();
+        let sub = f.connect();
+        f.send(sub, b"SUBSCRIBE ch\r\n");
+        f.settle();
+        f.send(publ, head);
+        f.settle();
+        f.send(publ, tail);
+        f.send(sub, format!("{cmd}\r\n").as_bytes());
+        f.settle();
+        assert!(f.closed_with(sub).is_some(), "abonné fermé");
+        assert_eq!(f.take(publ), ":1\r\n");
+        f.send(publ, b"PUBSUB NUMPAT\r\nPUBSUB CHANNELS\r\n");
+        f.settle();
+        assert_eq!(f.take(publ), ":0\r\n*0\r\n", "{cmd}");
+    }
+}
+/// `UNLINK` long d'une connexion coupée par la frame d'avant de la même fenêtre : les clés
+/// détachées sont quand même libérées (`DBSIZE` les compte jusque-là).
+#[test]
+fn unlink_of_a_cut_connection_still_frees_its_keys() {
+    let mut f = Fake::new(Config { max_conn: 8, client_output_limit: 1_000, flush_early: 100, job_budget: 1, ..Config::default() });
+    let (c, p) = (f.connect(), f.connect());
+    f.send(p, &cmd(&["SET", "big", &"x".repeat(3_000)]));
+    for i in 0..600 {
+        f.send(p, &cmd(&["SET", &format!("k{i}"), "v"]));
+        f.settle();
+        f.take(p);
+    }
+    f.send(c, b"GET big\r\nUNLINK k*\r\n");
+    f.settle();
+    assert!(f.closed_with(c).is_some(), "au-delà de sa limite de sortie");
+    f.send(p, b"DBSIZE\r\n");
+    f.settle();
+    assert_eq!(f.take(p), ":1\r\n");
+}

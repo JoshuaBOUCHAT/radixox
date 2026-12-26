@@ -3548,11 +3548,19 @@ impl Core {
     fn finish_frame(&mut self, slot: Slot, after: After) {
         let s = slot as usize;
         // Coupée par la suite d'une frame précédente de la même fenêtre (limite de sortie,
-        // abonné trop lent) : l'inscrire laisserait une entrée que plus rien ne retire.
-        let after = match after {
-            After::Subscribe(_) | After::PSubscribe(_) | After::Wait { .. } if !self.live(slot) => After::Continue,
-            after => after,
-        };
+        // abonné trop lent d'un `PUBLISH`) : son état est déjà défait, parfois son slot déjà
+        // rendu. L'inscrire ou la parquer laisserait une entrée que plus rien ne retire. Seul
+        // reste ce qui ne dépend pas d'elle : la mémoire détachée à libérer.
+        if !self.live(slot) {
+            match after {
+                After::Background(job) if !job.is_done() => self.jobs.push_back(job),
+                After::Park(ConnJob::Unlink(job)) => self.jobs.push_back(job.into()),
+                _ => {}
+            }
+            // rien ne part plus d'une connexion coupée
+            self.outs[s].out.clear();
+            return;
+        }
         match after {
             After::Continue => {}
             After::Barrier => self.outs[s].stop_turn = self.turn,
