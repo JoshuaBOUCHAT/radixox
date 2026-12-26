@@ -122,7 +122,7 @@ fn evictor_skips_detached_subtrees() {
         a.set_now(1_000);
         for i in 0..2_000 {
             let key = SharedByte::from_str(&format!("t:{i:04}"));
-            a.set_ttl(key, std::time::Duration::from_secs(1), Value::from_str("v"));
+            a.set_ttl(key, std::time::Duration::from_millis(1), Value::from_str("v"));
         }
         a.set(SharedByte::from_str("keep"), Value::from_str("v"));
         let mut d = Detached::default();

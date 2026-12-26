@@ -1353,54 +1353,29 @@ pub struct JournalPos {
 /// Constantes du format de dump.
 ///
 /// ```text
-/// en-tête  : "RXDB" | u8 version | u8 unité TTL | u64 LE t0 | u64 LE seed valart
-///            | v2 : u64 LE seq | [u8; 20] replid | u64 LE offset (`JournalPos`)
-/// section  : varint nb_zsets | (varint idx | varint n | (f64 LE | bytes membre)*)*
-///            varint nb_lists | (varint idx | varint n | bytes élément*)*
+/// en-tête  : "RXDB" | u8 version | u64 LE t0 (ms) | u64 LE seed valart
+///            | u64 LE seq | [u8; 20] replid | u64 LE offset (`JournalPos`)
 /// records  : u8 tag | varint lcp | varint len_suffixe | [varint ttl] | suffixe | valeur
 ///            tag : bits 0-3 = type, bit 7 = TTL présent
 ///            String → bytes ; Int → varint zigzag ;
-///            Hash → varint nb | (bytes champ | bytes valeur)* ;
-///            Set → varint nb | bytes membre* ;
-///            v3 : ZSet → varint n | (f64 LE | bytes membre)* (v1, v2 : varint idx, section) ;
-///            v4 : List → varint n | bytes élément* (v1 à v3 : varint idx, section)
+///            conteneurs en morceaux, `varint k | k entrées`, fin `varint 0` :
+///            Hash → bytes champ | bytes valeur ; Set → bytes membre ;
+///            ZSet → f64 LE | bytes membre ; Bitset → offsets, le premier tel quel puis
+///            les écarts ; List dans l'ordre de sa chaîne T0 : `varint k + 1 | k valeurs`,
+///            un bloc vidé pendant la save en trou (`varint 1 | bloc | nombre | A | S`)
 /// fin      : u8 T_END
-/// v5       : correctifs (mêmes enregistrements, lcp avec la clé précédente du flux) | u8 T_END
-/// pied     : u32 LE crc32 (IEEE) de tout ce qui précède | v2 : u32 LE condensé
+/// correctifs : clés et morceaux (`T_*_PART`) réglés pendant la save, mêmes
+///            enregistrements, lcp avec la clé précédente du flux | u8 T_END
+/// pied     : u32 LE crc32 (IEEE) de tout ce qui précède | u32 LE condensé
 ///            (`digest.rs`) | "RXDE"   (fichier seulement)
 /// ```
 /// `bytes` = varint len | octets. `lcp` = préfixe commun avec la clé
 /// précédente (le DFS écrit chaque sous-arbre d'un bloc).
 pub mod format {
     pub const MAGIC: [u8; 4] = *b"RXDB";
-    /// Écrite : 5 (section de correctifs après le premier `T_END` : clés réglées pendant
-    /// la save, insérées après la construction en masse, terminée par un second `T_END`).
-    /// 4 : List aussi dans l'enregistrement de sa clé, en flux sur sa vue T0 ;
-    /// section vide). 3 : ZSet dans l'enregistrement de sa clé, List dans la section.
-    /// 2 : position du journal dans l'en-tête, condensé dans le pied (DURABILITY_DESIGN.md
-    /// §6.3), ZSet dans la section du début. Lues : 1 à 4.
-    /// 6 : Hash/Set en morceaux (`varint k | k entrées`, fin `varint 0`), morceaux vidés
-    /// pendant la save dans les correctifs (`T_HASH_PART`, `T_SET_PART`, fusionnés au
-    /// chargement dans le conteneur de la clé).
-    /// 7 : ZSet en morceaux (`varint k | k × (f64 LE | bytes)`, fin `varint 0`), morceaux
-    /// vidés dans les correctifs (`T_ZSET_PART`) ; condensé des ZSet entrée par entrée.
-    /// 8 : bitsets en morceaux (`varint k | k offsets`, le premier tel quel puis les
-    /// écarts ; fin `varint 0`), morceaux vidés dans les correctifs (`T_BITSET_PART`) ;
-    /// condensé des bitsets offset par offset.
-    /// 9 : List dans l'ordre de leur chaîne T0, blocs vidés en trous (`varint 1 | bloc |
-    /// nombre | A | S`) remplis par les correctifs `T_LIST_PART` ; condensé des List
-    /// linéaire dans le rang (`list::save`).
-    pub const VERSION: u8 = 9;
-    pub const VERSION_9: u8 = 9;
-    pub const VERSION_8: u8 = 8;
-    pub const VERSION_7: u8 = 7;
-    pub const VERSION_6: u8 = 6;
-    pub const VERSION_5: u8 = 5;
-    pub const VERSION_4: u8 = 4;
-    pub const VERSION_3: u8 = 3;
-    pub const VERSION_2: u8 = 2;
-    pub const VERSION_1: u8 = 1;
-    pub const TTL_UNIT_SECONDS: u8 = 0;
+    /// Seule version écrite et lue ; toute autre est refusée. 10 : TTL et `t0` en
+    /// millisecondes, sans octet d'unité ni section ZSet / List au début.
+    pub const VERSION: u8 = 10;
     pub const T_STRING: u8 = 1;
     pub const T_INT: u8 = 2;
     pub const T_HASH: u8 = 3;
@@ -1426,14 +1401,8 @@ pub mod format {
     /// Pied du fichier, ajouté par l'écrivain après `T_END` : détecte un
     /// fichier tronqué ou corrompu (`check_footer`).
     pub const FOOTER_MAGIC: [u8; 4] = *b"RXDE";
-    /// v2 : `u32 crc | u32 condensé | "RXDE"`.
+    /// `u32 crc | u32 condensé | "RXDE"`.
     pub const FOOTER_LEN: usize = 12;
-    /// v1 : `u32 crc | "RXDE"`.
-    pub const FOOTER_LEN_V1: usize = 8;
-
-    pub fn footer_len(version: u8) -> usize {
-        if version == VERSION_1 { FOOTER_LEN_V1 } else { FOOTER_LEN }
-    }
 
     /// `crc` : de tout ce qui précède ; `digest` : [`SaveCursor::digest`](super::SaveCursor::digest).
     pub fn footer(crc: u32, digest: u32) -> [u8; FOOTER_LEN] {
@@ -1714,16 +1683,11 @@ impl OxidArt {
         self.begin_save();
         out.extend_from_slice(&format::MAGIC);
         out.push(format::VERSION);
-        out.push(format::TTL_UNIT_SECONDS);
         out.extend_from_slice(&self.save.t0.to_le_bytes());
         out.extend_from_slice(&valart().seed().to_le_bytes());
         out.extend_from_slice(&pos.seq.to_le_bytes());
         out.extend_from_slice(&pos.replid);
         out.extend_from_slice(&pos.offset.to_le_bytes());
-
-        // v4 : section vide (ZSet et List sont écrits dans leur enregistrement)
-        put_varint(out, 0);
-        put_varint(out, 0);
 
         SaveCursor {
             stack: Vec::new(),
@@ -2293,7 +2257,7 @@ fn emit_oldest(cur: &mut SaveCursor, out: &mut Vec<u8>, budget: &mut u32) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DumpEntry {
     pub key: Vec<u8>,
-    /// Secondes restantes au T0 du dump.
+    /// Millisecondes restantes au T0 du dump.
     pub ttl: Option<u64>,
     pub value: crate::Value,
 }
@@ -2315,7 +2279,7 @@ pub struct DumpError(pub &'static str);
 /// Vérifie le pied d'un fichier de dump et renvoie le flux qui le précède,
 /// à passer à `parse_dump`.
 pub fn check_footer(file: &[u8]) -> Result<&[u8], DumpError> {
-    let len = format::footer_len(file.get(4).copied().unwrap_or(format::VERSION));
+    let len = format::FOOTER_LEN;
     let Some(body_len) = file.len().checked_sub(len) else {
         return Err(DumpError("fichier tronqué (pas de pied)"));
     };

@@ -508,7 +508,7 @@ mod tests {
         tree.set_now(100);
         tree.set_ttl(
             SharedByte::from_str("user:1:admin:x"),
-            core::time::Duration::from_secs(10),
+            core::time::Duration::from_millis(10),
             Value::String(SharedByte::from_str("val")),
         );
         tree.set(

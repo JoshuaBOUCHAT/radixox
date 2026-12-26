@@ -83,57 +83,6 @@ pub(crate) fn head_term(key: &[u8], ty: u8, exp: Option<u64>, card: u64) -> Hash
     h
 }
 
-/// Somme des éléments d'un ZSet.
-pub(crate) fn zset_inner<'a>(items: impl Iterator<Item = (f64, &'a [u8])>) -> (u64, u64) {
-    let (mut sum, mut n) = (0u64, 0u64);
-    for (score, member) in items {
-        let mut h = Hasher::new();
-        part(&mut h, member);
-        part(&mut h, &score.to_le_bytes());
-        sum = sum.wrapping_add(h.finalize() as u64);
-        n += 1;
-    }
-    (sum, n)
-}
-
-/// Somme des éléments d'une List (rang compris : l'ordre compte).
-pub(crate) fn list_inner<'a>(items: impl Iterator<Item = &'a [u8]>) -> (u64, u64) {
-    let (mut sum, mut n) = (0u64, 0u64);
-    for item in items {
-        sum = sum.wrapping_add(list_item(n, item));
-        n += 1;
-    }
-    (sum, n)
-}
-
-/// Terme de l'élément de rang `rank` d'une List.
-#[inline]
-pub(crate) fn list_item(rank: u64, item: &[u8]) -> u64 {
-    let mut h = Hasher::new();
-    part(&mut h, &rank.to_le_bytes());
-    part(&mut h, item);
-    h.finalize() as u64
-}
-
-/// Somme des offsets d'un bitset.
-pub(crate) fn bitset_inner(offs: impl Iterator<Item = u32>) -> (u64, u64) {
-    let (mut sum, mut n) = (0u64, 0u64);
-    for k in offs {
-        sum = sum.wrapping_add(bitset_item(k));
-        n += 1;
-    }
-    (sum, n)
-}
-
-/// Terme d'un ZSet ou d'une List, à partir de la somme de ses éléments.
-#[inline]
-pub(crate) fn seq_term(key: &[u8], ty: u8, exp: Option<u64>, (sum, card): (u64, u64)) -> Hasher {
-    let mut h = prefix(key, ty, exp);
-    part(&mut h, &card.to_le_bytes());
-    part(&mut h, &sum.to_le_bytes());
-    h
-}
-
 /// Terme de présence d'un conteneur dont les entrées ont chacune leur terme (ZSet depuis
 /// la v7) : le cardinal T0 n'est pas connu de la save, les entrées le donnent.
 #[inline]
@@ -157,14 +106,6 @@ fn zset_terms<'a>(d: &mut Digest, key: &[u8], exp: Option<u64>, items: impl Iter
         d.add(zset_entry(&p, m, crate::zset::decode_score(s)));
     }
     d.add(presence_term(key, format::T_ZSET, exp));
-}
-
-/// Terme d'un offset dans le condensé d'un bitset jusqu'à la v7.
-#[inline]
-fn bitset_item(off: u32) -> u64 {
-    let mut h = Hasher::new();
-    part(&mut h, &off.to_le_bytes());
-    h.finalize() as u64
 }
 
 /// Termes d'une List (v9) : `K × Σ h(valeur) · (2·rang + 1)` et sa présence ; un trou
@@ -247,9 +188,8 @@ pub(crate) fn entry_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
     }
 }
 
-/// Termes d'une valeur décodée (parcours de l'arbre, clés sautées au reload), selon la
-/// `version` du dump.
-pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value, version: u8) {
+/// Termes d'une valeur décodée (parcours de l'arbre, clés sautées au reload).
+pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Value) {
     match v {
         Value::String(b) => {
             let mut h = prefix(key, format::T_STRING, exp);
@@ -280,18 +220,9 @@ pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
             }
             d.add(head_term(key, format::T_SET, exp, members.len() as u64));
         }
-        Value::ZSet(z) if version >= format::VERSION_7 => zset_terms(d, key, exp, z.iter()),
-        Value::ZSet(z) => {
-            let inner = zset_inner(z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)));
-            d.add(seq_term(key, format::T_ZSET, exp, inner));
-        }
-        Value::List(l) if version >= format::VERSION_9 => list_terms(d, key, exp, l.iter().map(|b| b.as_slice()), &[]),
-        Value::List(l) => {
-            let inner = list_inner(l.iter().map(|b| b.as_slice()));
-            d.add(seq_term(key, format::T_LIST, exp, inner));
-        }
-        Value::Bitset(v) if version >= format::VERSION_8 => bitset_terms(d, key, exp, v.iter().copied()),
-        Value::Bitset(v) => d.add(seq_term(key, format::T_BITSET, exp, bitset_inner(v.iter().copied()))),
+        Value::ZSet(z) => zset_terms(d, key, exp, z.iter()),
+        Value::List(l) => list_terms(d, key, exp, l.iter().map(|b| b.as_slice()), &[]),
+        Value::Bitset(v) => bitset_terms(d, key, exp, v.iter().copied()),
     }
 }
 
@@ -300,7 +231,7 @@ pub(crate) fn value_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, v: &Valu
 ///
 /// # Safety
 /// `tag` / `val` : valeur réelle de l'arbre.
-unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val: &ValUnion, version: u8) {
+unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val: &ValUnion) {
     unsafe {
         match tag {
             Tag::Bytes => {
@@ -352,20 +283,11 @@ unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val:
             }
             // en place : matérialiser recopiait tout le conteneur (5 M poignées, arbre et
             // index neufs pour l'index YCSB) le temps d'une somme
-            Tag::ZSet if version >= format::VERSION_7 => zset_terms(d, key, exp, crate::value::zset_ref(val.idx).iter()),
-            Tag::ZSet => {
-                let z = crate::value::zset_ref(val.idx);
-                let inner = zset_inner(z.iter().map(|(s, m)| (crate::zset::decode_score(s), m)));
-                d.add(seq_term(key, format::T_ZSET, exp, inner));
-            }
-            Tag::List if version >= format::VERSION_9 => {
+            Tag::ZSet => zset_terms(d, key, exp, crate::value::zset_ref(val.idx).iter()),
+            Tag::List => {
                 list_terms(d, key, exp, crate::value::list_ref(val.idx).iter().map(|b| b.as_slice()), &[])
             }
-            Tag::List => {
-                let inner = list_inner(crate::value::list_ref(val.idx).iter().map(|b| b.as_slice()));
-                d.add(seq_term(key, format::T_LIST, exp, inner));
-            }
-            Tag::Bitset if version >= format::VERSION_8 => {
+            Tag::Bitset => {
                 let b = crate::bitset::get(val.idx);
                 let p = prefix(key, format::T_BITSET, exp);
                 b.scan(0, crate::bitset::END, |o| {
@@ -373,16 +295,6 @@ unsafe fn raw_terms(d: &mut Digest, key: &[u8], exp: Option<u64>, tag: Tag, val:
                     true
                 });
                 d.add(presence_term(key, format::T_BITSET, exp));
-            }
-            Tag::Bitset => {
-                let b = crate::bitset::get(val.idx);
-                let (mut sum, mut n) = (0u64, 0u64);
-                b.scan(0, crate::bitset::END, |k| {
-                    sum = sum.wrapping_add(bitset_item(k));
-                    n += 1;
-                    true
-                });
-                d.add(seq_term(key, format::T_BITSET, exp, (sum, n)));
             }
             Tag::None | Tag::Subs | Tag::Pos => unreachable!("valeur sans tag ou interne"),
         }
@@ -394,18 +306,12 @@ impl OxidArt {
     /// expirées à `at` (`0` : toutes les clés présentes). Parcours complet,
     /// O(n) : reload et tests seulement.
     pub fn content_digest(&self, at: u64) -> Digest {
-        self.content_digest_v(at, format::VERSION)
-    }
-
-    /// [`content_digest`](Self::content_digest) comme l'écrit un dump de version `version`
-    /// (rechargement d'un ancien dump).
-    pub(crate) fn content_digest_v(&self, at: u64, version: u8) -> Digest {
         let mut d = Digest::default();
         let mut path = Vec::new();
         self.walk(crate::KEYS, &mut path, |k: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>| {
             if !expired(exp, at) {
                 // SAFETY: valeur réelle, tag cohérent (parcours de l'arbre).
-                unsafe { raw_terms(&mut d, k, exp, tag, val, version) };
+                unsafe { raw_terms(&mut d, k, exp, tag, val) };
             }
         });
         d

@@ -192,13 +192,10 @@ pub(crate) struct DumpReader<R> {
     crc: crc32fast::Hasher,
     pub(crate) t0: u64,
     pub(crate) seed: u64,
-    pub(crate) version: u8,
     /// Position du flux de commandes (v2 ; défaut en v1).
     pub(crate) jpos: JournalPos,
     /// Condensé du pied (v2, mode `Footer::Crc`), lu après `T_END`.
     pub(crate) footer_digest: Option<u32>,
-    zsets: HashMap<u32, ZSet>,
-    lists: HashMap<u32, VecDeque<SharedByte>>,
     /// v9 : trous de la dernière List lue (blocs vidés pendant la save).
     pub(crate) holes: Vec<ListHole>,
     /// v9 : bloc du dernier `T_LIST_PART` lu.
@@ -213,7 +210,7 @@ pub(crate) struct DumpReader<R> {
 }
 
 impl<R: Source> DumpReader<R> {
-    /// Lit l'en-tête et la section ZSet/List.
+    /// Lit l'en-tête.
     pub(crate) fn new(src: R, footer: Footer) -> Result<Self, LoadError> {
         let mut rd = Self {
             src,
@@ -225,11 +222,8 @@ impl<R: Source> DumpReader<R> {
             crc: crc32fast::Hasher::new(),
             t0: 0,
             seed: 0,
-            version: 0,
             jpos: JournalPos::default(),
             footer_digest: None,
-            zsets: HashMap::new(),
-            lists: HashMap::new(),
             holes: Vec::new(),
             part_block: 0,
             key: Vec::new(),
@@ -240,40 +234,14 @@ impl<R: Source> DumpReader<R> {
         if rd.fixed(4)? != format::MAGIC {
             return Err(DumpError("magic invalide").into());
         }
-        rd.version = rd.byte()?;
-        if !matches!(rd.version, format::VERSION_1 | format::VERSION_2 | format::VERSION_3 | format::VERSION_4 | format::VERSION_5 | format::VERSION_6 | format::VERSION_7 | format::VERSION_8 | format::VERSION) {
-            return Err(DumpError("version inconnue").into());
-        }
-        if rd.byte()? != format::TTL_UNIT_SECONDS {
-            return Err(DumpError("unité de TTL inconnue").into());
+        if rd.byte()? != format::VERSION {
+            return Err(DumpError("dump d'une autre version de RadixOx : ce binaire ne lit que la sienne").into());
         }
         rd.t0 = rd.u64_le()?;
         rd.seed = rd.u64_le()?;
-        if rd.version >= 2 {
-            rd.jpos.seq = rd.u64_le()?;
-            rd.jpos.replid = rd.fixed(20)?.try_into().unwrap();
-            rd.jpos.offset = rd.u64_le()?;
-        }
-
-        for _ in 0..rd.varint()? {
-            let idx = rd.varint()? as u32;
-            let mut z = ZSet::new();
-            for _ in 0..rd.varint()? {
-                let score = f64::from_bits(rd.u64_le()?);
-                if score.is_nan() {
-                    return Err(DumpError("score NaN").into());
-                }
-                let m = rd.bytes()?;
-                z.add(encode_score(score), &m).ok_or(DumpError("table des poignées pleine"))?;
-            }
-            rd.zsets.insert(idx, z);
-        }
-        for _ in 0..rd.varint()? {
-            let idx = rd.varint()? as u32;
-            let n = rd.varint()?;
-            let l = (0..n).map(|_| rd.bytes()).collect::<Result<_, _>>()?;
-            rd.lists.insert(idx, l);
-        }
+        rd.jpos.seq = rd.u64_le()?;
+        rd.jpos.replid = rd.fixed(20)?.try_into().unwrap();
+        rd.jpos.offset = rd.u64_le()?;
         Ok(rd)
     }
 
@@ -385,7 +353,7 @@ impl<R: Source> DumpReader<R> {
         }
         let tag = self.byte()?;
         if tag == format::T_END {
-            if self.version >= format::VERSION_5 && !self.main_done {
+            if !self.main_done {
                 self.main_done = true;
                 return Ok(None);
             }
@@ -402,7 +370,7 @@ impl<R: Source> DumpReader<R> {
         self.ensure(suffix_len)?;
         // Section principale : ordre strict (constructeur ascendant). Le lcp est exact, la
         // clé prolonge donc la précédente ou la dépasse à son premier octet propre.
-        if self.version >= format::VERSION_5 && !self.main_done {
+        if !self.main_done {
             let ordered = match (self.key.get(lcp), self.buf[self.pos..self.pos + suffix_len].first()) {
                 (_, None) => self.first_key,
                 (None, Some(_)) => true,
@@ -429,7 +397,7 @@ impl<R: Source> DumpReader<R> {
             let crc = self.crc.clone().finalize();
             // Le pied lui-même n'entre pas dans le crc.
             self.footer = Footer::None;
-            let len = format::footer_len(self.version);
+            let len = format::FOOTER_LEN;
             self.ensure(len).map_err(|_| DumpError("fichier tronqué (pied absent)"))?;
             let foot = self.fixed(len)?;
             if foot[len - 4..] != format::FOOTER_MAGIC {
@@ -438,9 +406,7 @@ impl<R: Source> DumpReader<R> {
             if crc != u32::from_le_bytes(foot[..4].try_into().unwrap()) {
                 return Err(DumpError("crc invalide").into());
             }
-            if len == format::FOOTER_LEN {
-                self.footer_digest = Some(u32::from_le_bytes(foot[4..8].try_into().unwrap()));
-            }
+            self.footer_digest = Some(u32::from_le_bytes(foot[4..8].try_into().unwrap()));
         }
         if self.pos != self.end {
             return Err(DumpError("octets après le marqueur de fin").into());
@@ -460,35 +426,6 @@ impl<R: Source> DumpReader<R> {
         &self.key
     }
 
-    fn zset(&mut self) -> Result<ZSet, LoadError> {
-        if self.version >= format::VERSION_7 {
-            return self.zset_chunks();
-        }
-        if self.version >= format::VERSION_3 {
-            // v3 : en ligne, dans l'ordre (score, membre) strictement croissant
-            let n = self.varint()?;
-            if n > crate::zset::small::MAX_MEMBERS as u64 {
-                return self.zset_large(n, false, Vec::new());
-            }
-            let mut entries: Vec<(u64, SharedByte)> = Vec::new();
-            for _ in 0..n {
-                let score = f64::from_bits(self.u64_le()?);
-                if score.is_nan() {
-                    return Err(DumpError("score NaN").into());
-                }
-                let m = self.bytes()?;
-                let s = encode_score(score);
-                if entries.last().is_some_and(|(ps, pm)| (*ps, pm.as_slice()) >= (s, m.as_slice())) {
-                    return Err(DumpError("ZSet hors d'ordre").into());
-                }
-                entries.push((s, m));
-            }
-            return ZSet::from_sorted(entries.iter().map(|(s, m)| (*s, m.as_slice())))
-                .ok_or(DumpError("ZSet : membre en double ou table des poignées pleine").into());
-        }
-        let idx = self.varint()? as u32;
-        Ok(self.zsets.remove(&idx).ok_or(DumpError("ZSet absent de la section"))?)
-    }
     /// Entrée suivante d'un ZSet en morceaux (v7) : `left` entrées restent dans le morceau
     /// en cours ; `None` à la fin (`varint 0`).
     fn zset_next(&mut self, left: &mut u64) -> Result<Option<(u64, SharedByte)>, LoadError> {
@@ -521,19 +458,19 @@ impl<R: Source> DumpReader<R> {
             }
             entries.push((s, m));
         }
-        self.zset_large(left, true, entries)
+        self.zset_large(left, entries)
     }
 
-    /// Grande forme (v3, `n` > [`MAX_MEMBERS`](crate::zset::small::MAX_MEMBERS)) : chaque
+    /// Grande forme (plus de [`MAX_MEMBERS`](crate::zset::small::MAX_MEMBERS) membres) : chaque
     /// membre devient sa poignée dès sa lecture, emprunté à la fenêtre, et va droit dans
     /// le B+tree construit au fil de la lecture ; l'index suit, sur les feuilles. Aucune
     /// copie intermédiaire : le pic du rechargement est la taille finale. L'ordre est
     /// vérifié contre le membre précédent, déjà en poignée ; en cas d'erreur, l'arbre
     /// partiel et ses poignées sont rendus.
     ///
-    /// v7 (`chunked`) : `head` (entrées déjà lues, dans l'ordre) d'abord, puis `left`
+    /// `head` (entrées déjà lues, dans l'ordre) d'abord, puis `left`
     /// entrées du morceau en cours et les morceaux suivants jusqu'à `varint 0`.
-    fn zset_large(&mut self, mut left: u64, chunked: bool, head: Vec<(u64, SharedByte)>) -> Result<ZSet, LoadError> {
+    fn zset_large(&mut self, mut left: u64, head: Vec<(u64, SharedByte)>) -> Result<ZSet, LoadError> {
         use crate::zset::btree::BTree;
         let mut err: Option<LoadError> = None;
         let mut prev: Option<(u64, u32)> = None;
@@ -549,9 +486,7 @@ impl<R: Source> DumpReader<R> {
                     return Ok(Some((s, h)));
                 }
                 if left == 0 {
-                    if chunked {
-                        left = self.varint()?;
-                    }
+                    left = self.varint()?;
                     if left == 0 {
                         return Ok(None);
                     }
@@ -600,61 +535,24 @@ impl<R: Source> DumpReader<R> {
 
     fn list(&mut self) -> Result<VecDeque<SharedByte>, LoadError> {
         self.holes.clear();
-        if self.version >= format::VERSION_9 {
-            // v9 : morceaux et trous dans l'ordre T0, jusqu'à `varint 0`
-            let mut out = VecDeque::new();
-            loop {
-                match self.varint()? {
-                    0 => return Ok(out),
-                    1 => {
-                        let b = u32::try_from(self.varint()?).map_err(|_| DumpError("List : bloc invalide"))?;
-                        let count = u32::try_from(self.varint()?).map_err(|_| DumpError("List : trou invalide"))?;
-                        let (a, s) = (self.u64_le()?, self.u64_le()?);
-                        self.holes.push(ListHole { pos: out.len(), b, count, a, s });
-                    }
-                    t => {
-                        for _ in 1..t {
-                            out.push_back(self.bytes()?);
-                        }
+        // morceaux et trous dans l'ordre T0, jusqu'à `varint 0`
+        let mut out = VecDeque::new();
+        loop {
+            match self.varint()? {
+                0 => return Ok(out),
+                1 => {
+                    let b = u32::try_from(self.varint()?).map_err(|_| DumpError("List : bloc invalide"))?;
+                    let count = u32::try_from(self.varint()?).map_err(|_| DumpError("List : trou invalide"))?;
+                    let (a, s) = (self.u64_le()?, self.u64_le()?);
+                    self.holes.push(ListHole { pos: out.len(), b, count, a, s });
+                }
+                t => {
+                    for _ in 1..t {
+                        out.push_back(self.bytes()?);
                     }
                 }
             }
         }
-        if self.version >= format::VERSION_4 {
-            // v4 : en ligne, dans l'ordre
-            let n = self.varint()?;
-            return (0..n).map(|_| self.bytes()).collect::<Result<_, _>>();
-        }
-        let idx = self.varint()? as u32;
-        Ok(self.lists.remove(&idx).ok_or(DumpError("List absente de la section"))?)
-    }
-
-    /// Offsets d'un bitset : nombre, puis deltas (le premier tel quel), strictement
-    /// croissants et < 2³².
-    fn bitset(&mut self) -> Result<Vec<u32>, LoadError> {
-        if self.version >= format::VERSION_8 {
-            return self.bitset_chunks();
-        }
-        let n = self.varint()?;
-        if n == 0 || n > crate::bitset::END {
-            return Err(DumpError("bitset : nombre de bits invalide").into());
-        }
-        let mut v = Vec::with_capacity(n.min(1 << 20) as usize);
-        let mut prev: Option<u64> = None;
-        for _ in 0..n {
-            let d = self.varint()?;
-            let k = match prev {
-                None => d,
-                Some(_) if d == 0 => return Err(DumpError("bitset hors d'ordre").into()),
-                Some(p) => p.checked_add(d).ok_or(DumpError("bitset : offset invalide"))?,
-            };
-            if k >= crate::bitset::END {
-                return Err(DumpError("bitset : offset invalide").into());
-            }
-            v.push(k as u32);
-            prev = Some(k);
-        }
-        Ok(v)
     }
 
     /// Offsets d'un bitset en morceaux (v8) : `varint k | k offsets` (le premier tel quel,
@@ -688,15 +586,8 @@ impl<R: Source> DumpReader<R> {
         }
     }
 
-    /// Entrées d'un Hash/Set : `varint n | n entrées` jusqu'à la v5, morceaux
-    /// `varint k | k entrées` jusqu'à `varint 0` depuis la v6. `f` lit une entrée.
+    /// Entrées d'un Hash/Set : morceaux `varint k | k entrées` jusqu'à `varint 0`. `f` lit une entrée.
     fn entries(&mut self, mut f: impl FnMut(&mut Self) -> Result<(), LoadError>) -> Result<(), LoadError> {
-        if self.version < format::VERSION_6 {
-            for _ in 0..self.varint()? {
-                f(self)?;
-            }
-            return Ok(());
-        }
         loop {
             let k = self.varint()?;
             if k == 0 {
@@ -723,7 +614,7 @@ impl<R: Source> DumpReader<R> {
                 self.entries(|r| Ok(members.push(r.bytes()?)))?;
                 Value::Set(members)
             }
-            format::T_ZSET => Value::ZSet(self.zset()?),
+            format::T_ZSET => Value::ZSet(self.zset_chunks()?),
             format::T_ZSET_PART => Value::ZSet(self.zset_chunks()?),
             format::T_BITSET_PART => Value::Bitset(self.bitset_chunks()?),
             format::T_LIST_PART => {
@@ -733,7 +624,7 @@ impl<R: Source> DumpReader<R> {
                 Value::List(vals)
             }
             format::T_LIST => Value::List(self.list()?),
-            format::T_BITSET => Value::Bitset(self.bitset()?),
+            format::T_BITSET => Value::Bitset(self.bitset_chunks()?),
             _ => return Err(DumpError("type inconnu").into()),
         })
     }
@@ -803,7 +694,7 @@ impl<R: Source> DumpReader<R> {
                 }
             }
             format::T_ZSET => {
-                let z = self.zset()?;
+                let z = self.zset_chunks()?;
                 RawVal::new(Tag::ZSet, ValUnion { idx: alloc_zset(z) })
             }
             format::T_LIST => {
@@ -811,7 +702,7 @@ impl<R: Source> DumpReader<R> {
                 RawVal::new(Tag::List, ValUnion { idx: alloc_list(l) })
             }
             format::T_BITSET => {
-                let v = self.bitset()?;
+                let v = self.bitset_chunks()?;
                 RawVal::new(Tag::Bitset, ValUnion { idx: crate::bitset::alloc(crate::bitset::Bitset::from_sorted(&v)) })
             }
             _ => return Err(DumpError("type inconnu").into()),
@@ -918,7 +809,7 @@ impl OxidArt {
                     let exp = rd.t0.saturating_add(ttl);
                     if exp < now {
                         let v = rd.value(head.ty)?;
-                        skipped.record(rd.key(), exp, &v, rd.version, &rd.holes);
+                        skipped.record(rd.key(), exp, &v, &rd.holes);
                         rd.holes.clear(); // pas à la clé gardée suivante
                         stats.expired += 1;
                         continue;
@@ -996,7 +887,7 @@ impl OxidArt {
                         if is_part(head.ty) {
                             skipped.part(rd.key(), exp, &v);
                         } else {
-                            skipped.record(rd.key(), exp, &v, rd.version, &rd.holes);
+                            skipped.record(rd.key(), exp, &v, &rd.holes);
                             rd.holes.clear(); // pas à la clé gardée suivante
                             stats.expired += 1;
                         }
@@ -1067,7 +958,7 @@ impl OxidArt {
         // Condensé (DURABILITY_DESIGN.md §6.4) : parcours de l'arbre construit,
         // un autre code que le DFS de la save qui l'a calculé.
         if let Some(want) = rd.footer_digest {
-            let mut got = self.content_digest_v(0, rd.version);
+            let mut got = self.content_digest(0);
             got.merge(skipped.finish());
             if got.value() != want {
                 return Err(DumpError("condensé du contenu invalide : l'arbre rechargé diffère de l'arbre sauvé").into());
@@ -1212,13 +1103,13 @@ struct Skipped {
 
 impl Skipped {
     /// Enregistrement d'une clé ; une List v9 compte ses trous par leurs sommes.
-    fn record(&mut self, key: &[u8], exp: u64, v: &Value, version: u8, holes: &[ListHole]) {
+    fn record(&mut self, key: &[u8], exp: u64, v: &Value, holes: &[ListHole]) {
         match v {
-            Value::List(vals) if version >= format::VERSION_9 => {
+            Value::List(vals) => {
                 crate::digest::list_terms(&mut self.terms, key, Some(exp), vals.iter().map(|b| b.as_slice()), holes)
             }
             Value::Hash(_) | Value::Set(_) => self.part(key, exp, v),
-            _ => value_terms(&mut self.terms, key, Some(exp), v, version),
+            _ => value_terms(&mut self.terms, key, Some(exp), v),
         }
     }
 

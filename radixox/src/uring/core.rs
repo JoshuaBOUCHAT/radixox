@@ -1230,16 +1230,16 @@ impl Core {
         if self.follow.is_some() {
             return;
         }
-        self.set_wall(crate::tsc::wall_secs());
+        self.set_wall(crate::tsc::wall_ms());
     }
 
-    /// Pose l'horloge murale du TTL (secondes), rendue monotone avec le flux.
-    pub fn set_wall(&mut self, secs: u64) {
+    /// Pose l'horloge murale du TTL (millisecondes), rendue monotone avec le flux.
+    pub fn set_wall(&mut self, ms: u64) {
         if self.follow.is_some() {
             return;
         }
-        let secs = self.journal.as_mut().map_or(secs, |j| j.observe_now(secs));
-        self.art.set_now(secs);
+        let ms = self.journal.as_mut().map_or(ms, |j| j.observe_now(ms));
+        self.art.set_now(ms);
     }
 
     /// Fin de tour : le bloc en cours du flux est fermé (après le travail au

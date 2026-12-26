@@ -269,6 +269,18 @@ pub fn wall_secs() -> u64 {
     rustix::time::clock_gettime(rustix::time::ClockId::Realtime).tv_sec.max(0) as u64
 }
 
+/// Millisecondes depuis l'époque Unix : l'horloge des TTL.
+#[inline]
+pub fn wall_ms() -> u64 {
+    timespec_ms(rustix::time::clock_gettime(rustix::time::ClockId::Realtime))
+}
+
+/// `t` en millisecondes, 0 avant l'époque.
+#[inline]
+pub fn timespec_ms(t: rustix::time::Timespec) -> u64 {
+    t.tv_sec.max(0) as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
+}
+
 /// Exécution unique, comme `std::sync::Once` (sans empoisonnement) : un appel concurrent
 /// attend la fin du premier.
 pub struct Once(AtomicU8);

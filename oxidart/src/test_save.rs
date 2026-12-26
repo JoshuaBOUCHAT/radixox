@@ -62,12 +62,12 @@ fn random_op(art: &mut OxidArt, rng: &mut Rng) {
     let k = key(rng);
     match rng.below(23) {
         0..=2 => art.set(sb(&k), Value::String(sb(&val(rng)))),
-        3 => art.set_ttl(sb(&k), Duration::from_secs(1 + rng.below(5)), Value::String(sb(&val(rng)))),
+        3 => art.set_ttl(sb(&k), Duration::from_millis(1 + rng.below(5)), Value::String(sb(&val(rng)))),
         4 => {
             art.del(k.as_bytes());
         }
         5 => {
-            art.expire(sb(&k), Duration::from_secs(rng.below(4)));
+            art.expire(sb(&k), Duration::from_millis(rng.below(4)));
         }
         6 => {
             art.persist(sb(&k));
@@ -460,8 +460,8 @@ fn reload_skips_expired_and_evicts() {
         let k = format!("user:{i}:session");
         match i % 3 {
             0 => art.set(sb(&k), Value::String(sb("permanent"))),
-            1 => art.set_ttl(sb(&k), Duration::from_secs(10), Value::String(sb("court"))),
-            _ => art.set_ttl(sb(&k), Duration::from_secs(100), Value::String(sb("long"))),
+            1 => art.set_ttl(sb(&k), Duration::from_millis(10), Value::String(sb("court"))),
+            _ => art.set_ttl(sb(&k), Duration::from_millis(100), Value::String(sb("long"))),
         }
     }
     let buf = dump_of(&mut art);
@@ -795,7 +795,7 @@ fn eviction_during_save_keeps_t0_and_spares_held_values() {
         art.set(sb(&format!("k:{i:04}")), Value::from_str("v"));
     }
     for i in 0..100 {
-        art.set_ttl(sb(&format!("a:{i:03}")), core::time::Duration::from_secs(5), Value::from_str("ttl"));
+        art.set_ttl(sb(&format!("a:{i:03}")), core::time::Duration::from_millis(5), Value::from_str("ttl"));
     }
     let fields: Vec<_> = (0..300).map(|i| (sb(&format!("f{i}")), sb("x"))).collect();
     art.cmd_hset(b"k:hash", &fields, None).unwrap();
@@ -945,56 +945,21 @@ fn reload_refuses_altered_content_with_valid_crc() {
     }
 }
 
-/// Un dump v1 (sans position du journal ni condensé) reste lisible.
+/// Un dump d'une autre version est refusé, avec un message qui le dit.
 #[test]
-fn reload_reads_version_1() {
+fn reload_refuses_other_versions() {
     use crate::save::format;
-    let mut rng = Rng(0xD16E_57AA_0003_0001);
     let mut art = OxidArt::new();
-    art.set_now(1_000);
-    for _ in 0..2_000 {
-        random_op(&mut art, &mut rng);
+    art.set(sb("a"), Value::String(sb("1")));
+    let (dump, _) = dump_digest_of(&mut art);
+    for v in [1, 9, format::VERSION + 1] {
+        let mut old = dump.clone();
+        old[4] = v;
+        match OxidArt::new().load_dump(&old) {
+            Err(crate::LoadError::Dump(e)) => assert!(e.0.contains("autre version"), "{}", e.0),
+            other => panic!("version {v} : {other:?}"),
+        }
     }
-    // Les ZSet sont dans leur enregistrement depuis la v3, les List depuis la v4 (avant :
-    // dans la section du début) : sans eux, le corps est le même d'une version à l'autre.
-    for i in 0..20 {
-        art.del(format!("z{i}").as_bytes());
-    }
-    for i in 0..10 {
-        art.del(format!("l{i}").as_bytes());
-    }
-    for i in 0..3 {
-        art.del(format!("bigz{i}").as_bytes());
-    }
-    // Hash et Set en morceaux depuis la v6, bitsets depuis la v8 (avant : nombre puis
-    // entrées)
-    let containers: Vec<_> = art
-        .getn(SharedByte::from_str(""))
-        .into_iter()
-        .filter(|(_, v)| matches!(v, Value::Hash(_) | Value::Set(_) | Value::Bitset(_)))
-        .map(|(k, _)| k)
-        .collect();
-    assert!(!containers.is_empty());
-    for k in containers {
-        art.del(&k);
-    }
-    let (v2, _) = dump_digest_of(&mut art);
-    // En-tête v2 = v1 + 36 octets (seq, replid, offset) après la graine.
-    const AFTER_SEED: usize = 4 + 1 + 1 + 8 + 8;
-    let mut v1 = v2[..AFTER_SEED].to_vec();
-    v1[4] = format::VERSION_1;
-    // v5 : section de correctifs (vide ici) et son marqueur de fin, absents avant
-    assert_eq!(v2[v2.len() - 2..], [format::T_END, format::T_END]);
-    v1.extend_from_slice(&v2[AFTER_SEED + 36..v2.len() - 1]);
-    let mut file = v1.clone();
-    file.extend_from_slice(&crc32fast::hash(&v1).to_le_bytes());
-    file.extend_from_slice(&format::FOOTER_MAGIC);
-    let mut back = OxidArt::new();
-    back.set_now(art.now);
-    let stats = back.load_file(&file[..]).expect("reload v1");
-    assert!(!stats.digest_checked);
-    assert_eq!(expected(&back), expected(&art));
-    assert_eq!(crate::check_footer(&file).unwrap(), &v1[..]);
 }
 
 /// La position du journal fait l'aller-retour par l'en-tête.
@@ -1062,7 +1027,7 @@ fn overwrite_in_place_strings() {
         let (q, v) = str_ptr(&mut art, k);
         assert!(q != p && v == b"e".repeat(200), "{k} : plus long, nouvel objet");
         // TTL posé : la feuille change de forme, valeur remplacée normalement.
-        art.set_ttl(sb(k), Duration::from_secs(60), Value::String(sb(&"f".repeat(200))));
+        art.set_ttl(sb(k), Duration::from_millis(60), Value::String(sb(&"f".repeat(200))));
         assert_eq!(str_ptr(&mut art, k).1, b"f".repeat(200));
         assert!(matches!(art.get_ttl(sb(k)), crate::TtlResult::KeyWithTtl(_)), "{k} : TTL posé");
         // SET sans TTL après : TTL retiré, même si la valeur est écrasée sur place.
@@ -1316,7 +1281,7 @@ fn compaction_moves_nodes_and_releases_tail() {
     for (i, k) in keys.iter().enumerate() {
         let v = Value::String(sb(&format!("v{i}")));
         if i % 7 == 0 {
-            art.set_ttl(sb(k), Duration::from_secs(3600), v);
+            art.set_ttl(sb(k), Duration::from_millis(3600), v);
         } else {
             art.set(sb(k), v);
         }
@@ -1398,54 +1363,6 @@ fn compaction_pipeline_moves_parents_and_children_together() {
         assert_eq!(art.get(k.as_bytes()), Some(Value::String(sb(v))), "{k}");
     }
     assert_eq!(art.map.last_occupied().unwrap() + 1, art.map.len(), "slab dense");
-}
-
-/// Un dump v2 garde ses ZSet dans la section du début, l'enregistrement de la clé ne
-/// porte que l'idx : toujours lisible (et rechargé en grande forme au-delà de 128).
-#[test]
-fn reload_reads_version_2_zset_section() {
-    use crate::save::format;
-    use radixox_lib::varint::{put_bytes, put_varint};
-    let mut out = format::MAGIC.to_vec();
-    out.push(format::VERSION_2);
-    out.push(format::TTL_UNIT_SECONDS);
-    out.extend_from_slice(&1_000u64.to_le_bytes()); // t0
-    out.extend_from_slice(&0u64.to_le_bytes()); // graine
-    out.extend_from_slice(&[0; 8 + 20 + 8]); // position du journal
-    // section ZSet : deux ZSet, idx 7 (3 membres) et 9 (300 membres)
-    put_varint(&mut out, 2);
-    put_varint(&mut out, 7);
-    put_varint(&mut out, 3);
-    for (s, m) in [(2.0f64, "b"), (1.0, "a"), (2.0, "a2")] {
-        out.extend_from_slice(&s.to_le_bytes());
-        put_bytes(&mut out, m.as_bytes());
-    }
-    put_varint(&mut out, 9);
-    put_varint(&mut out, 300);
-    for i in 0..300 {
-        out.extend_from_slice(&((i % 10) as f64).to_le_bytes());
-        put_bytes(&mut out, format!("m{i:03}").as_bytes());
-    }
-    put_varint(&mut out, 0); // section List
-    for (key, idx) in [("k", 7u64), ("l", 9)] {
-        out.push(format::T_ZSET);
-        put_varint(&mut out, 0);
-        put_varint(&mut out, 1);
-        out.extend_from_slice(key.as_bytes());
-        put_varint(&mut out, idx);
-    }
-    out.push(format::T_END);
-    let mut back = OxidArt::new();
-    back.set_now(1_000);
-    back.load_dump(&out).expect("reload v2");
-    let names = |r: Vec<SharedByte>| r.iter().map(|b| String::from_utf8(b.to_vec()).unwrap()).collect::<Vec<_>>();
-    assert_eq!(names(back.cmd_zrange(b"k", 0, -1, false).unwrap()), ["a", "a2", "b"]);
-    assert_eq!(back.cmd_zcard(b"l").unwrap(), 300);
-    assert_eq!(names(back.cmd_zrange(b"l", 0, 2, false).unwrap()), ["m000", "m010", "m020"]);
-    // et la v3 qu'on réécrit se relit pareil
-    let (v3, _) = dump_digest_of(&mut back);
-    let (again, _) = reload(&v3, 1_000);
-    assert_eq!(expected(&again), expected(&back));
 }
 
 /// AMAC, GC et save ne se gênent pas : entre deux tranches de la save, des fenêtres AMAC
@@ -1760,7 +1677,7 @@ fn containers_written_during_save_are_t0() {
                         art.del(k.as_bytes());
                     }
                     10 => {
-                        art.expire(sb(k), Duration::from_secs(100));
+                        art.expire(sb(k), Duration::from_millis(100));
                     }
                     _ => {}
                 }
@@ -1819,7 +1736,7 @@ fn zsets_written_during_save_are_t0() {
                         art.del(k.as_bytes());
                     }
                     11 => {
-                        art.expire(sb(k), Duration::from_secs(100));
+                        art.expire(sb(k), Duration::from_millis(100));
                     }
                     _ => {}
                 }
@@ -1881,7 +1798,7 @@ fn bitsets_written_during_save_are_t0() {
                         art.del(k.as_bytes());
                     }
                     10 => {
-                        art.expire(sb(k), Duration::from_secs(100));
+                        art.expire(sb(k), Duration::from_millis(100));
                     }
                     _ => {
                         crate::bitset::background_step(64);
@@ -1953,7 +1870,7 @@ fn lists_written_during_save_keep_t0_order() {
                         art.del(k.as_bytes());
                     }
                     13 => {
-                        art.expire(sb(k), Duration::from_secs(100));
+                        art.expire(sb(k), Duration::from_millis(100));
                     }
                     _ => {}
                 }
@@ -2229,7 +2146,7 @@ fn expired_list_with_holes_does_not_leak_into_next_key() {
     art.set_now(1_000);
     let vals: Vec<_> = (0..300).map(|i| sb(&format!("item-{i}"))).collect();
     art.cmd_lpush(b"l", crate::lcommand::End::Right, &vals, false).unwrap();
-    art.expire(sb("l"), Duration::from_secs(5));
+    art.expire(sb("l"), Duration::from_millis(5));
     art.set(sb("m"), Value::from_str("vivante"));
     let file = save_two_streams(&mut art, 8, 4096, |a, n| {
         if n == 0 {
@@ -2281,7 +2198,7 @@ fn expired_containers_with_flushed_nodes_keep_the_digest_valid() {
     art.set_now(1_000);
     fill_containers(&mut art, 0);
     for t in ["h", "s", "z", "l", "b"] {
-        art.expire(sb(&format!("c:{t}0")), Duration::from_secs(5));
+        art.expire(sb(&format!("c:{t}0")), Duration::from_millis(5));
     }
     art.set(sb("x"), Value::from_str("vivante"));
     let file = save_two_streams(&mut art, 8, 4096, |a, n| {
@@ -2554,7 +2471,7 @@ fn clock_going_back_during_save_keeps_t0() {
     art.set_now(1_000);
     fill_containers(&mut art, 0);
     for t in ["h", "s", "z", "l", "b"] {
-        art.expire(sb(&format!("c:{t}0")), Duration::from_secs(5));
+        art.expire(sb(&format!("c:{t}0")), Duration::from_millis(5));
     }
     for i in 0..100 {
         art.set(sb(&format!("x{i}")), Value::from_str("vivante"));
@@ -2588,7 +2505,7 @@ fn small_file_with_everything() -> Vec<u8> {
     fill_containers(&mut art, 1);
     for i in 0..60 {
         art.set(sb(&format!("k{}:{i}", i % 7)), Value::from_str("valeur"));
-        art.set_ttl(sb(&format!("t{i}")), Duration::from_secs(i), Value::Int(i as i64 - 30));
+        art.set_ttl(sb(&format!("t{i}")), Duration::from_millis(i), Value::Int(i as i64 - 30));
     }
     art.cmd_hset(b"petit", &[(sb("f"), sb("v"))], None).unwrap();
     art.cmd_sadd(b"petits", &[sb("f"), sb("v")], None).unwrap();

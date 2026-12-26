@@ -208,7 +208,7 @@ fn ttl_and_eviction_on_binary_radix() {
                 art.set(SharedByte::from_slice(&k), Value::String(v));
                 live.insert(k.clone(), k);
             } else {
-                art.set_ttl(SharedByte::from_slice(&k), std::time::Duration::from_secs(5), Value::String(v));
+                art.set_ttl(SharedByte::from_slice(&k), std::time::Duration::from_millis(5), Value::String(v));
             }
         }
     }

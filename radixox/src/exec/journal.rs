@@ -328,12 +328,10 @@ pub const VERSION: u16 = 2;
 /// un binaire qui ne connaît pas la version trouve quand même un CRC exact, donc refuse le bloc
 /// au lieu de le prendre pour une écriture coupée (et de tronquer l'AOF).
 pub const HEADER: usize = 40;
-/// Suite de l'en-tête depuis la version 2 : « durable jusqu'à » (8 octets).
+/// Suite de l'en-tête : « durable jusqu'à » (8 octets).
 const EXT: usize = 8;
 /// Octets avant les commandes, dans les blocs écrits par ce binaire.
 pub const PREFIX: usize = HEADER + EXT;
-/// `now` d'un bloc : secondes en version 1, millisecondes ensuite.
-const MS_PER_SEC: u64 = 1000;
 /// Remplissage d'un bloc : fermé dès qu'il atteint 1 MiB. Une commande plus
 /// grosse fait un bloc à elle seule (une frame reçue est bornée par
 /// `query_limit`, 1 Gio).
@@ -362,10 +360,10 @@ pub struct Block {
     pub len: u32,
     pub seq: u64,
     pub offset: u64,
-    /// Secondes (l'unité de l'arbre).
+    /// Millisecondes (l'unité de l'arbre).
     pub now: u64,
     /// Le flux était durable jusqu'à cet offset, sur le disque de **celui qui a écrit** le bloc,
-    /// quand il l'a fermé. 0 : rien d'affirmé (version 1, pas d'AOF).
+    /// quand il l'a fermé. 0 : rien d'affirmé (pas d'AOF).
     pub durable: u64,
 }
 
@@ -388,15 +386,13 @@ impl Block {
 
     fn fields(d: &[u8]) -> Self {
         let u16_at = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
-        let version = u16_at(4);
-        let now = le64(d, 32);
         Self {
-            version,
+            version: u16_at(4),
             flags: u16_at(6),
             len: u32::from_le_bytes(d[8..12].try_into().unwrap()),
             seq: le64(d, 16),
             offset: le64(d, 24),
-            now: if version == 1 { now } else { now / MS_PER_SEC },
+            now: le64(d, 32),
             durable: 0,
         }
     }
@@ -430,7 +426,7 @@ fn write_header(blk: &mut [u8], b: &Block) {
     head[8..12].copy_from_slice(&b.len.to_le_bytes());
     head[16..24].copy_from_slice(&b.seq.to_le_bytes());
     head[24..32].copy_from_slice(&b.offset.to_le_bytes());
-    head[32..40].copy_from_slice(&(b.now * MS_PER_SEC).to_le_bytes());
+    head[32..40].copy_from_slice(&b.now.to_le_bytes());
     let c = crc(head, body);
     head[12..16].copy_from_slice(&c.to_le_bytes());
 }
@@ -493,15 +489,11 @@ pub fn read_block<'d>(d: &'d [u8], cur: &mut Cursor) -> Result<(Block, &'d [u8])
     if crc(head, body) != crc_head(head).0 {
         return Err(BadBlock::Crc);
     }
-    let payload = match b.version {
-        1 => body,
-        VERSION => {
-            let (ext, payload) = body.split_at_checked(EXT).ok_or(BadBlock::Short)?;
-            b.durable = le64(ext, 0);
-            payload
-        }
-        v => return Err(BadBlock::Version(v)),
-    };
+    if b.version != VERSION {
+        return Err(BadBlock::Version(b.version));
+    }
+    let (ext, payload) = body.split_at_checked(EXT).ok_or(BadBlock::Short)?;
+    b.durable = le64(ext, 0);
     if b.flags & !(F_KNOWN | F_OPTIONAL) != 0 {
         return Err(BadBlock::Flags(b.flags));
     }
@@ -885,59 +877,25 @@ mod tests {
         assert_eq!(read_block(&concat(&s), &mut Cursor::default()).unwrap().1, b"SET a 1\r\n");
     }
 
-    /// Bloc de la version 1 (0.7 et avant), octet pour octet.
-    fn v1_block(seq: u64, offset: u64, now: u64, payload: &[u8]) -> Vec<u8> {
-        let mut d = MAGIC.to_vec();
-        d.extend(1u16.to_le_bytes());
-        d.extend(0u16.to_le_bytes());
-        d.extend((payload.len() as u32).to_le_bytes());
-        d.extend([0; 4]);
-        for v in [seq, offset, now] {
-            d.extend(v.to_le_bytes());
-        }
-        let c = crc(&d, payload);
-        d[12..16].copy_from_slice(&c.to_le_bytes());
-        d.extend(payload);
-        d
-    }
-
-    /// Un segment commencé par une ancienne version et continué par celle-ci se lit d'un trait.
-    #[test]
-    fn version_1_blocks_are_read_and_continued() {
-        let mut d = v1_block(1, 0, 10, b"SET a 1\r\n");
-        let mut cur = Cursor::default();
-        let (b, p) = read_block(&d, &mut cur).unwrap();
-        assert_eq!((b.version, b.now, b.durable, p), (1, 10, 0, &b"SET a 1\r\n"[..]));
-        let mut s = Stream::new(cur);
-        s.durable = 49;
-        s.push(11, b"SET b 2\r\n");
-        s.end_turn();
-        let first = d.len();
-        d.extend(concat(&s));
-        let (b, p) = read_block(&d[first..], &mut cur).unwrap();
-        assert_eq!((b.version, b.now, b.durable, p), (2, 11, 49, &b"SET b 2\r\n"[..]));
-        assert_eq!(cur, s.cursor());
-        assert_eq!(Block::probe(&d[first..]), Some(b));
-    }
-
-    /// Une version future garde un CRC exact pour nous : refus net, jamais « écriture coupée ».
+    /// Une autre version (la 1 comprise) garde un CRC exact : refus net, jamais « écriture coupée ».
     #[test]
     fn unknown_version_is_never_taken_for_a_torn_write() {
-        let s = stream_with(&[(10, b"SET a 1\r\n")]);
-        let mut d = concat(&s);
-        d[4..6].copy_from_slice(&3u16.to_le_bytes());
-        let c = crc(&d[..HEADER], &d[HEADER..]);
-        d[12..16].copy_from_slice(&c.to_le_bytes());
-        let e = read_block(&d, &mut Cursor::default()).unwrap_err();
-        assert_eq!(e, BadBlock::Version(3));
-        assert!(!e.is_torn());
+        for v in [1u16, 3] {
+            let mut d = concat(&stream_with(&[(10, b"SET a 1\r\n")]));
+            d[4..6].copy_from_slice(&v.to_le_bytes());
+            let c = crc(&d[..HEADER], &d[HEADER..]);
+            d[12..16].copy_from_slice(&c.to_le_bytes());
+            let e = read_block(&d, &mut Cursor::default()).unwrap_err();
+            assert_eq!(e, BadBlock::Version(v));
+            assert!(!e.is_torn());
+        }
     }
 
     /// Journal d'une frame exécutée avec la réponse `reply`.
     fn journaled(raw: &[u8], reply: &[u8]) -> Vec<u8> {
         let Parse::Done(cmd, _) = Cmd::parse(raw) else { panic!("frame") };
         let mut s = Stream::default();
-        finish(plan(&cmd), reply, None, raw, 1, &mut s);
+        finish(plan(&cmd), reply, None, raw, 1_000, &mut s);
         s.end_turn();
         let d = concat(&s);
         if d.is_empty() {

@@ -114,19 +114,15 @@ pub struct ExpireArg {
 }
 
 impl ExpireArg {
-    /// Échéance absolue en secondes et « déjà passée », à l'horloge `now` (secondes
-    /// Unix). `None` : débordement (`ERR invalid expire time`). Même résolution que le
-    /// reste des TTL : la seconde (une échéance relative en ms est tronquée).
+    /// Échéance absolue et « déjà passée », à l'horloge `now` (tout en millisecondes
+    /// Unix). `None` : débordement (`ERR invalid expire time`).
     pub fn resolve(self, now: u64) -> Option<(u64, bool)> {
-        let now_ms = (now as i64).checked_mul(1000)?;
+        let now = now as i64;
         let t_ms = if self.ms { self.t } else { self.t.checked_mul(1000)? };
         if self.abs {
-            // échéance absolue : à la seconde la plus proche (EXPIRETIME de Redis arrondit)
-            let t = t_ms.max(0);
-            return Some(((t / 1000 + (t % 1000 >= 500) as i64) as u64, t_ms <= now_ms));
+            return Some((t_ms.max(0) as u64, t_ms <= now));
         }
-        let at_ms = t_ms.checked_add(now_ms)?;
-        Some(((at_ms.max(0) / 1000) as u64, t_ms <= 0))
+        Some((t_ms.checked_add(now)?.max(0) as u64, t_ms <= 0))
     }
 }
 
@@ -219,7 +215,7 @@ pub enum Cmd<'a> {
     Save,
     /// LASTSAVE : date (Unix) de la dernière save réussie
     LastSave,
-    /// DEBUG DIGEST [at] : condensé du contenu (clés vivantes à `at`, défaut :
+    /// DEBUG DIGEST [at] : condensé du contenu (clés vivantes à `at` en ms, défaut :
     /// l'horloge du serveur), pour comparer deux serveurs.
     DebugDigest(Option<u64>),
     /// TIME

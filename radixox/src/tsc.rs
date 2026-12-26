@@ -119,11 +119,11 @@ mod tests {
     }
 }
 
-/// Horloge murale en secondes pour le TTL, lue à chaque tour :
+/// Horloge murale en millisecondes pour le TTL, lue à chaque tour :
 /// `CLOCK_REALTIME_COARSE` (~3 ns, résolution d'un tick noyau, 1–4 ms) au lieu
 /// de `SystemTime::now` (~5 % du thread de la boucle avec de petits tours).
-/// Une seconde vue jusqu'à 4 ms en retard ne change rien au TTL.
-pub fn wall_secs() -> u64 {
+/// Une clé peut donc vivre jusqu'à 4 ms de trop, jamais trop peu de temps.
+pub fn wall_ms() -> u64 {
     // vDSO, comme la libc ; l'horloge existe sous Linux ≥ 2.6.32.
-    rustix::time::clock_gettime(rustix::time::ClockId::RealtimeCoarse).tv_sec as u64
+    radixox_lib::sys::timespec_ms(rustix::time::clock_gettime(rustix::time::ClockId::RealtimeCoarse))
 }

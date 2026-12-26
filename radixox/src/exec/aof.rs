@@ -458,7 +458,7 @@ pub fn recover(art: &mut OxidArt, dir: &str, damaged: Damaged) -> error::Result<
             SegEnd::Clean if rest.end == 0 => {}
             SegEnd::Bad(BadBlock::Version(v)) => {
                 return Err(invalid(format!(
-                    "{path} : bloc de version {v}, ce binaire lit la version {} ; faire BGREWRITEAOF avec l'ancienne version avant la montée",
+                    "{path} : bloc de version {v}, ce binaire ne lit que la version {} (fichiers laissés tels quels)",
                     super::journal::VERSION
                 )));
             }

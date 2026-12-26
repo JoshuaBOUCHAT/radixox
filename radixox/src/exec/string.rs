@@ -73,10 +73,10 @@ pub fn cmd_incrby_hinted(art: &mut OxidArt, key: &[u8], delta: i64, hint: Hint) 
     }
 }
 
-/// Secondes du TTL en millisecondes, plafonnées à `i64::MAX` : une échéance `PEXPIREAT` près
-/// de cette borne est arrondie à la seconde, parfois au-dessus.
-fn to_ms(secs: u64) -> i64 {
-    secs.saturating_mul(1000).min(i64::MAX as u64) as i64
+/// Durée ou échéance `t` (millisecondes) comme la rendent `PTTL` / `PEXPIRETIME` (`ms`), ou
+/// `TTL` / `EXPIRETIME` : à la seconde la plus proche, comme Redis.
+fn time_reply(t: u64, ms: bool) -> i64 {
+    (if ms { t } else { t.saturating_add(500) / 1000 }).min(i64::MAX as u64) as i64
 }
 
 /// TTL (`ms = false`) ou PTTL.
@@ -84,7 +84,7 @@ pub fn cmd_ttl_hinted(art: &mut OxidArt, key: &[u8], ms: bool, hint: Hint) -> Fr
     match art.ttl_hinted(key, hint) {
         TtlResult::KeyNotExist => Frame::Integer(-2),
         TtlResult::KeyWithoutTtl => Frame::Integer(-1),
-        TtlResult::KeyWithTtl(secs) => Frame::Integer(if ms { to_ms(secs) } else { secs as i64 }),
+        TtlResult::KeyWithTtl(t) => Frame::Integer(time_reply(t, ms)),
     }
 }
 
@@ -154,7 +154,7 @@ pub fn cmd_ttl(art: &mut OxidArt, key: &[u8]) -> Frame {
     match art.get_ttl(SharedByte::from_slice(key)) {
         TtlResult::KeyNotExist => Frame::Integer(-2),
         TtlResult::KeyWithoutTtl => Frame::Integer(-1),
-        TtlResult::KeyWithTtl(secs) => Frame::Integer(secs as i64),
+        TtlResult::KeyWithTtl(t) => Frame::Integer(time_reply(t, false)),
     }
 }
 
@@ -162,7 +162,7 @@ pub fn cmd_pttl(art: &mut OxidArt, key: &[u8]) -> Frame {
     match art.get_ttl(SharedByte::from_slice(key)) {
         TtlResult::KeyNotExist => Frame::Integer(-2),
         TtlResult::KeyWithoutTtl => Frame::Integer(-1),
-        TtlResult::KeyWithTtl(secs) => Frame::Integer(to_ms(secs)),
+        TtlResult::KeyWithTtl(t) => Frame::Integer(time_reply(t, true)),
     }
 }
 
@@ -404,8 +404,7 @@ pub fn cmd_expiretime(art: &mut OxidArt, key: &[u8], ms: bool) -> Frame {
     Frame::Integer(match art.expire_time(key) {
         Err(()) => -2,
         Ok(None) => -1,
-        Ok(Some(t)) if ms => to_ms(t),
-        Ok(Some(t)) => t as i64,
+        Ok(Some(t)) => time_reply(t, ms),
     })
 }
 

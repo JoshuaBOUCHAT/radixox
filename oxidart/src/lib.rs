@@ -23,7 +23,7 @@
 //! tree.set(SharedByte::from_str("hello"), SharedByte::from_str("world"));
 //!
 //! // Insert with TTL (requires `ttl` feature, enabled by default)
-//! tree.set_now(1700000000); // Update internal clock
+//! tree.set_now(1_700_000_000_000); // Update internal clock
 //! tree.set_ttl(SharedByte::from_str("session"), Duration::from_secs(3600), SharedByte::from_str("data"));
 //!
 //! // Retrieve a value
@@ -147,7 +147,7 @@ use crate::value::{
 pub enum TtlResult {
     /// The key does not exist.
     KeyNotExist,
-    /// The key exists and has a TTL (remaining seconds until expiration).
+    /// The key exists and has a TTL (remaining milliseconds until expiration).
     KeyWithTtl(u64),
     /// The key exists but has no TTL (permanent).
     KeyWithoutTtl,
@@ -190,7 +190,7 @@ const DETACHED: u32 = u32::MAX - 1;
 /// ```
 pub struct OxidArt {
     pub(crate) map: TaggedHiSlab<Node>,
-    /// Current timestamp (seconds since UNIX epoch).
+    /// Current timestamp (milliseconds since UNIX epoch).
     /// The server is responsible for updating this via `set_now()`.
     pub now: u64,
     /// Save progressive : barrière COW sur `map` (SAVE_DESIGN.md).
@@ -256,6 +256,12 @@ pub(crate) enum PrefixHit {
     Node(u32),
     /// Seule cette feuille commence par le préfixe.
     Leaf { node: u32, radix: u8 },
+}
+
+/// Durée d'un TTL dans l'unité de l'arbre (millisecondes).
+#[inline]
+pub(crate) fn ttl_ms(d: core::time::Duration) -> u64 {
+    d.as_millis().min(u64::MAX as u128) as u64
 }
 
 /// Échéance passée. L'échéance 0 l'est toujours, même horloge à 0 : c'est la
@@ -422,11 +428,11 @@ impl OxidArt {
         self.now = now;
     }
 
-    /// Met l'horloge du TTL à l'heure murale (secondes depuis l'époque Unix).
+    /// Met l'horloge du TTL à l'heure murale (millisecondes depuis l'époque Unix).
     /// La boucle du serveur l'appelle une fois par tour.
     #[inline]
     pub fn tick(&mut self) {
-        self.now = radixox_lib::sys::wall_secs();
+        self.now = radixox_lib::sys::wall_ms();
     }
 
     /// Indique si une save est en cours. Pendant une save, les lectures ne
@@ -961,7 +967,7 @@ impl OxidArt {
     /// Inserts or updates a key-value pair with a time-to-live duration
     /// (from the current timestamp `self.now`).
     pub fn set_ttl(&mut self, key: SharedByte, ttl: core::time::Duration, val: Value) {
-        let exp = self.now.saturating_add(ttl.as_secs());
+        let exp = self.now.saturating_add(crate::ttl_ms(ttl));
         self.set_raw(&key, RawVal::from_value(val), Some(exp), None);
     }
 
@@ -980,7 +986,7 @@ impl OxidArt {
         val: Value,
         if_exists: Option<bool>,
     ) -> bool {
-        let exp = ttl.map(|d| self.now.saturating_add(d.as_secs()));
+        let exp = ttl.map(|d| self.now.saturating_add(crate::ttl_ms(d)));
         self.set_raw(key, RawVal::from_value(val), exp, if_exists)
     }
 
@@ -1175,7 +1181,7 @@ impl OxidArt {
         if expired(self.loc_value(loc).2, self.now) {
             return false;
         }
-        let exp = self.now.saturating_add(ttl.as_secs());
+        let exp = self.now.saturating_add(crate::ttl_ms(ttl));
         self.set_loc_exp(loc, Some(exp));
         true
     }
@@ -1991,7 +1997,7 @@ impl ExpAndRadix {
         self.inner & Self::NO_EXPIRACY != Self::NO_EXPIRACY
     }
     /// Échéance la plus lointaine représentable (56 bits, `NO_EXPIRACY` exclu) : au-delà,
-    /// bornée (≈ 2,3 milliards d'années). Jamais de panique : une échéance vient d'un
+    /// bornée (≈ 2,3 millions d'années, en millisecondes). Jamais de panique : une échéance vient d'un
     /// client, de l'AOF ou d'un dump.
     const MAX_EXP: u64 = Self::NO_EXPIRACY - 1;
     pub fn set_exp(&mut self, exp: u64) {

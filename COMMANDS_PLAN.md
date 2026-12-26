@@ -83,8 +83,8 @@ commande déjà présente ou un oubli ne doit pas surprendre.
 >   demanderait d'émuler les flottants x87 ; pas fait. Les deux sont **journalisées
 >   telles quelles** (le calcul est déterministe, le même binaire rejoue le même
 >   résultat), pas en `SET … KEEPTTL` comme le prévoyait le tableau ci-dessous.
-> - TTL à la seconde (comme avant) : `TTL` peut différer d'une seconde de Redis ;
->   `PEXPIREAT` arrondit à la seconde la plus proche (comme `EXPIRETIME` de Redis).
+> - TTL à la milliseconde depuis le 2026-12-26 ; `TTL` et `EXPIRETIME` arrondissent à la seconde
+>   la plus proche, comme Redis.
 > - `count` négatif sous −2²⁴ (SRANDMEMBER, HRANDFIELD, et ZRANDMEMBER corrigé au
 >   passage) : `ERR value is out of range` ; Redis construit la réponse, ici
 >   l'allocation ferait abandonner le serveur.

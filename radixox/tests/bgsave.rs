@@ -105,7 +105,7 @@ fn bgsave_writes_a_readable_dump() {
         v => panic!("s : {v:?}"),
     }
     let t = get("t");
-    assert!(matches!(t.ttl, Some(s) if s > 990 && s <= 1000), "ttl {:?}", t.ttl);
+    assert!(matches!(t.ttl, Some(ms) if ms > 990_000 && ms <= 1_000_000), "ttl {:?}", t.ttl);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

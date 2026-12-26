@@ -61,8 +61,9 @@ fn field(info: &str, name: &str) -> Option<String> {
     info.lines().find_map(|l| l.strip_prefix(&format!("{name}:")).map(|v| v.trim().to_string()))
 }
 
+/// Millisecondes, l'unité de `DEBUG DIGEST <at>`.
 fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
 fn digest(port: u16, at: u64) -> String {
@@ -228,6 +229,9 @@ fn primary_restart_then_promotion() {
     let env = [("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_REPLICATE", target.as_str())];
     let mut primary = start(*PRIMARY_AOF, &pdir, &env);
     load_keys(*PRIMARY_AOF, 20_000);
+    let mut p = common::conn(*PRIMARY_AOF);
+    redis::cmd("SET").arg("px:avant").arg(1).arg("PX").arg(600_123).query::<()>(&mut p).unwrap();
+    let px_before: i64 = redis::cmd("PEXPIRETIME").arg("px:avant").query(&mut p).unwrap();
     wait_caught_up(*PRIMARY_AOF, *REPLICA, Duration::from_secs(10));
     let before = field(&info(&mut common::conn(*REPLICA)), "master_replid").unwrap();
     // SAFETY: pid de notre enfant.
@@ -242,6 +246,14 @@ fn primary_restart_then_promotion() {
     assert_ne!(field(&info(&mut r), "master_replid").unwrap(), before, "nouvelle histoire après redémarrage");
     let at = unix_now();
     assert_eq!(digest(*PRIMARY_AOF, at), digest(*REPLICA, at));
+    // Échéances en millisecondes : les mêmes par le journal rejoué, le dump et le flux.
+    redis::cmd("SET").arg("px:flux").arg(1).arg("PX").arg(600_321).query::<()>(&mut p).unwrap();
+    wait_caught_up(*PRIMARY_AOF, *REPLICA, Duration::from_secs(10));
+    let expiry = |c: &mut redis::Connection, k: &str| -> i64 { redis::cmd("PEXPIRETIME").arg(k).query(c).unwrap() };
+    assert_eq!(expiry(&mut p, "px:avant"), px_before);
+    for k in ["px:avant", "px:flux"] {
+        assert_eq!(expiry(&mut r, k), expiry(&mut p, k), "{k}");
+    }
     // Promotion.
     redis::cmd("REPLICAOF").arg("NO").arg("ONE").query::<()>(&mut r).unwrap();
     redis::cmd("SET").arg("promoted").arg(1).query::<()>(&mut r).unwrap();

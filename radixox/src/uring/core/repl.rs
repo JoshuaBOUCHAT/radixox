@@ -979,7 +979,7 @@ impl Core {
         let res = fs::open_read(&l.path)
             .map_err(|e| e.to_string())
             .and_then(|f| self.art.load_file(FdSource(f)).map_err(|e| e.to_string()))
-            .and_then(|stats| if stats.digest_checked { Ok(stats) } else { Err("dump sans condensé (v1)".into()) });
+            .and_then(|stats| if stats.digest_checked { Ok(stats) } else { Err("dump sans condensé".into()) });
         // Nouvelle histoire : les réplicas chaînés repartent d'un dump.
         if let Some(src) = &mut self.src {
             src.backlog.clear();

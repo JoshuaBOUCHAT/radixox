@@ -835,7 +835,7 @@ mod tests {
                 }
                 1 => {
                     // expirée au moment du scan : jamais rendue
-                    art.set_ttl(SharedByte::from_slice(&k), core::time::Duration::from_secs(5), Value::Int(1));
+                    art.set_ttl(SharedByte::from_slice(&k), core::time::Duration::from_millis(5), Value::Int(1));
                 }
                 2 => {
                     art.set(SharedByte::from_slice(&k), Value::Int(i));

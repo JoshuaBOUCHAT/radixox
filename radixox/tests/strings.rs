@@ -62,6 +62,46 @@ fn set_px_expires_millis() {
     assert!(pttl > 0 && pttl <= 100_000);
 }
 
+/// Une clé vit la durée demandée, à la milliseconde : jamais moins (deux clients auraient le
+/// même verrou), et pas une seconde de plus. Départ à plusieurs moments de la seconde.
+#[test]
+fn px_lasts_exactly_what_was_asked() {
+    use std::time::{Duration, Instant};
+    let mut c = server();
+    for (i, px) in [30u64, 100, 250, 400, 700, 1000].into_iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(170));
+        let k = format!("str:px_exact:{i}");
+        let before = Instant::now();
+        let set = |c: &mut redis::Connection| -> Option<String> {
+            redis::cmd("SET").arg(&k).arg("moi").arg("NX").arg("PX").arg(px).query(c).unwrap()
+        };
+        assert!(set(&mut c).is_some());
+        let after = Instant::now();
+        // Dernier refus et premier succès du second client.
+        let mut held = after;
+        while set(&mut c).is_none() {
+            held = Instant::now();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let freed = Instant::now();
+        assert!(freed - before >= Duration::from_millis(px), "PX {px} : repris après {:?}", freed - before);
+        // large : la machine de test peut être chargée
+        assert!(held - after < Duration::from_millis(px + 300), "PX {px} : encore tenu après {:?}", held - after);
+    }
+}
+
+#[test]
+fn ttl_rounds_like_redis() {
+    let mut c = server();
+    let k = "str:ttl_round";
+    for (px, ttl) in [(1_400, 1), (1_700, 2), (90_000, 90)] {
+        let _: () = redis::cmd("SET").arg(k).arg("v").arg("PX").arg(px).query(&mut c).unwrap();
+        let (t, p): (i64, i64) = redis::pipe().ttl(k).pttl(k).query(&mut c).unwrap();
+        assert_eq!(t, ttl, "PX {px}");
+        assert!(p <= px && p > px - 100, "PX {px} : PTTL {p}");
+    }
+}
+
 #[test]
 fn set_nx_only_when_absent() {
     let mut c = server();

@@ -995,7 +995,7 @@ impl OxidArt {
         if is_expired(self.loc_value(loc).2, self.now) {
             return false;
         }
-        self.set_loc_exp(loc, Some(self.now.saturating_add(ttl.as_secs())));
+        self.set_loc_exp(loc, Some(self.now.saturating_add(crate::ttl_ms(ttl))));
         true
     }
 
@@ -1043,7 +1043,7 @@ impl OxidArt {
         if_exists: Option<bool>,
         hint: Hint,
     ) -> bool {
-        let exp = ttl.map(|d| self.now.saturating_add(d.as_secs()));
+        let exp = ttl.map(|d| self.now.saturating_add(crate::ttl_ms(d)));
         let raw = RawVal::from_value(val);
         let loc = match self.resolve(key, hint) {
             Some(Some(loc)) => loc,
@@ -1233,7 +1233,7 @@ mod tests {
                 1 => {
                     let _ = art.cmd_hset(k.as_bytes(), &[(SharedByte::from_str("f"), SharedByte::from_str("v"))], None);
                 }
-                2 => art.set_ttl(SharedByte::from_str(&k), core::time::Duration::from_secs(5), val(&k)),
+                2 => art.set_ttl(SharedByte::from_str(&k), core::time::Duration::from_millis(5), val(&k)),
                 _ => art.set(SharedByte::from_str(&k), val(&k)),
             }
         }
@@ -1385,7 +1385,7 @@ mod tests {
             }
         }
         fn hinted(art: &mut OxidArt, op: u8, k: &[u8], f: &str, v: &str, h: super::Hint) -> String {
-            let ttl = Some(Duration::from_secs(1));
+            let ttl = Some(Duration::from_millis(1));
             let (fb, vb) = (SharedByte::from_str(f), SharedByte::from_str(v));
             let v = val(v);
             match op {
@@ -1413,13 +1413,13 @@ mod tests {
                 8..=9 => format!("{}", art.del_hinted(k, h)),
                 10 => format!("{}", art.exists_hinted(k, h)),
                 11 => format!("{:?}", art.ttl_hinted(k, h)),
-                12 => format!("{}", art.expire_hinted(k, Duration::from_secs(2), h)),
+                12 => format!("{}", art.expire_hinted(k, Duration::from_millis(2), h)),
                 13 => format!("{}", art.persist_hinted(k, h)),
                 _ => format!("{:?}", art.incrby_hinted(k, 3, h)),
             }
         }
         fn plain(art: &mut OxidArt, op: u8, k: &[u8], f: &str, v: &str) -> String {
-            let ttl = Some(Duration::from_secs(1));
+            let ttl = Some(Duration::from_millis(1));
             let sb = SharedByte::from_slice(k);
             let (fb, vb) = (SharedByte::from_str(f), SharedByte::from_str(v));
             let v = val(v);
@@ -1448,7 +1448,7 @@ mod tests {
                 8..=9 => format!("{}", art.del(k)),
                 10 => format!("{}", art.get(k).is_some()),
                 11 => format!("{:?}", art.get_ttl(sb)),
-                12 => format!("{}", art.expire(sb, Duration::from_secs(2))),
+                12 => format!("{}", art.expire(sb, Duration::from_millis(2))),
                 13 => format!("{}", art.persist(sb)),
                 _ => format!("{:?}", art.incrby(sb, 3)),
             }
@@ -1639,7 +1639,7 @@ mod purge_tests {
                     Value::String(SharedByte::from_slice(k))
                 };
                 if expiring {
-                    art.set_ttl(SharedByte::from_slice(k), core::time::Duration::from_secs(5), val);
+                    art.set_ttl(SharedByte::from_slice(k), core::time::Duration::from_millis(5), val);
                 } else {
                     art.set(SharedByte::from_slice(k), val.clone());
                     live.insert(k.clone(), val);

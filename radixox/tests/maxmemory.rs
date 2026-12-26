@@ -393,8 +393,9 @@ fn frames_larger_than_the_input_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Millisecondes, l'unité de `DEBUG DIGEST <at>`.
 fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
 fn digest(port: u16, at: u64) -> String {

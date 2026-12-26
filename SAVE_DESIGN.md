@@ -252,7 +252,7 @@ enregistrement :
   u8     tag        bits 0-3 : type (String, Int, Hash, Set, ZSet, List) ; bit 7 : TTL présent
   varint lcp        préfixe commun avec la clé précédente (0 pour la première clé)
   varint len_suffixe
-  [varint ttl_restant = expiration − T0 (secondes)]   si bit 7
+  [varint ttl_restant = expiration − T0 (millisecondes, v10)]   si bit 7
   suffixe
   valeur :
     String → varint len | octets
@@ -313,7 +313,9 @@ pied          u32 LE crc32 (IEEE, crc32fast) de tout ce qui précède | "RXDE"
 - **FLUSHDB et `deln` synchrones pendant une save** : correct sans règle spéciale (chaque libération passe par la barrière), mais capture tout le sous-arbre. Pour éviter cette dérive mémoire, les faire passer par le chemin async (waker).
 - **Mémoire** : images + liste différée exposées dans `INFO`, sans limite en v1.
 - **Erreur disque** (ENOSPC, fsync) : abandon de la save (le DFS s'arrête, la barrière se ferme), suppression du fichier temporaire, le dump précédent reste intact ; la liste différée est vidée normalement.
-- **TTL** : oxidart stocke des secondes ; unité « secondes » dans l'en-tête.
+- **TTL** : en millisecondes, comme l'arbre. **Dump v10 (2026-12-26)** : seule version lue ; les v1 à
+  v9 sont refusées avec un message (choix de l'utilisateur, bêta), leur code de lecture est retiré.
+  L'octet d'unité et la section ZSet / List du début ont disparu de l'en-tête.
 - **Une seule save à la fois** (assertion, y compris côté valart qui est un `static` global).
 
 ## 5ter. Options écartées (ne pas reproposer)

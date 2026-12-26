@@ -120,6 +120,9 @@ L'instant exact du fsync n'a pas été visé : les paniques tombaient au hasard 
 | Structures = leur modèle | **faux** (1, 48 à 52) | tenu en test, sauf 51 et 52 ; TTL pas fini |
 
 ## Décisions
+**61 (trouvé après l'audit, haute, corrigé le 2026-12-26)** : TTL comptés en secondes ; `PX 100` durait de 0 à 1 s, `PX 1000` de 1 à 2 s :
+un verrou `SET NX PX` court pouvait être pris par deux clients. Arbre, dump (v10) et AOF en millisecondes ; anciens fichiers refusés.
+
 **Tranchées par l'utilisateur le 2026-12-26** : 1 à 4 et 8 en DURABILITY_DESIGN §17 ; 5 : POLL_ADD ; 6 : parcours par hash ; 7 : mesurer d'abord ;
 8 : refuser aux clients, accepter au rejeu ; 9 : ne rien changer. Les options ci-dessous sont gardées pour mémoire.
 

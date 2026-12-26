@@ -57,7 +57,7 @@ démarrer (§9).
   des `Op` ; le binaire `radixox/src/bin/uringloop.rs` (`Server`) les traduit en CQE / SQE. Les
   tests pilotent le cœur avec un faux noyau : `radixox/src/uring/tests.rs` (`Fake`).
 - **Un tour de boucle** (`Server::run`, `uringloop.rs`) :
-  1. `core.art.tick()` : **horloge murale d'oxidart, `art.now`, en secondes (`u64`)**, lue
+  1. `core.art.tick()` : **horloge murale d'oxidart, `art.now`, en millisecondes (`u64`)**, lue
      une seule fois par tour ; `core.set_now(Instant::now())` : horloge monotone des timers ;
   2. `harvest()` : CQE → `core.complete(..)` ;
   3. `core.fire_timers()` : évicteur TTL (`Timer::Evict`, 1 s), balayage d'inactivité,
@@ -84,8 +84,8 @@ démarrer (§9).
 
 ### 1.2 Temps et TTL
 
-- oxidart stocke des **échéances absolues en secondes** (`exp = now + ttl.as_secs()`,
-  `oxidart/src/lib.rs`) ; `expired(exp, now)`. `PX`/`PEXPIRE` sont arrondis à la seconde.
+- oxidart stocke des **échéances absolues en millisecondes** (secondes jusqu'au 2026-12-26 : `PX 100`
+  durait de 0 à 1 s) ; `expired(exp, now)`, `oxidart/src/lib.rs`.
 - `art.set_now(n)` existe (utilisé par les tests) : c'est ce que le rejeu utilise.
 - Expiration **paresseuse** (une lecture ou une écriture voit une clé expirée comme absente et
   peut la supprimer) et **active** (`evict_expired`, échantillonnage, en pause pendant une save).
@@ -243,8 +243,7 @@ mais un bloc ne serait plus autonome (un réplica qui reprend au milieu, un reje
 
 **Règles.**
 
-- `now` du bloc = **la valeur exacte utilisée par l'arbre** (`art.now`, secondes). Passer à la
-  milliseconde = nouvelle `version` du flux.
+- `now` du bloc = **la valeur exacte utilisée par l'arbre** (`art.now`, millisecondes).
 - **Monotone** : le primaire tient `last_now` = **le plus grand `now` posé sur l'arbre**, écrit
   dans un bloc ou non (`Stream::observe_now`, appelé par `Core::tick` / `set_wall`) ; si
   l'horloge murale recule, `art.now` est ramené à `last_now` pour le tour. Pas seulement le
@@ -284,17 +283,17 @@ Tous les entiers en **little-endian**. CRC = CRC32 IEEE (`crc32fast`).
 ```
 off  taille  champ
  0     4     magic      "RXJ1"
- 4     2     version    sémantique des commandes + format (2 ; la version 1 se relit)
+ 4     2     version    sémantique des commandes + format (2 ; toute autre est refusée)
  6     2     flags      bit 0 CONT : suite du bloc précédent (même tour, même now)
                         bit 1 CUT  : un BGSAVE a figé son T0 juste après ce bloc (§8)
                         bits 2 à 7 inconnus = bloc refusé ; bits 8 à 15 : ignorables
- 8     4     len        octets après le 40e : suite de l'en-tête (version 2) et charge
+ 8     4     len        octets après le 40e : suite de l'en-tête et charge
 12     4     crc        CRC32 des octets 0..12, puis 16..40, puis des len octets suivants
                         (tout le bloc sauf ce champ)
 16     8     seq
 24     8     offset     octets du flux avant ce bloc
-32     8     now        millisecondes (version 1 : secondes)
-40     8     durable    (version 2) le flux était durable jusqu'à cet offset, sur le disque de
+32     8     now        millisecondes
+40     8     durable    le flux était durable jusqu'à cet offset, sur le disque de
                         celui qui a écrit le bloc ; 0 : rien d'affirmé
 48           charge     commandes RESP (tableaux de bulk strings), à la suite
 ```
@@ -1111,8 +1110,6 @@ Configuration, commandes supportées).
 
 ## 16. Questions ouvertes
 
-- `PX` / `PEXPIRE` arrondis à la seconde aujourd'hui (§1.2) : incompatibilité Redis à corriger
-  un jour ; le `now` des blocs passera alors en millisecondes (nouvelle `version`).
 - Reprise partielle après basculement (second identifiant, §10.8), et après un redémarrage
   propre du primaire (§10.9 : `replid` neuf à chaque démarrage).
 - `min-replicas-to-write` (remplacé par `FLSYNC`, garantie par commande, §17.5) : la conception (§10.6) en fait une réplication synchrone (réponses
@@ -1170,8 +1167,9 @@ points de départ.
 
 ### 17.2 Format des blocs, version 2 (bug 21) : un seul changement pour tout
 
-**Fait le 2026-12-26** : format (§6.1), reprise (§9). Reste : l'arbre et le dump en millisecondes (les
-blocs le sont déjà), et le drapeau de `FLSYNC`, qui prendra un bit ignorable.
+**Fait le 2026-12-26** : format (§6.1), reprise (§9). arbre et dump
+en millisecondes (dump v10). Reste : le drapeau de `FLSYNC`, qui prendra un bit ignorable. Les anciens
+AOF et dumps ne sont **pas** relus (choix de l'utilisateur, bêta) : refusés avec un message, jamais modifiés.
 Montée de version : les réplicas d'abord (un ancien réplica refuse les blocs d'un master récent) ;
 pas de retour en arrière sur le même AOF.
 
@@ -1183,12 +1181,11 @@ pas de retour en arrière sur le même AOF.
   zone abîmée » ne suffit donc pas à refuser. Sans bloc valide après, la corruption ne se voit pas.
 - **La fin coupée est copiée à part** avant d'être tronquée, dans les deux cas.
 - **Heure en millisecondes** : `now` des blocs, échéances de l'arbre et du dump. Aucune RAM : une
-  feuille a 64 bits, la valeur propre d'un nœud 56 (2,3 millions d'années). Le dump note déjà
-  son unité ; 1 à 2 octets de plus par TTL. `PX` / `PEXPIRE` ne sont plus arrondis.
+  feuille a 64 bits, la valeur propre d'un nœud 56 (2,3 millions d'années). Dans le dump,
+  1 à 2 octets de plus par TTL. `PX` / `PEXPIRE` ne sont plus arrondis.
 - **Demande de fsync** (drapeau, pour `FLSYNC`) : le réplica fsync ce bloc tout de suite.
 - **Drapeaux ignorables** distincts des obligatoires : aujourd'hui tout bit inconnu refuse le bloc,
   donc tout ajout casse la compatibilité.
-- **Relire la version 1** (heures × 1 000).
 
 ### 17.3 Promotion (bug 22)
 

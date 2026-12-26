@@ -629,13 +629,13 @@ fn test_ttl_expired_on_get() {
     // Insert with short TTL (1 second)
     art.set_ttl(
         SharedByte::from_str("expired"),
-        Duration::from_secs(1),
+        Duration::from_millis(1),
         Value::from_str("old"),
     );
     // Insert with longer TTL (100 seconds)
     art.set_ttl(
         SharedByte::from_str("valid"),
-        Duration::from_secs(100),
+        Duration::from_millis(100),
         Value::from_str("new"),
     );
     // Insert with no expiry
@@ -677,13 +677,13 @@ fn test_ttl_getn_filters_expired() {
     // Short TTL - will expire
     art.set_ttl(
         SharedByte::from_str("user:expired"),
-        Duration::from_secs(1),
+        Duration::from_millis(1),
         Value::from_str("old"),
     );
     // Longer TTL - won't expire
     art.set_ttl(
         SharedByte::from_str("user:valid"),
-        Duration::from_secs(100),
+        Duration::from_millis(100),
         Value::from_str("new"),
     );
     // No expiry
@@ -726,13 +726,13 @@ fn test_ttl_cleanup_on_expired_get() {
     // Create a path: user -> er (with short TTL)
     art.set_ttl(
         SharedByte::from_str("user"),
-        Duration::from_secs(1),
+        Duration::from_millis(1),
         Value::from_str("expired_user"),
     );
     // Longer TTL
     art.set_ttl(
         SharedByte::from_str("username"),
-        Duration::from_secs(100),
+        Duration::from_millis(100),
         Value::from_str("valid"),
     );
 
@@ -770,13 +770,13 @@ fn test_evict_expired_basic() {
     // Insert 50 keys with short TTL
     for i in 1..=50u8 {
         let key = SharedByte::from_byte(vec![b'k', i]);
-        art.set_ttl(key, Duration::from_secs(1), Value::from_str("val"));
+        art.set_ttl(key, Duration::from_millis(1), Value::from_str("val"));
     }
 
     // Insert 10 keys with long TTL
     for i in 1..=10u8 {
         let key = SharedByte::from_byte(vec![b'l', i]);
-        art.set_ttl(key, Duration::from_secs(1000), Value::from_str("val"));
+        art.set_ttl(key, Duration::from_millis(1000), Value::from_str("val"));
     }
 
     // Insert 10 keys without TTL
@@ -824,13 +824,13 @@ fn test_evict_expired_partial() {
     // Insert 10 keys with short TTL (will expire)
     for i in 1..=10u8 {
         let key = SharedByte::from_byte(vec![b'e', i]);
-        art.set_ttl(key, Duration::from_secs(1), Value::from_str("val"));
+        art.set_ttl(key, Duration::from_millis(1), Value::from_str("val"));
     }
 
     // Insert 90 keys with long TTL (won't expire)
     for i in 1..=90u8 {
         let key = SharedByte::from_byte(vec![b'v', i]);
-        art.set_ttl(key, Duration::from_secs(1000), Value::from_str("val"));
+        art.set_ttl(key, Duration::from_millis(1000), Value::from_str("val"));
     }
 
     // Move time forward
@@ -911,7 +911,7 @@ fn save_mode_expired_get_keeps_node() {
     art.set_now(100);
     art.set_ttl(
         SharedByte::from_str("sess:a"),
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(10),
         Value::from_str("x"),
     );
     art.set(SharedByte::from_str("sess:b"), Value::from_str("y"));
@@ -933,7 +933,7 @@ fn save_mode_expired_root_kept() {
     art.set_now(100);
     art.set_ttl(
         SharedByte::from_str(""),
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(10),
         Value::from_str("root"),
     );
     art.set_now(200);
@@ -952,7 +952,7 @@ fn del_returns_bool_and_ignores_expired() {
     art.set(SharedByte::from_str("k"), Value::from_str("v"));
     art.set_ttl(
         SharedByte::from_str("t"),
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(10),
         Value::from_str("v"),
     );
     assert!(art.del(b"k"));
@@ -968,7 +968,7 @@ fn take_expired_returns_none() {
     art.set_now(100);
     art.set_ttl(
         SharedByte::from_str("t"),
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(10),
         Value::from_str("v"),
     );
     art.set_now(200);
@@ -1031,7 +1031,7 @@ mod regressions_2026_10_17 {
         art.set_now(100);
         art.set_ttl(
             SharedByte::from_str(""),
-            Duration::from_secs(5),
+            Duration::from_millis(5),
             Value::Int(1),
         );
         art.set(SharedByte::from_str("x"), Value::Int(2));
@@ -1047,13 +1047,13 @@ mod regressions_2026_10_17 {
         let mut art = OxidArt::new();
         art.set_now(100);
         art.set(SharedByte::from_str("k"), Value::Int(1));
-        assert!(art.expire(SharedByte::from_str("k"), Duration::from_secs(10)));
-        assert!(art.expire(SharedByte::from_str("k"), Duration::from_secs(50)));
+        assert!(art.expire(SharedByte::from_str("k"), Duration::from_millis(10)));
+        assert!(art.expire(SharedByte::from_str("k"), Duration::from_millis(50)));
         assert_eq!(
             art.get_ttl(SharedByte::from_str("k")),
             TtlResult::KeyWithTtl(50)
         );
-        assert!(!art.expire(SharedByte::from_str("absent"), Duration::from_secs(10)));
+        assert!(!art.expire(SharedByte::from_str("absent"), Duration::from_millis(10)));
     }
 
     #[test]
@@ -1067,7 +1067,7 @@ mod regressions_2026_10_17 {
             art.get_ttl(SharedByte::from_str("user")),
             TtlResult::KeyNotExist
         );
-        assert!(!art.expire(SharedByte::from_str("user"), Duration::from_secs(10)));
+        assert!(!art.expire(SharedByte::from_str("user"), Duration::from_millis(10)));
         assert!(!art.persist(SharedByte::from_str("user")));
         assert_eq!(art.get(b"user"), None);
         assert_eq!(
@@ -1094,7 +1094,7 @@ fn evict_step_sweeps_in_slices() {
     for i in 0..20_000u32 {
         let key = SharedByte::from_slice(format!("user:{i}:session"));
         let ttl = if i % 3 == 0 { 1000 } else { 1 };
-        art.set_ttl(key, Duration::from_secs(ttl), Value::from_str("v"));
+        art.set_ttl(key, Duration::from_millis(ttl), Value::from_str("v"));
         art.set(SharedByte::from_slice(format!("plain:{i}")), Value::from_str("v"));
     }
     let expiring = (0..20_000u32).filter(|i| i % 3 != 0).count();
@@ -1132,7 +1132,7 @@ fn evict_for_memory_reports_exact_keys() {
     for i in 0..3000u32 {
         let k = format!("user:{}:{}", i % 37, i);
         if i % 4 == 0 {
-            art.set_ttl(SharedByte::from_slice(&k), Duration::from_secs(100 + i as u64), Value::from_str("v"));
+            art.set_ttl(SharedByte::from_slice(&k), Duration::from_millis(100 + i as u64), Value::from_str("v"));
         } else {
             art.set(SharedByte::from_slice(&k), Value::from_str("v"));
         }
@@ -1175,7 +1175,7 @@ fn evict_for_memory_reports_exact_keys() {
     assert_eq!(gone, all);
     // volatile-ttl : l'échéance la plus proche d'abord
     for (k, t) in [("a:late", 900u64), ("b:soon", 10), ("c:mid", 500)] {
-        art.set_ttl(SharedByte::from_str(k), Duration::from_secs(t), Value::from_str("v"));
+        art.set_ttl(SharedByte::from_str(k), Duration::from_millis(t), Value::from_str("v"));
     }
     let mut first = Vec::new();
     art.evict_for_memory(true, true, crate::Heat::None, 64, 1, &mut |k: &[u8]| first.push(k.to_vec()));

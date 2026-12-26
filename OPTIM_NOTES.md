@@ -222,7 +222,7 @@ Hash/ZSet montre des attentes DRAM en phase 2 (IBS, méthode de RUNTIME_ARCH §8
   perdu venait d'une interaction entre connexions dans la même fenêtre : un différentiel à
   plusieurs connexions (frames entrelacées, bloquants, Pub/Sub) couvrirait cette classe
   de bugs.
-- Résolution des TTL : `PSETEX k 2` / `SET k v PX 999` donnent une échéance `now + 0`, donc
+- **Corrigé le 2026-12-26 (TTL en millisecondes).** Résolution des TTL : `PSETEX k 2` / `SET k v PX 999` donnent une échéance `now + 0`, donc
   une clé vivante jusqu'à la fin de la seconde courante (de 0 à 1 s au lieu de 2 ms). C'est
   conforme au choix « TTL à la seconde » (`ExpireArg::resolve`), mais à documenter dans le
   README si ce n'est pas déjà fait.

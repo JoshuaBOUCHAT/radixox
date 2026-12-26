@@ -72,7 +72,7 @@ struct Cursors {
     head: u32,
     tail: u32,
     max: u32,
-    idle_secs: u64,
+    idle_ms: u64,
     /// Génération maximale : `gen_limit × max + max ≤ i64::MAX`.
     gen_limit: u32,
     active: usize,
@@ -96,21 +96,22 @@ pub fn active_cursors() -> usize {
 
 impl Cursors {
     fn from_env() -> Self {
-        let idle_secs = env_or("RADIXOX_SCAN_IDLE_SECS", DEFAULT_IDLE_SECS, |_| true);
+        // l'horloge de l'arbre est en millisecondes
+        let idle_ms = env_or("RADIXOX_SCAN_IDLE_SECS", DEFAULT_IDLE_SECS, |_| true).saturating_mul(1000);
         let max = env_or("RADIXOX_SCAN_MAX_CURSORS", DEFAULT_MAX_CURSORS, |n| (1..NIL).contains(n));
         let per_client = env_or("RADIXOX_SCAN_MAX_CURSORS_PER_CLIENT", DEFAULT_MAX_PER_CLIENT, |&n| n >= 1)
             .min(max);
-        Self::new(max, idle_secs, per_client)
+        Self::new(max, idle_ms, per_client)
     }
 
-    fn new(max: u32, idle_secs: u64, per_client: u32) -> Self {
+    fn new(max: u32, idle_ms: u64, per_client: u32) -> Self {
         let gen_limit = (i64::MAX as u64 / max as u64 - 1).min(u32::MAX as u64) as u32;
         Self {
             slots: Vec::new(),
             head: NIL,
             tail: NIL,
             max,
-            idle_secs,
+            idle_ms,
             gen_limit,
             active: 0,
             per_client,
@@ -152,7 +153,7 @@ impl Cursors {
     }
 
     /// `owner` est à son plafond : libère ses curseurs inactifs depuis
-    /// `idle_secs`. Les inactifs sont en tête (liste triée par dernier usage) ;
+    /// `idle_ms`. Les inactifs sont en tête (liste triée par dernier usage) ;
     /// ceux des autres croisés en route sont libérés aussi (ils étaient
     /// évinçables), donc chaque curseur n'est parcouru qu'une fois.
     fn reclaim_idle(&mut self, owner: u64, now: u64) -> bool {
@@ -161,7 +162,7 @@ impl Cursors {
             let slot = &self.slots[i as usize];
             let next = slot.next;
             if slot.from.is_some() {
-                if now.saturating_sub(slot.last_used) < self.idle_secs {
+                if now.saturating_sub(slot.last_used) < self.idle_ms {
                     return false; // la suite est plus récente
                 }
                 let mine = slot.owner == owner;
@@ -185,7 +186,7 @@ impl Cursors {
             let slot = &self.slots[h as usize];
             let reusable = match slot.from {
                 None => true,
-                Some(_) => now.saturating_sub(slot.last_used) >= self.idle_secs,
+                Some(_) => now.saturating_sub(slot.last_used) >= self.idle_ms,
             };
             if reusable {
                 self.deactivate(h); // scan abandonné, évincé (sans effet si libre)

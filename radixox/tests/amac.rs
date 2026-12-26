@@ -378,13 +378,13 @@ fn amac_answers_like_plain_path() {
         }
     }
     assert_eq!(simple(*PORT_AMAC, &[b"DBSIZE"]), simple(*PORT_PLAIN, &[b"DBSIZE"]));
-    // Le condensé couvre les échéances : un `EX 100` exécuté de part et d'autre
-    // d'un changement de seconde diffère d'un serveur à l'autre. Entre les deux
+    // Le condensé couvre les échéances, à la milliseconde : un `EX 100` n'a pas la même d'un
+    // serveur à l'autre. Entre les deux
     // serveurs, les clés sans TTL (condensé à +1000 s : les autres sont
     // expirées) ; leurs réponses ont déjà comparé le reste.
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     let digest = |port, at: u64| simple(port, &[b"DEBUG", b"DIGEST", at.to_string().as_bytes()]);
-    assert_eq!(digest(*PORT_AMAC, now + 1000), digest(*PORT_PLAIN, now + 1000), "contenu");
+    assert_eq!(digest(*PORT_AMAC, now + 1_000_000), digest(*PORT_PLAIN, now + 1_000_000), "contenu");
     let served = info_field(*PORT_AMAC, "amac_cmds");
     assert!(served > (rounds * CONNS) as u64, "le moteur AMAC n'a presque pas servi : {served}");
     // `always` : tout ce qui a été répondu est sur le disque ; échéances comprises

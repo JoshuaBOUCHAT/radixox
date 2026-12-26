@@ -62,6 +62,7 @@ struct Fake {
     completions: Vec<Completion>,
     /// Horloge du faux noyau : avance de 50 µs par tour, déplaçable par le test.
     clock: Instant,
+    born: Instant,
     /// Comme la boucle : travail de fond à la fin du tour tant que rien
     /// n'arrive (ici : ni complétion, ni donnée en attente chez un client).
     idle_work: bool,
@@ -107,6 +108,7 @@ impl Fake {
             ops: Vec::new(),
             completions: Vec::new(),
             clock: Instant::now(),
+            born: Instant::now(),
             idle_work: false,
             wall: None,
             journal_write_max: None,
@@ -294,7 +296,8 @@ impl Fake {
         self.clock += Duration::from_micros(50);
         self.core.set_now(self.clock);
         if let Some(w) = self.wall {
-            self.core.set_wall(w);
+            // Millisecondes : l'heure avance aussi à l'intérieur de la seconde.
+            self.core.set_wall(w * 1000 + (self.clock - self.born).as_millis() as u64 % 1000);
         }
         self.apply_ops();
         self.deliver();
@@ -1374,13 +1377,14 @@ fn random_write(rng: &mut Rng, spop: bool) -> Vec<String> {
     let sk = |rng: &mut Rng| format!("s{}", rng.below(3));
     match rng.below(if spop { 37 } else { 35 }) {
         0 => vec![s("SET"), k(rng), v(rng)],
-        1 => vec![s("SET"), k(rng), v(rng), s("EX"), ttl(rng)],
+        1 => vec![s("SET"), k(rng), v(rng), s("PX"), (1 + rng.below(3000)).to_string()],
         2 => vec![s("SET"), k(rng), v(rng), s("NX")],
         3 => vec![s("SET"), k(rng), v(rng), s("XX"), s("EX"), ttl(rng)],
         4 => vec![s("SETNX"), k(rng), v(rng)],
         5 => vec![s("MSET"), k(rng), v(rng), k(rng), v(rng)],
         6 => vec![s("DEL"), k(rng), k(rng)],
         7 => vec![s("UNLINK"), k(rng)],
+        8 if rng.below(2) == 0 => vec![s("PEXPIRE"), k(rng), (1 + rng.below(3000)).to_string()],
         8 => vec![s("EXPIRE"), k(rng), ttl(rng)],
         9 => vec![s("PERSIST"), k(rng)],
         10 => vec![s("INCR"), k(rng)],
