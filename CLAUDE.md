@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > **À chaque session** : lire [`ARCHITECTURE.md`](ARCHITECTURE.md) (vue d'ensemble point
 > par point, invariants, carte des documents), puis le document du sujet touché :
-> - **travail à faire en priorité : l'audit du 2026-12-24** (60 défauts : 49 corrigés dans `main` le 2026-12-26, le reste attend 9 décisions) →
+> - **travail à faire en priorité : l'audit du 2026-12-24** (corrections dans `main` ; les 9 décisions sont prises, travail restant et ordre : DURABILITY_DESIGN §17) →
 >   [`AUDIT.md`](AUDIT.md) (défauts, origines, décisions) puis [`audit/COMPTE_RENDU.md`](audit/COMPTE_RENDU.md) (ordre de
 >   reprise) ; avant de corriger un bug, vérifier qu'il n'y est pas déjà ;
 > - serveur réseau, connexions, Pub/Sub, commandes bloquantes, boucle io_uring →
