@@ -1227,7 +1227,11 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
   jamais dans le budget de sortie → refuser. Une valeur référencée compte dans le budget.
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas.
 
-### 17.8 Master plus rapide que ses réplicas : **proposition, à valider**
+### 17.8 Master plus rapide que ses réplicas : **validé le 2026-12-26**
+
+Un écart permanent, même de 1 %, remplit n'importe quel tampon : seul le frein le règle, et il ne
+coûte alors que ce 1 %. Frein **actif par défaut**, option pour le couper (lâcher les réplicas,
+comme Redis). Redis ne freine pas ; `min-replicas-to-write` y refuse les écritures, coupé par défaut.
 
 1. Une pointe va sur le disque du réplica (fichier de 17.4), pas dans la RAM du master.
 2. Si **tous** les réplicas vivants prennent trop de retard, les écritures du master attendent
