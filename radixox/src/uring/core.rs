@@ -1469,7 +1469,7 @@ impl Core {
             return;
         }
         if let (Some(w), Some(j)) = (&self.aof, &self.journal)
-            && w.pending(j) > self.cfg.aof_max_pending / 2
+            && (w.pending(j) > self.cfg.aof_max_pending / 2 || w.late(self.now))
         {
             return;
         }
@@ -1829,6 +1829,7 @@ impl Core {
                 }
                 self.release_held();
                 self.aof_pump();
+                self.aof_unpark();
             }
             Completion::Connect { slot, res } => self.on_connect(slot, res),
             Completion::Fs { id, res } => self.on_fs(id, res),

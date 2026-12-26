@@ -264,10 +264,10 @@ impl Core {
         } else {
             self.aof.as_ref().and_then(|w| w.error()).map(aof_misconf)
         };
-        // Flux de l'AOF trop en retard, ou correctifs de la save au-delà d'un tampon : les
+        // Flux de l'AOF trop en retard (octets pas écrits, ou âge du pas durable), ou correctifs de la save au-delà d'un tampon : les
         // écritures attendent le disque.
         let over_cap = match (self.aof.as_ref(), self.journal.as_ref()) {
-            (Some(w), Some(j)) => w.pending(j) > self.cfg.aof_max_pending,
+            (Some(w), Some(j)) => w.pending(j) > self.cfg.aof_max_pending || w.late(self.now),
             _ => false,
         } || self.bgsave.as_ref().is_some_and(|b| b.cow_full(&self.art));
         Gate {

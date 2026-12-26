@@ -3685,3 +3685,62 @@ fn unlink_of_a_cut_connection_still_frees_its_keys() {
     f.settle();
     assert_eq!(f.take(p), ":1\r\n");
 }
+
+/// `everysec`, fsync qui traîne : les écritures attendent dès que la plus ancienne pas encore
+/// durable a l'âge toléré (la perte reste bornée), les lectures sont servies ; elles reprennent
+/// dans l'ordre au fsync, et reçoivent l'erreur s'il échoue.
+#[test]
+fn slow_fsync_parks_writers_until_it_ends() {
+    for fails in [false, true] {
+        let dir = test_dir("aof-slow-fsync");
+        let mut f = fake_with_aof(&dir, Config { max_conn: 8, reserved: 0, ..Config::default() });
+        let (w, r) = (f.connect(), f.connect());
+        f.sync_stalled = true;
+        let mut accepted = 0;
+        for i in 0..8 {
+            f.send(w, format!("SET k{i} {i}\r\n").as_bytes());
+            f.settle();
+            accepted += f.take(w).matches("+OK").count();
+            one_second(&mut f);
+        }
+        assert_eq!(accepted as u64, crate::exec::aof::LOSS_MAX.as_secs(), "une écriture par seconde jusqu'à la borne");
+        f.send(r, b"GET k0\r\n");
+        f.settle();
+        assert_eq!(f.take(r), "$1\r\n0\r\n");
+        f.sync_stalled = false;
+        f.sync_fails = fails;
+        f.settle();
+        let after = f.take(w);
+        let ok = after.matches("+OK").count();
+        if fails {
+            assert_eq!((ok, after.matches("-MISCONF").count()), (0, 8 - accepted), "{after:?}");
+        } else {
+            assert_eq!(ok, 8 - accepted, "{after:?}");
+            one_second(&mut f);
+            let mut back = OxidArt::new();
+            crate::exec::aof::recover(&mut back, p(&dir), false).unwrap().unwrap();
+            back.set_now(f.core.art.now);
+            assert_eq!(state(&mut back), state(&mut f.core.art));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `no` ne promet rien, `always` retient déjà les réponses : l'âge n'arrête aucune écriture.
+/// Un disque sain non plus, même sous des écritures continues.
+#[test]
+fn healthy_or_unpromised_fsync_never_parks_writers() {
+    use crate::exec::aof::Fsync;
+    for fsync in [Fsync::No, Fsync::EverySec, Fsync::Continuous] {
+        let dir = test_dir("aof-no-park");
+        let mut f = fake_with_aof_fsync(&dir, Config { max_conn: 8, reserved: 0, ..Config::default() }, fsync);
+        let c = f.connect();
+        for i in 0..12 {
+            f.send(c, format!("SET k{i} {i}\r\n").as_bytes());
+            f.settle();
+            assert_eq!(f.take(c), "+OK\r\n", "écriture {i}");
+            one_second(&mut f);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

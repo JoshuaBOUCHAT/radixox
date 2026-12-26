@@ -447,6 +447,13 @@ pub const CYCLE_MIN: u64 = 4 << 10;
 /// Volume au-delà duquel un cycle `continuous` se clôt par son fsync même si
 /// des blocs attendent encore (un débit soutenu ne repousse pas le fsync).
 const CYCLE_MAX: u64 = 64 << 20;
+/// Période du timer qui rend un fsync dû ([`AofWriter::tick`], `everysec`).
+const SYNC_EVERY: core::time::Duration = core::time::Duration::from_secs(1);
+/// Attente du disque tolérée au-delà de cette période (Valkey : 2 s de fsync).
+const SYNC_WAIT_MAX: core::time::Duration = core::time::Duration::from_secs(2);
+/// `everysec` / `continuous` : âge au-delà duquel une écriture acceptée et pas encore durable
+/// fait attendre les suivantes. C'est donc la perte la plus longue en cas de coupure (§7.6).
+pub const LOSS_MAX: core::time::Duration = SYNC_EVERY.saturating_add(SYNC_WAIT_MAX);
 
 /// Opération de fichier demandée par l'écrivain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,6 +514,11 @@ pub struct AofWriter {
     /// Offset du flux écrit (cache de pages) / couvert par le dernier fsync réussi.
     pub written: u64,
     pub durable: u64,
+    /// Fin du flux à un instant donné, pas encore durable : son âge majore celui de toute
+    /// écriture en retard ([`Self::late`]). Reposé quand le durable l'atteint.
+    behind: Option<(radixox_lib::sys::Instant, u64)>,
+    /// [`Self::late`] déjà signalé pour ce `behind`.
+    late_logged: bool,
     write_err: Option<String>,
     /// fsync en échec, et l'offset écrit à ce moment : ce que le noyau a pu perdre est
     /// avant. Seule une base coupée à cet offset ou après l'efface.
@@ -575,6 +587,8 @@ impl AofWriter {
             syncing: None,
             written: res.cursor.offset,
             durable: res.cursor.offset,
+            behind: None,
+            late_logged: false,
             write_err: None,
             fsync_err: None,
             retry_at: None,
@@ -758,6 +772,7 @@ impl AofWriter {
     /// fermés du flux, jamais au-delà d'une frontière de rotation), fsync
     /// `everysec`. À rappeler tant qu'elle rend quelque chose.
     pub fn next_op(&mut self, stream: &mut super::journal::Stream, now: radixox_lib::sys::Instant) -> Option<AofOp> {
+        self.note_behind(stream.cursor().offset, now);
         if core::mem::take(&mut self.link_next) {
             // Couvre l'écriture liée, rendue juste avant.
             self.syncing = Some(self.written + (self.writing.len() - self.done) as u64);
@@ -918,6 +933,25 @@ impl AofWriter {
     /// Fin du délai d'attente après une erreur.
     pub fn retry_due(&self, now: radixox_lib::sys::Instant) -> bool {
         self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    fn note_behind(&mut self, end: u64, now: radixox_lib::sys::Instant) {
+        if self.behind.is_none_or(|(_, upto)| self.durable >= upto) {
+            self.behind = (self.durable < end).then_some((now, end));
+            self.late_logged = false;
+        } else if self.late(now) && !core::mem::replace(&mut self.late_logged, true) {
+            rx_eprintln!("[aof] disque trop lent : rien de fsyncé depuis {LOSS_MAX:?}, les écritures attendent");
+        }
+    }
+
+    /// Une écriture acceptée attend le disque depuis plus de [`LOSS_MAX`], quelle que soit
+    /// l'opération qui traîne (écriture, fsync, rotation) : les suivantes attendent. Jamais en
+    /// erreur (elles sont refusées, §7.7), en `always` (réponses déjà retenues) ni en `no`
+    /// (aucune promesse).
+    pub fn late(&self, now: radixox_lib::sys::Instant) -> bool {
+        matches!(self.fsync, Fsync::EverySec | Fsync::Continuous)
+            && self.error().is_none()
+            && self.behind.is_some_and(|(t, upto)| self.durable < upto && now.saturating_duration_since(t) >= LOSS_MAX)
     }
 
     /// Timer d'une seconde : un fsync `everysec` est dû.
