@@ -3408,6 +3408,10 @@ fn pending_bytes(core: &Core, slot: Slot) -> Vec<u8> {
 #[path = "tests/journal_audit.rs"]
 mod journal_audit;
 
+/// Réplica en retard, promotion.
+#[path = "tests/failover.rs"]
+mod failover;
+
 // ── Audit de la boucle (2026-12-24) ─────────────────────────────────────────
 
 /// Commande RESP.

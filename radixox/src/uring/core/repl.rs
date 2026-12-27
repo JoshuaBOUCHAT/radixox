@@ -109,6 +109,10 @@ pub(in super::super) struct Link {
     /// Dernier bloc acquitté, offset du flux après lui.
     acked_seq: u64,
     acked_offset: u64,
+    /// En ligne, mais avec encore le retard d'une synchronisation (blocs écrits pendant le
+    /// dump, ou repris du backlog) : sa limite reste `repl_max_lag` jusqu'à ce qu'il soit
+    /// passé une fois sous `repl_online_lag`.
+    catching_up: bool,
     /// Raison de la prochaine coupure (posée avant `drain`).
     why: Option<String>,
     /// Dernière erreur journalisée : un essai qui échoue pareil toutes les
@@ -131,6 +135,7 @@ impl Link {
             next_seq: 0,
             acked_seq: 0,
             acked_offset: 0,
+            catching_up: false,
             why: None,
             last_err: None,
         }
@@ -562,6 +567,7 @@ impl Core {
             n += 1;
         }
         l.state = State::Online;
+        l.catching_up = true;
         if l.last_err.take().is_some() || n > 0 || s > 0 {
             rx_eprintln!("[repl] {}:{} : en ligne, reprise après le bloc {s} ({n} blocs du backlog)", l.host, l.port);
         } else {
@@ -668,10 +674,15 @@ impl Core {
                 }
             }
         }
-        for (i, l) in src.links.iter().enumerate() {
+        for (i, l) in src.links.iter_mut().enumerate() {
             if let Some((slot, _)) = l.slot {
-                let limit = if matches!(l.state, State::Online) { online_lag } else { max_lag };
-                if l.lag_bytes(&outs[slot as usize]) > limit {
+                let lag = l.lag_bytes(&outs[slot as usize]);
+                // `base` : la cible n'a pas fini de charger son dump, elle ne lit pas.
+                if l.base.is_none() && lag <= online_lag {
+                    l.catching_up = false;
+                }
+                let limit = if matches!(l.state, State::Online) && !l.catching_up { online_lag } else { max_lag };
+                if lag > limit {
                     slow.push((i, limit));
                 }
             }
@@ -722,6 +733,7 @@ impl Core {
                 }
                 l.queue_bytes = 0;
                 l.state = State::Online;
+                l.catching_up = true;
                 l.last_err = None;
                 rx_eprintln!("[repl] {}:{} : dump envoyé, en ligne à partir du bloc {}", l.host, l.port, base + 1);
             }
@@ -869,6 +881,9 @@ impl Core {
                     return Err(refuse(format!("ERR already following {}", hex(&up.replid))));
                 }
                 self.upstream = Some(Upstream { slot, epoch, replid: id });
+                // Dump d'une connexion précédente, coupé en route : la source recommence, ou
+                // reprend dans son backlog (un dump resté ouvert refuserait ses blocs).
+                self.drop_loading();
                 let seq = match &self.follow {
                     Some(f) if f.replid == id => f.cur.seq as i64,
                     _ => -1,
@@ -1028,6 +1043,13 @@ impl Core {
         }
     }
 
+    /// Abandonne le dump en cours de réception.
+    fn drop_loading(&mut self) {
+        if let Some(l) = self.loading.take() {
+            let _ = rustix::fs::unlink(&l.path);
+        }
+    }
+
     /// Vide l'arbre d'une traite.
     fn flush_tree(&mut self) {
         let mut job = FlushJob::start(&mut self.art);
@@ -1051,9 +1073,7 @@ impl Core {
             w.end_follow(f.cur.offset);
         }
         self.aof_pump();
-        if let Some(l) = self.loading.take() {
-            let _ = rustix::fs::unlink(&l.path);
-        }
+        self.drop_loading();
         if let Some(up) = self.upstream_live() {
             self.drain(up.slot);
         }

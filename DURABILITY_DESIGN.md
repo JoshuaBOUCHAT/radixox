@@ -1215,8 +1215,11 @@ pas de retour en arrière sur le même AOF.
 - **Les blocs partent en même temps**, sur la même connexion ; le réplica les met dans un fichier,
   lit le réseau entre deux morceaux du dump (1 Mio), puis rejoue. Le master ne garde presque rien.
   Avec l'AOF, le dump devient la base et ce fichier son segment : rien n'est écrit deux fois.
-- **À reproduire d'abord** (lu dans le code) : dès le dump parti, le lien est « en ligne » et son
-  plafond tombe de 256 à 6 Mio alors que le réplica charge encore ; il serait coupé en boucle.
+- **Coupure en boucle : reproduite et corrigée le 2026-12-27.** Dès le dump parti, le lien était
+  « en ligne » et son plafond tombait de 256 à 6 Mio alors que le réplica chargeait encore. Pareil
+  après une reprise partielle de plus de 6 Mio. Maintenant `RADIXOX_REPL_ONLINE_LAG_MB` ne vaut
+  qu'une fois le réplica rattrapé (`Link::catching_up`). Corrigé avec : un dump coupé en route
+  faisait refuser les blocs de la reprise partielle suivante. Tests : `uring/tests/failover.rs`.
 
 ### 17.5 `FLSYNC <commande>` : garantie par commande
 
