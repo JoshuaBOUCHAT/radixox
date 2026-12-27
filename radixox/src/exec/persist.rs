@@ -51,7 +51,12 @@ pub struct Target {
 impl Target {
     /// `RADIXOX_DIR/dump.rxd`, sans flux.
     pub fn dump() -> Self {
-        Self { dir: save_dir(), tmp: TMP_NAME.into(), name: FILE_NAME.into(), pos: Default::default() }
+        Self {
+            dir: save_dir(),
+            tmp: TMP_NAME.into(),
+            name: FILE_NAME.into(),
+            pos: Default::default(),
+        }
     }
 }
 
@@ -70,14 +75,20 @@ pub fn load_at_startup(art: &mut OxidArt) -> Result<()> {
     let size = fs::len(&file).unwrap_or(0);
     art.tick();
     // Lecture par fragments (fenêtre de 1 MB), crc vérifié en fin de flux.
-    let stats = art.load_file(FdSource(file)).map_err(|e| load_error(e, &path))?;
+    let stats = art
+        .load_file(FdSource(file))
+        .map_err(|e| load_error(e, &path))?;
     radixox_lib::rx_println!(
         "[load] {path} : {} clés ({} expirées sautées), {:.1} MB en {:?}{}",
         stats.keys,
         stats.expired,
         size as f64 / 1e6,
         start.elapsed(),
-        if stats.digest_checked { ", condensé vérifié" } else { "" }
+        if stats.digest_checked {
+            ", condensé vérifié"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
@@ -91,7 +102,6 @@ pub fn load_error(e: oxidart::LoadError, path: &str) -> Error {
     };
     Error::new(os, format!("{path}: {e}"))
 }
-
 
 /// Taille des écritures de `SAVE` : le DFS remplit un buffer, `write`
 /// le copie dans le cache du noyau, qui écrit sur disque en parallèle.
@@ -132,33 +142,34 @@ pub fn save_sync_to(art: &mut OxidArt, level: Option<i32>, to: &Target) -> Resul
         let mut crc = crc32fast::Hasher::new();
         let (mut raw, mut written) = (0u64, 0u64);
         // `digest` : à la dernière écriture, le condensé du pied.
-        let mut flush = |buf: &mut Vec<u8>, digest: Option<u32>, file: &mut OwnedFd| -> Result<()> {
-            crc.update(buf);
-            raw += buf.len() as u64;
-            let last = digest.is_some();
-            if let Some(digest) = digest {
-                let foot = format::footer(crc.clone().finalize(), digest);
-                buf.extend_from_slice(&foot);
-                raw += foot.len() as u64;
-            }
-            match &mut z {
-                None => {
-                    fs::write_all(&*file, buf)?;
-                    written += buf.len() as u64;
+        let mut flush =
+            |buf: &mut Vec<u8>, digest: Option<u32>, file: &mut OwnedFd| -> Result<()> {
+                crc.update(buf);
+                raw += buf.len() as u64;
+                let last = digest.is_some();
+                if let Some(digest) = digest {
+                    let foot = format::footer(crc.clone().finalize(), digest);
+                    buf.extend_from_slice(&foot);
+                    raw += foot.len() as u64;
                 }
-                Some(z) => {
-                    z.compress(buf, &mut packed, Duration::MAX);
-                    if last {
-                        while !z.finish(&mut packed, Duration::MAX) {}
+                match &mut z {
+                    None => {
+                        fs::write_all(&*file, buf)?;
+                        written += buf.len() as u64;
                     }
-                    fs::write_all(&*file, &packed)?;
-                    written += packed.len() as u64;
-                    packed.clear();
+                    Some(z) => {
+                        z.compress(buf, &mut packed, Duration::MAX);
+                        if last {
+                            while !z.finish(&mut packed, Duration::MAX) {}
+                        }
+                        fs::write_all(&*file, &packed)?;
+                        written += packed.len() as u64;
+                        packed.clear();
+                    }
                 }
-            }
-            buf.clear();
-            Ok(())
-        };
+                buf.clear();
+                Ok(())
+            };
         let mut cur = art.save_start_at(&mut buf, &to.pos);
         let walk_start = Instant::now();
         let mut walk = Duration::ZERO;
@@ -182,7 +193,12 @@ pub fn save_sync_to(art: &mut OxidArt, level: Option<i32>, to: &Target) -> Resul
         drop(file);
         rustix::fs::rename(&tmp, &fs::join(dir, &to.name))?;
         fs::sync_dir(dir)?;
-        Ok(SyncStats { raw, written, walk, total: start.elapsed() })
+        Ok(SyncStats {
+            raw,
+            written,
+            walk,
+            total: start.elapsed(),
+        })
     })();
     if res.is_err() {
         if art.is_saving() {
@@ -201,4 +217,3 @@ pub fn sync_level() -> Option<i32> {
         Some(l) => Some(l.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level())),
     }
 }
-
