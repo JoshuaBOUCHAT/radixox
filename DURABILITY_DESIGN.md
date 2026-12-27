@@ -763,7 +763,7 @@ Côté **cible** (réservées à la réplication ; refusées hors connexion auth
 
 | Commande | Réponse | Effet |
 |---|---|---|
-| `RXHELLO <replid> <époque> <horloge> [<ancien replid> <seq>]` | `:<seq>` si la cible suit cette histoire ou son début (dernier `seq` appliqué), sinon `:-1` | la connexion devient la source ; adopte la nouvelle histoire (§17.3) |
+| `RXHELLO <replid> <époque> <horloge> <maxmemory> [<ancien replid> <seq>]` | `:<seq>` si la cible suit cette histoire ou son début (dernier `seq` appliqué), sinon `:-1` | la connexion devient la source ; adopte la nouvelle histoire (§17.3) |
 | `RXLOAD BEGIN <seq> <offset>` | `+OK` | une synchronisation commence, coupée après ce bloc ; jette la précédente si elle n'était pas finie |
 | `RXLOAD DATA <morceau>` | `+OK` | morceau du dump, gardé dans un fichier ; des `RXBLOCK` peuvent venir entre deux |
 | `RXLOAD END <taille>` | `+OK` ou erreur, **à la fin du chargement** | vide la base, charge le dump (CRC et condensé vérifiés), rejoue les blocs reçus, adopte `replid`/`seq`/`offset`, entre en mode suivi |
@@ -1159,7 +1159,7 @@ Configuration, commandes supportées).
 
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
-Codé : §17.1 à §17.4. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
+Codé : §17.1 à §17.4, et §17.6 sauf le réplica plein quand même. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
 lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Valeurs marquées « à mesurer » :
 points de départ.
 
@@ -1193,7 +1193,7 @@ pas de retour en arrière sur le même AOF.
   (`Core::prev`) : réplica de cette histoire à un `seq` inférieur ou égal, et blocs manquants encore
   dans le backlog → **patch** ; en avance, autre histoire, ou trop en retard → **rechargement
   complet**. Ses liens sont coupés à la promotion et reviennent par la poignée de main.
-- **Poignée de main** : `RXHELLO <replid> <époque> <horloge ms> [<ancien replid> <seq>]`. Le réplica
+- **Poignée de main** : `RXHELLO <replid> <époque> <horloge ms> <maxmemory> [<ancien replid> <seq>]`. Le réplica
   adopte la nouvelle histoire dans sa réponse, avant tout bloc ; avec l'AOF, les blocs suivants
   attendent le manifeste (`AofWriter::set_follow`). Ses propres cibles sont coupées et l'adoptent à
   leur tour : il leur redit l'histoire précédente (`Follow::prev`).
@@ -1274,13 +1274,25 @@ pas de retour en arrière sur le même AOF.
 Constat (lu dans le code) : un réplica plein évince de son côté sans le dire, ou dépasse sa limite
 en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il diverge en silence.
 
-- **Seul le master évince.** Un réplica n'évince jamais, ne refuse jamais.
-- **Marge selon le rôle, conteneurs identiques** : un master qui a des réplicas garde une marge
-  (5 %, à mesurer), un réplica utilise toute sa limite, un serveur seul n'en perd rien.
+- **Seul le master évince : fait le 2026-12-27.** Un réplica n'évince jamais, ne refuse jamais ; une
+  passe d'éviction en cours quand il le devient s'arrête.
+- **Marge selon le rôle, conteneurs identiques : fait** : un master qui a des réplicas garde une marge
+  de 5 % **au total** (`Core::replica_margin`), backlog et retard toléré compris (réservés chez lui
+  seul) ; un réplica utilise toute sa limite, un serveur seul n'en perd rien.
+  - Mesuré avec 5 % en plus de ces réserves (`allkeys-random`, chaînes, écritures en flot) : même
+    condensé, 0 `-OOM`, et le réplica prend moins que le master : pic anonyme 29 / 35 Mio à
+    64 Mio, 182 / 198 à 256, 822 / 887 à 1 Gio. D'où « au total » ; remesuré ainsi : 43 / 57,
+    197 / 212, 888 / 932.
+  - Backlog non réglé : au plus 1/16 de `maxmemory` avec des réplicas (64 Mio dès 1 Gio). Avant, ses
+    64 Mio mangeaient toute une limite de 64 Mio : `-OOM` à la première écriture.
 - Réplica plein quand même : il cesse d'appliquer, compacte, et garde les blocs sur disque.
   Toujours plein : hors service (ni `FLSYNC`, ni promotion), avec une alerte.
-- Une commande en échec à l'application → resynchronisation.
-- Réplica à `maxmemory` plus petit que celui du master : refusé, sauf option.
+- **Fait** : une commande en échec à l'application → resynchronisation (aussi dans les blocs reçus avec
+  un dump). À la relecture d'un AOF au démarrage : signalée dans le journal du serveur, pas bloquante.
+- **Fait** : réplica à `maxmemory` plus petit que celui du master : refusé à la poignée de main, sauf
+  `RADIXOX_REPL_ALLOW_SMALLER=yes`. Un `CONFIG SET maxmemory` ne vaut qu'à la connexion suivante.
+- Tests : `uring/tests/failover.rs`, « `maxmemory` et réplicas » ; `tests/replication.rs`,
+  `only_the_primary_evicts`.
 
 ### 17.7 Commandes sous `maxmemory` (bugs 31 à 34)
 
@@ -1294,6 +1306,11 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 Un écart permanent, même de 1 %, remplit n'importe quel tampon : seul le frein le règle, et il ne
 coûte alors que ce 1 %. Frein **actif par défaut**, option pour le couper (lâcher les réplicas,
 comme Redis). Redis ne freine pas ; `min-replicas-to-write` y refuse les écritures, coupé par défaut.
+
+Reproduit le 2026-12-27 : 800 k `SET`/s (50–800 o, pipeline 16) sous `maxmemory 1gb`. Le réplica
+prend plus de 6 Mio de retard, est coupé, sort du backlog, repart d'un dump ; pendant cette
+synchronisation, la sortie du lien (jusqu'à `RADIXOX_REPL_MAX_LAG_MB`, 256 Mio) n'est dans aucun
+budget : une infraction de 56 Mio relevée une fois (`maxmemory_cap_violations`).
 
 1. Une pointe va sur le disque du réplica (fichier de 17.4), pas dans la RAM du master.
 2. Si **tous** les réplicas vivants prennent trop de retard, les écritures du master attendent

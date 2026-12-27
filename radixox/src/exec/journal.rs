@@ -699,6 +699,9 @@ impl Stream {
 
 // ── Rejeu (§9) ──────────────────────────────────────────────────────────────
 
+/// Octets d'une commande en échec montrés dans le journal du serveur.
+const REFUSED_SHOWN: usize = 200;
+
 /// Charge illisible ou commande qui n'a rien à faire dans un flux.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadPayload(pub String);
@@ -709,7 +712,11 @@ pub struct BadPayload(pub String);
 /// mémoire des FLUSHDB / UNLINK est rendue tout de suite.
 pub fn apply(art: &mut OxidArt, payload: &[u8]) -> Result<(), BadPayload> {
     let mut pending = Vec::new();
-    let res = apply_into(art, payload, &mut pending);
+    let mut refused = None;
+    let res = apply_into(art, payload, &mut pending, &mut refused);
+    if let Some(why) = refused {
+        radixox_lib::rx_eprintln!("[aof] relecture : commande en échec, ignorée : {why}");
+    }
     for mut job in pending {
         while job.step(art, usize::MAX) == Step::More {}
     }
@@ -720,7 +727,10 @@ pub fn apply(art: &mut OxidArt, payload: &[u8]) -> Result<(), BadPayload> {
 /// suite (save en cours : les sous-arbres détachés restent dans la vue T0)
 /// est rendue dans `pending`, à faire en fond (réplica). Les clés, elles,
 /// disparaissent tout de suite : l'état ne dépend pas de la libération.
-pub fn apply_into(art: &mut OxidArt, payload: &[u8], pending: &mut Vec<FlushJob>) -> Result<(), BadPayload> {
+///
+/// Une commande du flux a réussi chez son auteur : la première qui échoue ici (état différent)
+/// est décrite dans `refused`, les suivantes sont appliquées quand même.
+pub fn apply_into(art: &mut OxidArt, payload: &[u8], pending: &mut Vec<FlushJob>, refused: &mut Option<String>) -> Result<(), BadPayload> {
     let mut client = Client::new();
     client.authed = true;
     let mut out = Vec::new();
@@ -746,7 +756,15 @@ pub fn apply_into(art: &mut OxidArt, payload: &[u8], pending: &mut Vec<FlushJob>
         }
         out.clear();
         match execute_into(cmd, art, &mut client, &mut out) {
-            Executed::Done => {}
+            Executed::Done => {
+                if out.first() == Some(&b'-') && refused.is_none() {
+                    *refused = Some(format!(
+                        "{} : {}",
+                        payload[pos - n..pos.min(pos - n + REFUSED_SHOWN)].escape_ascii(),
+                        out.trim_ascii_end().escape_ascii()
+                    ));
+                }
+            }
             Executed::Runtime(Cmd::Unlink(keys)) => {
                 let mut job = FlushJob::from(UnlinkJob::start(art, &keys));
                 if job.step(art, usize::MAX) == Step::More {

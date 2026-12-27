@@ -149,6 +149,8 @@ pub struct RxHello<'a> {
     pub epoch: u64,
     /// Son horloge (ms) : ses prochains blocs ne seront pas datés d'avant.
     pub now: u64,
+    /// Sa limite `maxmemory` (0 : aucune) ; `None` : pas annoncée.
+    pub maxmemory: Option<u64>,
     /// L'histoire dont elle est la suite, commune jusqu'à ce `seq` compris.
     pub prev: Option<(&'a [u8], u64)>,
 }
@@ -1976,16 +1978,16 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
             _ => return Err(CmdError::Arity),
         },
         b"rxhello" => {
-            let (epoch, now) = match *args {
-                [_] => (0, 0),
-                [_, epoch, now] | [_, epoch, now, _, _] => (uint(epoch)?, uint(now)?),
+            let (epoch, now, maxmemory) = match *args {
+                [_] => (0, 0, None),
+                [_, epoch, now, max] | [_, epoch, now, max, _, _] => (uint(epoch)?, uint(now)?, Some(uint(max)?)),
                 _ => return Err(CmdError::Arity),
             };
             let prev = match *args {
-                [_, _, _, id, seq] => Some((id, uint(seq)?)),
+                [_, _, _, _, id, seq] => Some((id, uint(seq)?)),
                 _ => None,
             };
-            Cmd::RxHello(RxHello { replid: args[0], epoch, now, prev })
+            Cmd::RxHello(RxHello { replid: args[0], epoch, now, maxmemory, prev })
         }
         b"rxload" => match *args {
             [sub, seq, offset] if sub.eq_ignore_ascii_case(b"begin") => {

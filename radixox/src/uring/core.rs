@@ -171,6 +171,9 @@ pub struct Config {
     /// trois tampons de 2 Mio, MEMORY_ARCH.md §10.5), plus le plus gros bloc poussé (une
     /// seule grosse écriture ne déconnecte personne).
     pub repl_online_lag: u64,
+    /// Suivre une source dont `maxmemory` est plus grand que le nôtre
+    /// (`RADIXOX_REPL_ALLOW_SMALLER`).
+    pub repl_allow_smaller: bool,
     /// Dossier de `dump.rxd` et du dump reçu par un réplica (`None` :
     /// `RADIXOX_DIR`, lu à chaque save).
     pub dir: Option<String>,
@@ -278,6 +281,7 @@ impl Default for Config {
             repl_backlog: 64 << 20,
             repl_backlog_auto: true,
             repl_max_lag: 256 << 20,
+            repl_allow_smaller: false,
             repl_online_lag: 6 << 20,
             dir: None,
         }
@@ -738,7 +742,7 @@ enum After {
     Replicate { host: String, port: u16, auth: Option<Vec<u8>> },
     ReplicateStop { host: String, port: u16 },
     ReplicaOfNoOne,
-    RxHello { replid: Vec<u8>, epoch: u64, now: u64, prev: Option<(Vec<u8>, u64)> },
+    RxHello { replid: Vec<u8>, epoch: u64, now: u64, maxmemory: Option<u64>, prev: Option<(Vec<u8>, u64)> },
     RxLoadBegin { seq: u64, offset: u64 },
     RxLoadData(Vec<u8>),
     RxLoadEnd(u64),
@@ -2729,8 +2733,23 @@ impl Core {
         let system_used = self.system_used().min(system);
         Some(
             (self.cfg.maxmemory + io_used.min(io_budget) + system_used)
-                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + save_mem + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes() + self.recycle_credit()),
+                .saturating_sub(io_budget.min(self.cfg.maxmemory) + reserve + save_mem + system + conns + STRICT_GRAIN + radixox_lib::pool::reserve_bytes() + self.recycle_credit() + self.replica_margin()),
         )
+    }
+
+    /// Marge d'un serveur qui a des réplicas : eux n'évincent ni ne refusent rien, et la même
+    /// base n'y prend pas exactement la même place (DURABILITY_DESIGN.md §17.6). Le backlog et
+    /// le retard toléré, réservés ici et pas chez eux, en font partie.
+    fn replica_margin(&self) -> u64 {
+        match &self.src {
+            Some(src) if self.has_replicas() => (self.cfg.maxmemory / REPLICA_MARGIN_DIV).saturating_sub(self.repl_budget(src)),
+            _ => 0,
+        }
+    }
+
+    /// Backlog, et retard toléré de chaque réplica branché.
+    fn repl_budget(&self, src: &repl::Source) -> u64 {
+        self.backlog_max(src) + src.links.len() as u64 * self.cfg.repl_online_lag
     }
 
     /// Crédit de la table de réemploi à l'admission (MEMORY_ARCH.md §10.8), retiré de la
@@ -2796,9 +2815,7 @@ impl Core {
     /// pic de RSS 52,6 Mo pour `maxmemory 48mb`.
     fn system_budget(&self) -> u64 {
         let aof = if self.aof.is_some() { 2 * self.cfg.aof_max_pending } else { 0 };
-        let repl = self.src.as_ref().map_or(0, |src| {
-            self.backlog_max(src) + src.links.len() as u64 * self.cfg.repl_online_lag
-        });
+        let repl = self.src.as_ref().map_or(0, |src| self.repl_budget(src));
         aof + repl
     }
 
@@ -2849,7 +2866,8 @@ impl Core {
     fn maxmem_step(&mut self) {
         use crate::exec::maxmem::Policy;
         let Some(limit) = self.oom_limit() else { return };
-        if self.cfg.maxmemory_policy == Policy::NoEviction || self.art.is_loading() {
+        // Un réplica n'évince pas : les `DEL` de sa source lui disent quoi retirer.
+        if self.cfg.maxmemory_policy == Policy::NoEviction || self.follow.is_some() || self.art.is_loading() {
             return;
         }
         let mut target = limit - limit / MAXMEM_TARGET_DIV;
@@ -2865,8 +2883,7 @@ impl Core {
                 return;
             }
         }
-        let journal = self.journal.as_mut().filter(|_| self.follow.is_none());
-        let st = evict_round(&mut self.art, journal, self.cfg.maxmemory_policy, MAXMEM_SCAN, MAXMEM_KEYS);
+        let st = evict_round(&mut self.art, self.journal.as_mut(), self.cfg.maxmemory_policy, MAXMEM_SCAN, MAXMEM_KEYS);
         self.evicted_keys += st.evicted as u64;
         let progress = st.evicted > 0 || !st.lap_done;
         if progress && self.live_estimate() > target && !self.maxmem_armed {
@@ -2881,6 +2898,7 @@ impl Core {
     pub(super) fn block_evict_on(&self) -> bool {
         self.gc.block_evict
             && self.gc.enabled
+            && self.follow.is_none()
             && !self.gc.evict_fruitless
             && self.cfg.maxmemory > 0
             && self.cfg.maxmemory_policy != crate::exec::maxmem::Policy::NoEviction
@@ -4238,11 +4256,20 @@ impl Core {
         if self.art.is_loading() {
             return false;
         }
+        // Devenu réplica pendant une passe d'éviction : elle s'arrête là.
+        if self.follow.is_some() && self.gc.pass.as_ref().is_some_and(|p| p.is_evict()) {
+            self.gc.pass = None;
+            self.gc.evict_marked = 0;
+            self.gc.evict_pass_keys = 0;
+            self.gc.started = None;
+            pool::gc_end_pass(Instant::now());
+            return true;
+        }
         let Some(pass) = self.gc.pass.as_mut() else { return false };
         let t0 = Instant::now();
         let done = if pass.is_evict() {
             let now = self.art.now;
-            let mut journal = self.journal.as_mut().filter(|_| self.follow.is_none());
+            let mut journal = self.journal.as_mut();
             let mut del = Vec::new();
             let mut on_key = |k: &[u8]| {
                 if let Some(j) = journal.as_deref_mut() {
@@ -4921,7 +4948,7 @@ pub(super) fn gc_debug_audit(art: &mut OxidArt, outs: &Slots<ConnOut>) {
 /// traite (parquage + jobs : étape 4) ; Pub/Sub et saves : étapes 4–5.
 /// Une tranche d'éviction `maxmemory` selon `policy` ; chaque clé évincée part dans le
 /// journal comme un `DEL` (l'éviction n'est pas déterministe : l'AOF et les réplicas
-/// doivent la voir). `journal` : `None` sur un réplica (son flux est celui du maître).
+/// doivent la voir) ; jamais sur un réplica.
 fn evict_round(
     art: &mut OxidArt,
     mut journal: Option<&mut journal::Stream>,
@@ -4974,6 +5001,10 @@ const IO_BUDGET_MAX_DIV: u64 = 8;
 
 /// Cible de l'éviction de fond : limite des données moins `1 / MAXMEM_TARGET_DIV` (2 %).
 pub(super) const MAXMEM_TARGET_DIV: u64 = 50;
+
+/// Marge d'un serveur qui a des réplicas : `maxmemory / REPLICA_MARGIN_DIV` (5 %), backlog
+/// et retard toléré compris.
+const REPLICA_MARGIN_DIV: u64 = 20;
 
 /// Plus gros grain qu'une écriture admise peut charger d'un coup au registre : une tranche
 /// du slab des nœuds (2 Mio) ; le pool compte par blocs de 64 Kio sous `maxmemory`.
@@ -5074,6 +5105,7 @@ fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
             replid: h.replid.to_vec(),
             epoch: h.epoch,
             now: h.now,
+            maxmemory: h.maxmemory,
             prev: h.prev.map(|(id, seq)| (id.to_vec(), seq)),
         },
         Cmd::RxLoad(radixox_lib::cmd::RxLoad::Begin { seq, offset }) => After::RxLoadBegin { seq, offset },

@@ -1286,6 +1286,7 @@ pub fn main() -> Result<()> {
     if let Some(mb) = env("RADIXOX_REPL_MAX_LAG_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.repl_max_lag = mb.max(1) << 20;
     }
+    cfg.repl_allow_smaller = env("RADIXOX_REPL_ALLOW_SMALLER").is_some_and(|v| v.trim() == "yes");
     if let Some(mb) = env("RADIXOX_REPL_ONLINE_LAG_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.repl_online_lag = mb.max(1) << 20;
     }

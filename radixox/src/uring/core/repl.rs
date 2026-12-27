@@ -59,7 +59,10 @@ const LOAD_SLICE: u64 = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 pub(super) const LOADING: &str = "LOADING RadixOx is loading the dataset of its primary";
 /// Époque de la réplication (dans `RADIXOX_DIR`), absente tant qu'elle vaut 0.
 const EPOCH_FILE: &str = "repl-epoch";
-/// Sans réplica à servir, le backlog prend au plus cette part de `maxmemory`.
+/// Backlog non réglé, au plus cette part de `maxmemory` : avec des réplicas (64 Mio entiers
+/// dès 1 Gio)…
+const BACKLOG_SHARE: u64 = 16;
+/// … et sans personne à servir.
 const IDLE_BACKLOG_SHARE: u64 = 64;
 
 // ── Histoires et époques (§17.3) ────────────────────────────────────────────
@@ -331,6 +334,11 @@ pub(in super::super) struct ReplError {
     pub close: bool,
 }
 
+/// La limite `ours` est plus petite que `theirs` (0 : sans limite).
+fn smaller(ours: u64, theirs: u64) -> bool {
+    ours != 0 && (theirs == 0 || ours < theirs)
+}
+
 fn refuse(text: impl Into<String>) -> ReplError {
     ReplError { text: text.into(), close: false }
 }
@@ -515,6 +523,7 @@ impl Core {
         let (replid, prev) = self.follow.as_ref().map_or((self.replid, self.prev), |f| (f.replid, f.prev));
         let clock = self.journal.as_ref().map_or(0, |j| j.cursor().now).max(self.art.now);
         let epoch = self.epoch.n;
+        let maxmemory = self.cfg.maxmemory;
         let Core { src, outs, dirty, .. } = self;
         let l = &mut src.as_mut().unwrap().links[i];
         let o = &mut outs[s];
@@ -523,8 +532,9 @@ impl Core {
             l.expect.push_back(Expect::Auth);
         }
         let (id, epoch, clock) = (hex(&replid), epoch.to_string(), clock.to_string());
+        let max = maxmemory.to_string();
         let prev = prev.map(|p| (hex(&p.replid), p.seq.to_string()));
-        let mut args: Vec<&[u8]> = vec![b"RXHELLO", id.as_bytes(), epoch.as_bytes(), clock.as_bytes()];
+        let mut args: Vec<&[u8]> = vec![b"RXHELLO", id.as_bytes(), epoch.as_bytes(), clock.as_bytes(), max.as_bytes()];
         if let Some((id, seq)) = &prev {
             args.extend([id.as_bytes(), seq.as_bytes()]);
         }
@@ -773,11 +783,14 @@ impl Core {
         self.repl_start_sync();
     }
 
-    /// Taille du backlog : `repl_backlog`, moins sous `maxmemory` pour un serveur qui n'a
-    /// personne à servir (il ne sert qu'après une promotion).
+    /// Taille du backlog : `repl_backlog`, ou une part de `maxmemory` s'il n'est pas
+    /// réglé, plus petite sans personne à servir (il ne sert qu'après une promotion).
     pub(super) fn backlog_max(&self, src: &Source) -> u64 {
-        let idle = src.links.is_empty() && self.cfg.repl_backlog_auto && self.cfg.maxmemory > 0;
-        if idle { self.cfg.repl_backlog.min(self.cfg.maxmemory / IDLE_BACKLOG_SHARE) } else { self.cfg.repl_backlog }
+        if !self.cfg.repl_backlog_auto || self.cfg.maxmemory == 0 {
+            return self.cfg.repl_backlog;
+        }
+        let share = if src.links.is_empty() { IDLE_BACKLOG_SHARE } else { BACKLOG_SHARE };
+        self.cfg.repl_backlog.min(self.cfg.maxmemory / share)
     }
 
     /// Fin de tour : les blocs fermés vont au backlog et aux cibles (en synchronisation :
@@ -1038,7 +1051,7 @@ impl Core {
                 self.promote();
                 reply(self, resp_ok());
             }
-            After::RxHello { replid, epoch, now, prev } => {
+            After::RxHello { replid, epoch, now, maxmemory, prev } => {
                 // Le dump est reçu en entier : le chargement va au bout, même si la source est
                 // partie, puis la suivante reprend de là.
                 if self.sync_loading() {
@@ -1059,6 +1072,17 @@ impl Core {
                 if epoch == self.epoch.n && self.epoch.primary {
                     return Err(refuse(format!(
                         "ERR this server was promoted: it is the primary of epoch {epoch}, only a later one can take it over"
+                    )));
+                }
+                // Plus petit que la source, il ne pourrait pas tout tenir (§17.6).
+                if let Some(theirs) = maxmemory
+                    && smaller(self.cfg.maxmemory, theirs)
+                    && !self.cfg.repl_allow_smaller
+                {
+                    return Err(refuse(format!(
+                        "ERR maxmemory of this server ({}) is below the source's ({theirs}, 0 = no limit); \
+                         raise it, or set RADIXOX_REPL_ALLOW_SMALLER=yes",
+                        self.cfg.maxmemory
                     )));
                 }
                 if let Some(up) = self.upstream_live()
@@ -1133,7 +1157,9 @@ impl Core {
                 // Jamais en arrière d'un RXTICK (≤ au `now` des blocs suivants).
                 self.art.set_now(blk.now.max(self.art.now));
                 let mut pending = Vec::new();
-                let res = journal::apply_into(&mut self.art, payload, &mut pending);
+                let mut refused = None;
+                let res = journal::apply_into(&mut self.art, payload, &mut pending, &mut refused);
+                let res = res.and(refused.map_or(Ok(()), |why| Err(journal::BadPayload(why))));
                 self.jobs.extend(pending);
                 if let Err(e) = res {
                     // L'état n'est plus celui de la source : la prochaine
@@ -1206,6 +1232,11 @@ impl Core {
     /// ne sont ni lisibles, ni à sauver.
     pub fn sync_loading(&self) -> bool {
         self.loading.as_ref().is_some_and(|l| !matches!(l.stage, Stage::Receiving))
+    }
+
+    /// Ce serveur pousse vers des réplicas et n'en est pas un.
+    pub(super) fn has_replicas(&self) -> bool {
+        self.follow.is_none() && self.src.as_ref().is_some_and(|s| !s.links.is_empty())
     }
 
     /// `RXLOAD END` : la base est vidée, le chargement commence. D'ici sa fin, ce serveur ne
@@ -1624,9 +1655,13 @@ fn replay_slice(
                 Ok((b, payload)) => {
                     art.set_now(b.now.max(art.now));
                     let mut pending = Vec::new();
-                    let res = journal::apply_into(art, payload, &mut pending);
+                    let mut refused = None;
+                    let res = journal::apply_into(art, payload, &mut pending, &mut refused);
                     jobs.extend(pending);
                     res.map_err(|e| format!("bloc {} : {}", b.seq, e.0))?;
+                    if let Some(why) = refused {
+                        return Err(format!("bloc {} : {why}", b.seq));
+                    }
                     pos += b.size() as usize;
                 }
                 Err(e) => break e,

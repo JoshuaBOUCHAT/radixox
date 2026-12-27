@@ -824,3 +824,57 @@ fn a_stalled_replica_does_not_hold_the_save() {
     net.assert_same("réplica lent");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── `maxmemory` et réplicas (§17.6) ─────────────────────────────────────────
+
+/// Une commande du flux qui échoue chez le réplica : son état n'est plus celui de la source, il
+/// repart d'un dump au lieu de diverger en silence. En ligne, puis dans les blocs reçus avec un
+/// dump.
+#[test]
+fn a_command_failing_on_the_replica_resyncs() {
+    let (mut net, dir) = cluster("mm-diverge", 2, small());
+    replicate(&mut net, 0, 1);
+    ask(&mut net, 0, "SADD s 1");
+    net.settle_all();
+    assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()));
+    // divergence fabriquée : une chaîne à la place de l'ensemble
+    let core = &mut net.n[1].core;
+    let mut client = crate::exec::client::Client::new();
+    client.authed = true;
+    for raw in [&b"DEL s\r\n"[..], b"SET s x\r\n"] {
+        let radixox_lib::cmd::Parse::Done(cmd, _) = radixox_lib::cmd::Cmd::parse(raw) else { panic!() };
+        crate::exec::execute_into(cmd, &mut core.art, &mut client, &mut Vec::new());
+    }
+    ask(&mut net, 0, "SADD s 2");
+    net.settle_all();
+    seconds(&mut net, 3);
+    assert_eq!(syncs(&mut net, 0), ("2".into(), "0".into()), "un autre dump");
+    assert_eq!(ask(&mut net, 1, "SCARD s"), ":2\r\n");
+    net.assert_same("resynchronisé");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Réplica à `maxmemory` plus petit que celui de la source (0 : sans limite) : refusé, sauf
+/// option ; la source dit pourquoi dans `INFO`.
+#[test]
+fn a_smaller_replica_is_refused() {
+    const GIB: u64 = 1 << 30;
+    let id = "a".repeat(40);
+    for (ours, theirs, allow, ok) in
+        [(GIB, 2 * GIB, false, false), (GIB, 0, false, false), (GIB, 0, true, true), (GIB, GIB, false, true), (0, GIB, false, true)]
+    {
+        let mut f = Fake::new(Config { maxmemory: ours, repl_allow_smaller: allow, ..small() });
+        let c = f.connect();
+        let got = Net::cmd(&mut f, c, format!("RXHELLO {id} 0 0 {theirs}\r\n").as_bytes());
+        assert_eq!(got == ":-1\r\n", ok, "{ours} / {theirs} : {got}");
+        assert_eq!(got.contains("RADIXOX_REPL_ALLOW_SMALLER"), !ok, "{got}");
+    }
+    let (mut net, dir) = cluster("mm-small", 2, small());
+    net.n[1] = Fake::new(Config { maxmemory: GIB, ..node_cfg(&small(), &dir, 1) });
+    let c = net.n[0].connect();
+    Net::cmd(&mut net.n[0], c, b"REPLICATE 127.0.0.1 7001\r\n");
+    net.settle_all();
+    assert_eq!(info(&mut net, 0, "connected_replicas"), "0");
+    assert_eq!(syncs(&mut net, 0), ("0".into(), "0".into()), "pas de dump pour rien");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -463,3 +463,62 @@ fn grow_variant(name: &str, env: &[(&str, &str)]) {
     let _ = std::fs::remove_dir_all(&pdir);
     let _ = std::fs::remove_dir_all(&rdir);
 }
+
+/// Primaire plein qui évince, réplica de même limite et de même politique : il n'évince rien
+/// de lui-même, suit les `DEL` du primaire et finit identique. Sa mémoire reste sous la limite.
+#[test]
+fn only_the_primary_evicts() {
+    std::thread::scope(|s| {
+        for policy in ["allkeys-random", "volatile-ttl"] {
+            s.spawn(move || evict_with_replica(policy));
+        }
+    });
+}
+
+fn evict_with_replica(policy: &str) {
+    use redis::ConnectionLike;
+    const LIMIT: u64 = 64 << 20;
+    const KEYS: u64 = 150_000;
+    let env = [("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_MAXMEMORY_POLICY", policy)];
+    let (pport, rport) = (common::free_port(), common::free_port());
+    let (pdir, rdir) = (test_dir(&format!("repl-evict-p-{policy}")), test_dir(&format!("repl-evict-r-{policy}")));
+    let _replica = start(rport, &rdir, &env);
+    let _primary = start(pport, &pdir, &env);
+    let (mut p, mut r) = (common::conn(pport), common::conn(rport));
+    redis::cmd("REPLICATE").arg("127.0.0.1").arg(rport).query::<()>(&mut p).unwrap();
+    let (mut peak, mut refused) = (0, 0);
+    for from in (0..KEYS).step_by(500) {
+        let mut pipe = redis::pipe();
+        for k in from..from + 500 {
+            pipe.cmd("SET").arg(format!("k{k}")).arg("v".repeat(100 + (k % 300) as usize)).arg("EX").arg(10_000 + k % 1000);
+        }
+        // un `-OOM` isolé est permis (éviction clé par clé de `volatile-ttl`)
+        let got = p.req_packed_commands(&pipe.get_packed_pipeline(), 0, 500).unwrap();
+        refused += got.iter().filter(|v| matches!(v, redis::Value::ServerError(_))).count();
+        if from % 20_000 == 0 {
+            peak = peak.max(field(&info(&mut r), "used_memory").unwrap().parse::<u64>().unwrap());
+        }
+    }
+    // Le primaire évince encore un moment en fond : comparés sans bloc entre les deux condensés.
+    let end = Instant::now() + Duration::from_secs(30);
+    let same = loop {
+        let seq = wait_caught_up(pport, rport, Duration::from_secs(30));
+        let at = unix_now();
+        let same = digest(pport, at) == digest(rport, at);
+        if wait_caught_up(pport, rport, Duration::from_secs(30)) == seq {
+            break same;
+        }
+        assert!(Instant::now() < end, "{policy} : le primaire évince sans fin");
+    };
+    let (pi, ri) = (info(&mut p), info(&mut r));
+    assert!(same, "{policy}\n{pi}\n---\n{ri}");
+    assert!(refused < KEYS as usize / 1000, "{policy} : {refused} écritures refusées");
+    let evicted = |i: &str| field(i, "evicted_keys").unwrap().parse::<u64>().unwrap();
+    assert!(evicted(&pi) > KEYS / 4, "{policy} : {pi}");
+    assert_eq!(evicted(&ri), 0, "{policy} : {ri}");
+    eprintln!("{policy} : pic du réplica {} Kio, primaire {:?}", peak >> 10, field(&pi, "used_memory"));
+    assert!(peak <= LIMIT, "{policy} : {peak} octets sur le réplica");
+    assert_eq!(field(&pi, "sync_full").as_deref(), Some("1"), "{pi}");
+    let _ = std::fs::remove_dir_all(&pdir);
+    let _ = std::fs::remove_dir_all(&rdir);
+}
