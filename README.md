@@ -557,6 +557,13 @@ they take memory (changing a TTL, or one already past, never does); `INCRBYFLOAT
 `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` refuse a negative count below -2²⁴
 (`ERR value is out of range`) instead of building a reply that large.
 
+Under `maxmemory`, the memory of a reply is reserved before the command runs. A single reply too large
+for it (many keys in one `MGET`, `SRANDMEMBER` with a count in the millions, `LPOP` of a whole long
+list…) is refused with `-ERR reply too large under maxmemory`, and nothing is removed: split the
+command. The limit is 1 MiB of copied data at 64 MiB and 16 MiB from 1 GiB; values of 512 bytes or more
+are sent without a copy and count only against a quarter of `maxmemory`. `HGETALL`, `SMEMBERS`,
+`LRANGE`, `ZRANGE` and `KEYS` are streamed and never refused; `SCAN` pages may be shorter than `COUNT`.
+
 ## Persistence
 
 - **Snapshots**: `BGSAVE` writes `RADIXOX_DIR/dump.rxd`, compressed with zstd. The file

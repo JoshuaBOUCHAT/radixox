@@ -140,6 +140,25 @@ impl Slices {
         self.pinned
     }
 
+    /// Rend un tampon presque vide : la réponse passe dans un tampon à sa taille. Avant tout
+    /// envoi : rien ne pointe encore dedans.
+    pub fn shrink(&mut self) {
+        let used = self.copied.div_ceil(DESC) + self.refs;
+        if self.full || self.at + self.off > 0 || used * SHRINK > self.buf.len() {
+            return;
+        }
+        let mut buf = Vec::<MaybeUninit<Desc>>::with_capacity(used);
+        // SAFETY: mêmes octets aux deux bouts du nouveau tampon, assez grand pour les deux ;
+        // les descripteurs changent de place, l'ancien tampon ne les relâche pas (`MaybeUninit`).
+        unsafe {
+            buf.set_len(used);
+            let (from, to) = (self.buf.as_ptr(), buf.as_mut_ptr());
+            core::ptr::copy_nonoverlapping(from.cast::<u8>(), to.cast::<u8>(), self.copied);
+            core::ptr::copy_nonoverlapping(from.add(self.buf.len() - self.refs), to.add(used - self.refs), self.refs);
+        }
+        self.buf = buf;
+    }
+
     /// Octets pris dans le tampon.
     pub fn own_bytes(&self) -> usize {
         self.copied + self.refs * DESC
@@ -235,21 +254,23 @@ impl Drop for Slices {
 }
 
 /// Tampon d'une réponse au plus, même si `maxmemory` permet plus.
-const BUF_MAX: usize = 1 << 20;
+const BUF_MAX: usize = 16 << 20;
+/// Le tampon d'une réponse ne prend pas plus de `1 / BUF_SHARE` du budget de sortie. Restent
+/// la mémoire de travail ([`work_max`]) et la réserve ordinaire de la connexion.
+const BUF_SHARE: usize = 2;
 /// Et au moins : ce qui était dans `out` au passage en tranches (`BIG_REPLY_MAXMEM`), et
 /// autant pour la suite. La réserve ordinaire d'une connexion couvre cette taille.
 const BUF_MIN: usize = 2 * BIG_REPLY_MAXMEM;
-/// Le tampon d'une réponse ne prend pas plus de `1 / BUF_SHARE` du budget de sortie : la
-/// réserve ordinaire de la connexion tient à côté.
-const BUF_SHARE: usize = 2;
 /// Valeurs référencées par une réponse : au plus `maxmemory / REFS_SHARE`. Elles sont déjà au
 /// registre ; le plafond ne vise que le client lent, qui empêche de les rendre.
 const REFS_SHARE: u64 = 4;
 /// Place d'un élément recopié au plus (`$511\r\n`, la valeur, `\r\n`) ; un élément référencé
 /// en prend moins.
-const ITEM_MAX: usize = REF_MIN + 16;
-/// Éléments d'au plus [`ITEM_MAX`] octets qui tiennent toujours dans la réserve ordinaire.
-const SMALL_ITEMS: usize = BIG_REPLY_MAXMEM / ITEM_MAX - 1;
+pub const ITEM_MAX: usize = REF_MIN + 16;
+/// Place d'un élément au moins (`$0\r\n\r\n`).
+pub const ITEM_MIN: usize = 6;
+/// Un tampon rempli à moins de `1 / SHRINK` est rendu et sa réponse recopiée au plus juste.
+const SHRINK: usize = 4;
 
 static BUF: Mono<Cell<usize>> = Mono::new(Cell::new(BUF_MAX));
 static REFS: Mono<Cell<usize>> = Mono::new(Cell::new(usize::MAX));
@@ -261,10 +282,55 @@ pub fn set_limits(maxmemory: u64, output_budget: usize, client_limit: usize) {
     REFS.set((refs.min(usize::MAX as u64) as usize).min(client_limit));
 }
 
-/// Tampon à réserver avant d'exécuter une commande de `items` éléments d'au plus
-/// [`ITEM_MAX`] octets recopiés chacun ; 0 : la réserve ordinaire de la connexion suffit.
-pub fn buf_for(items: usize) -> usize {
-    if items <= SMALL_ITEMS { 0 } else { items.saturating_mul(ITEM_MAX).saturating_add(BUF_MIN).min(BUF.get()) }
+/// Réponse bornée : sous `maxmemory`, pour un client (pas un rejeu, qui doit tout exécuter).
+#[inline]
+pub fn bounded() -> bool {
+    super::strict() && tail_on()
+}
+
+/// Plus grand tampon de réponse.
+pub fn buf_max() -> usize {
+    BUF.get()
+}
+
+/// Mémoire de travail d'une commande au plus (listes temporaires, réponse recopiée).
+pub fn work_max() -> usize {
+    BUF.get() / 2
+}
+
+/// Page de la famille SCAN sous `maxmemory`, en octets.
+pub fn page_max() -> usize {
+    if bounded() { BUF.get() / 16 } else { usize::MAX }
+}
+
+/// Tampon de `items` éléments d'au plus `item` octets recopiés chacun.
+pub fn buf_for(items: usize, item: usize) -> usize {
+    items.saturating_mul(item).saturating_add(BUF_MIN).min(BUF.get())
+}
+
+/// Place à réserver en plus de la réserve ordinaire de la connexion : tampon de `buf` octets
+/// (et sa recopie au plus juste), `work` octets de travail ; 0 si l'ordinaire suffit.
+pub fn reserve_for(buf: usize, work: usize) -> usize {
+    if buf + work <= BUF_MIN + BIG_REPLY_MAXMEM { 0 } else { buf + (buf / SHRINK).max(work) }
+}
+
+/// Une réponse de ces éléments (longueurs) tient, sans rien construire.
+#[derive(Default)]
+pub struct Fits {
+    own: usize,
+    refs: usize,
+}
+
+impl Fits {
+    pub fn add(&mut self, len: usize) {
+        // en-tête `$len\r\n` et `\r\n` final : 24 octets au plus
+        self.own += 24 + if len < REF_MIN { len } else { DESC };
+        self.refs += if len < REF_MIN { 0 } else { len };
+    }
+
+    pub fn ok(&self) -> bool {
+        self.own + 32 <= BUF.get() && self.refs <= REFS.get()
+    }
 }
 
 /// Réponse en construction. Sans `maxmemory` : tout va dans `out`. Avec : dans `out` jusqu'à
@@ -272,30 +338,28 @@ pub fn buf_for(items: usize) -> usize {
 pub struct Reply<'a> {
     out: &'a mut Vec<u8>,
     start: usize,
-    bounded: bool,
+    /// `out` ne grandit pas au-delà : sans borne, `usize::MAX` ; en tranches, 0.
+    limit: usize,
     /// Taille du tampon de tranches, s'il en faut un : ce que la commande a réservé.
     cap: usize,
     slices: Option<Box<Slices>>,
 }
 
 impl<'a> Reply<'a> {
-    /// `items` : celui donné à [`buf_for`] pour réserver.
-    pub fn new(out: &'a mut Vec<u8>, items: usize) -> Self {
-        let bounded = super::strict() && tail_on();
-        let cap = if bounded { buf_for(items).max(BUF_MIN) } else { 0 };
-        Self { start: out.len(), out, bounded, cap, slices: None }
+    /// `cap` : tampon de tranches, réservé avant d'exécuter (`exec::reply_need`).
+    pub fn new(out: &'a mut Vec<u8>, cap: usize) -> Self {
+        let start = out.len();
+        let limit = if bounded() { start + BIG_REPLY_MAXMEM } else { usize::MAX };
+        Self { start, limit, out, cap: cap.max(BUF_MIN), slices: None }
     }
 
     /// Dans `out`, s'il reste de la place pour `n` octets ; sinon passe en tranches.
-    #[inline]
+    #[inline(always)]
     fn in_out(&mut self, n: usize) -> bool {
-        if !self.bounded {
+        if self.out.len() + n <= self.limit {
             return true;
         }
         if self.slices.is_none() {
-            if self.out.len() - self.start + n <= BIG_REPLY_MAXMEM {
-                return true;
-            }
             self.spill();
         }
         false
@@ -307,6 +371,7 @@ impl<'a> Reply<'a> {
         s.push(&self.out[self.start..]);
         self.out.truncate(self.start);
         self.slices = Some(s);
+        self.limit = 0;
     }
 
     fn slices(&mut self) -> &mut Slices {
@@ -322,6 +387,7 @@ impl<'a> Reply<'a> {
         self.slices().push(&h);
     }
 
+    #[inline]
     pub fn raw(&mut self, b: &[u8]) {
         if self.in_out(b.len()) {
             return self.out.extend_from_slice(b);
@@ -330,6 +396,7 @@ impl<'a> Reply<'a> {
     }
 
     /// Bulk string, recopiée quelle que soit sa taille.
+    #[inline]
     pub fn bulk(&mut self, b: &[u8]) {
         if self.in_out(b.len() + 24) {
             return radixox_lib::shared_frame::encode_bulk(self.out, b);
@@ -347,6 +414,7 @@ impl<'a> Reply<'a> {
         self.slices().push_value(v);
     }
 
+    #[inline]
     pub fn int(&mut self, n: i64) {
         if self.in_out(40) {
             return super::encode_int_bulk(self.out, n);
@@ -354,6 +422,25 @@ impl<'a> Reply<'a> {
         let mut h = Vec::with_capacity(40);
         super::encode_int_bulk(&mut h, n);
         self.slices().push(&h);
+    }
+
+    /// Score d'un ZSet, en bulk string.
+    pub fn score(&mut self, v: f64) {
+        if self.in_out(48) {
+            return oxidart::zset::push_score_bulk(self.out, v);
+        }
+        let mut h = Vec::with_capacity(48);
+        oxidart::zset::push_score_bulk(&mut h, v);
+        self.slices().push(&h);
+    }
+
+    /// Champ ou valeur d'un Hash.
+    pub fn field(&mut self, v: oxidart::hcommand::FieldVal<'_>) {
+        use oxidart::hcommand::FieldVal;
+        match v {
+            FieldVal::Shared(v) => self.value(v),
+            FieldVal::Packed(v) => self.bulk(v),
+        }
     }
 
     /// Trop grosse : inutile de continuer, `finish` répondra l'erreur.
@@ -366,13 +453,18 @@ impl<'a> Reply<'a> {
         if self.over() {
             return self.out.extend_from_slice(TOO_BIG);
         }
-        if let Some(s) = self.slices.take() {
+        if let Some(mut s) = self.slices.take() {
+            s.shrink();
             put_tail(Tail::Slices(s));
         }
     }
 }
 
-/// Réponse refusée.
+/// Réponse refusée, si rien n'a été fait.
+pub fn too_big(out: &mut Vec<u8>) {
+    out.extend_from_slice(TOO_BIG);
+}
+
 pub const TOO_BIG: &[u8] = b"-ERR reply too large under maxmemory, split the command into smaller ones\r\n";
 
 #[cfg(test)]

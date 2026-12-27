@@ -1039,6 +1039,73 @@ fn getrange_replies_are_not_copied() {
     assert_eq!(sizes, [v.len() - 1 + "$8388607\r\n\r\n".len(); 12]);
 }
 
+/// Base pleine (`noeviction`), collections de 100 000 éléments : chaque commande à grosse
+/// réponse est servie, bornée ou refusée, sans jamais dépasser la limite.
+#[test]
+fn large_replies_on_a_full_server_stay_under_the_limit() {
+    use std::io::Write;
+    const N: usize = 100_000;
+    let port = common::free_port();
+    let dir = test_dir("large_replies");
+    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_SOCKET_SNDBUF_KB", "64")]);
+    let own = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    blast(port, 5 * N, |i| {
+        let n = (i / 5).to_string();
+        match i % 5 {
+            0 => own(&["SADD", "s", &n]),
+            1 => own(&["HSET", "h", &n, "v"]),
+            2 => own(&["ZADD", "z", &n, &n]),
+            3 => own(&["RPUSH", "l", "a"]),
+            _ => own(&["SET", &format!("key{n}"), "v"]),
+        }
+    });
+    let v = "x".repeat(900);
+    blast(port, 60_000, |i| own(&["SET", &format!("fill{i}"), &v]));
+    let (mut c, mut admin) = (common::conn(port), common::conn(port));
+    assert!(num(&info(&mut admin), "oom_rejected_commands") > 0, "la base n'est pas pleine");
+    let mut cards = || [("SCARD", "s"), ("LLEN", "l"), ("ZCARD", "z")].map(|(cmd, key)| redis::cmd(cmd).arg(key).query::<usize>(&mut c).unwrap());
+    let before = cards();
+    // (commande, refusée)
+    let ones = repeat(&["ZMSCORE", "z"], "1", 100_000);
+    let flags = repeat(&["SMISMEMBER", "s"], "1", 100_000);
+    let cases: Vec<(Vec<&str>, bool)> = vec![
+        (vec!["SRANDMEMBER", "s", "-2000000"], true),
+        (vec!["SRANDMEMBER", "s", "50000"], false),
+        (vec!["HRANDFIELD", "h", "-1000000", "WITHVALUES"], true),
+        (vec!["ZRANDMEMBER", "z", "-1000000", "WITHSCORES"], true),
+        (ones, false),
+        (flags, false),
+        (vec!["LPOS", "l", "a", "COUNT", "0"], true),
+        (vec!["KRANGE", "key", "", "100000"], true),
+        (vec!["KRANGE", "key", "", "5000"], false),
+        (vec!["SCAN", "0", "COUNT", "100000000"], false),
+        (vec!["HSCAN", "h", "0", "COUNT", "100000000"], false),
+        (vec!["SSCAN", "s", "0", "COUNT", "100000000"], false),
+        (vec!["ZSCAN", "z", "0", "COUNT", "100000000"], false),
+        (vec!["ZUNION", "2", "z", "z", "WITHSCORES"], true),
+        (vec!["ZPOPMIN", "z", "100000"], true),
+        (vec!["LPOP", "l", "100000"], true),
+        (vec!["SPOP", "s", "100000"], true),
+        (vec!["HGETALL", "h"], false),
+        (vec!["ZRANGE", "z", "0", "-1"], false),
+        (vec!["KEYS", "*"], false),
+    ];
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    for (cmd, refused) in &cases {
+        s.write_all(&frame(cmd)).unwrap();
+        s.write_all(b"PING\r\n").unwrap();
+        assert_eq!(reply_size(&mut s) == 0, *refused, "{:?}", &cmd[..2]);
+        let m = info(&mut admin);
+        assert_eq!(num(&m, "maxmemory_cap_violations"), 0, "{:?} : {} o au-delà", &cmd[..2], m["maxmemory_cap_over_max"]);
+    }
+    // les retraits refusés n'ont rien retiré
+    assert_eq!(cards(), before);
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mio", server.peak_anon());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // `EXPIRE` sur des clés sans TTL et `RENAME` vers des noms plus longs prennent de la place :
 // ils passent par l'admission (bugs 32 et 33 : 74 et 202 Mio pour 64).
 

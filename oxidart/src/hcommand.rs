@@ -9,7 +9,8 @@ use crate::{
     value::{RawVal, RedisType, Tag, ValUnion, hash_into_raw, valart},
 };
 
-/// Valeur d'un champ prêtée ([`HashRef::get_val`]).
+/// Champ ou valeur prêtés.
+#[derive(Clone, Copy)]
 pub enum FieldVal<'a> {
     /// Dans le bloc d'un petit Hash : à recopier.
     Packed(&'a [u8]),
@@ -25,6 +26,15 @@ pub enum HashRef<'a> {
     Small(*const u8, core::marker::PhantomData<&'a [u8]>),
     /// Racine, cardinal.
     Tree(u32, u32),
+}
+
+impl<'a> FieldVal<'a> {
+    pub fn bytes(&self) -> &'a [u8] {
+        match *self {
+            FieldVal::Packed(b) => b,
+            FieldVal::Shared(b) => b.as_slice(),
+        }
+    }
 }
 
 impl<'a> HashRef<'a> {
@@ -75,6 +85,19 @@ impl<'a> HashRef<'a> {
         }
     }
 
+    /// Comme [`for_each`](Self::for_each), en disant ce qui peut être tenu par clone.
+    fn for_each_val(&self, mut f: impl FnMut(FieldVal<'a>, FieldVal<'a>)) {
+        match *self {
+            HashRef::Small(p, _) => {
+                unsafe { packed::iter(p) }.for_each(|(k, v)| f(FieldVal::Packed(k), FieldVal::Packed(v)))
+            }
+            // SAFETY: comme `for_each`.
+            HashRef::Tree(root, _) => valart().hash_for_each(root, |k, v| unsafe {
+                f(FieldVal::Shared(&*(k as *const SharedByte)), FieldVal::Shared(&*(v as *const SharedByte)))
+            }),
+        }
+    }
+
     /// Paires possédées (copiées du bloc, clonées dans valart).
     pub fn for_each_owned(&self, mut f: impl FnMut(SharedByte, SharedByte)) {
         match *self {
@@ -85,13 +108,16 @@ impl<'a> HashRef<'a> {
     }
 
     /// Une paire tirée par `rnd` (Hash non vide).
-    fn random(&self, rnd: u64) -> (&'a [u8], &'a [u8]) {
+    fn random(&self, rnd: u64) -> (FieldVal<'a>, FieldVal<'a>) {
         match *self {
-            HashRef::Small(p, _) => unsafe { packed::entry(p, (rnd % packed::len(p) as u64) as usize) },
+            HashRef::Small(p, _) => {
+                let (k, v) = unsafe { packed::entry(p, (rnd % packed::len(p) as u64) as usize) };
+                (FieldVal::Packed(k), FieldVal::Packed(v))
+            }
             HashRef::Tree(root, _) => {
                 let (k, v) = valart().hash_random(root, rnd).expect("Hash non vide");
                 // SAFETY: comme `for_each`.
-                unsafe { (&*(k.as_slice() as *const [u8]), &*(v.as_slice() as *const [u8])) }
+                unsafe { (FieldVal::Shared(&*(k as *const SharedByte)), FieldVal::Shared(&*(v as *const SharedByte))) }
             }
         }
     }
@@ -403,24 +429,24 @@ impl OxidArt {
         Ok(self.hash_view(key)?.and_then(|h| h.get(field).map(|v| v.len())).unwrap_or(0))
     }
 
-    /// HRANDFIELD : `count` comme Redis (négatif : avec répétitions), `None` : un champ.
-    /// Paires (champ, valeur) ; vide si la clé est absente.
-    pub fn cmd_hrandfield(&mut self, key: &[u8], count: Option<i64>) -> Result<Vec<(SharedByte, SharedByte)>, RedisType> {
-        let Some(h) = self.hash_view(key)? else {
-            return Ok(Vec::new());
-        };
-        let len = h.len() as usize;
-        if len == 0 || count == Some(0) {
-            return Ok(Vec::new());
-        }
-        let picked = crate::kcommand::sample(
-            len,
-            count.unwrap_or(1),
+    /// HRANDFIELD : `count` comme Redis (négatif : avec répétitions) ; paires (champ, valeur)
+    /// données une à une à `emit`, jusqu'à `false`.
+    pub fn hrandfield(
+        &mut self,
+        key: &[u8],
+        count: i64,
+        mut emit: impl FnMut(FieldVal<'_>, FieldVal<'_>) -> bool,
+    ) -> Result<(), RedisType> {
+        let Some(h) = self.hash_view(key)? else { return Ok(()) };
+        crate::kcommand::sample(
+            h.len() as usize,
+            count,
             |rnd| h.random(rnd),
-            |v| h.for_each(|k, x| v.push((k, x))),
-            |&(k, _)| k,
+            |f| h.for_each_val(|k, v| f((k, v))),
+            |(k, _)| k.bytes(),
+            &mut |(k, v)| emit(k, v),
         );
-        Ok(picked.into_iter().map(|(k, v)| (SharedByte::from_slice(k), SharedByte::from_slice(v))).collect())
+        Ok(())
     }
 }
 
@@ -432,6 +458,7 @@ impl OxidArt {
         from: Option<(u64, &[u8])>,
         count: usize,
         budget: usize,
+        bytes: usize,
         mut keep: impl FnMut(&[u8]) -> bool,
     ) -> Result<crate::scommand::ScanOut<(SharedByte, SharedByte)>, RedisType> {
         let Some(h) = self.hash_view(key)? else {
@@ -447,14 +474,15 @@ impl OxidArt {
                 None,
             )),
             HashRef::Tree(root, _) => {
-                let (mut out, mut seen, mut last) = (Vec::new(), 0usize, None);
+                let (mut out, mut seen, mut last, mut used) = (Vec::new(), 0usize, None, 0usize);
                 let (count, budget) = (count.max(1), budget.max(1));
                 valart().hash_scan(root, from, |f, v| {
                     seen += 1;
                     if keep(f) {
                         out.push((f.clone(), v.clone()));
+                        used += crate::scommand::page_cost(f) + crate::scommand::page_cost(v);
                     }
-                    let go = out.len() < count && seen < budget;
+                    let go = out.len() < count && seen < budget && used < bytes;
                     if !go {
                         last = Some((valart().scan_order_key(f), f.as_slice().to_vec()));
                     }

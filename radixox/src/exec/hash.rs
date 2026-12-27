@@ -30,16 +30,14 @@ pub fn hget_reply(art: &mut OxidArt, key: &[u8], field: &[u8], out: &mut Vec<u8>
 }
 
 pub fn hmget_reply(art: &mut OxidArt, key: &[u8], fields: &[&[u8]], out: &mut Vec<u8>) {
-    use oxidart::hcommand::FieldVal;
     match art.hash_ref(key) {
         Err(_) => out.extend_from_slice(WRONGTYPE),
         Ok(h) => {
-            let mut reply = super::slices::Reply::new(out, fields.len());
+            let mut reply = super::slices::Reply::new(out, super::slices::buf_for(fields.len(), super::slices::ITEM_MAX));
             reply.array(fields.len());
             for f in fields {
                 match h.as_ref().and_then(|h| h.get_val(f)) {
-                    Some(FieldVal::Shared(v)) => reply.value(v),
-                    Some(FieldVal::Packed(v)) => reply.bulk(v),
+                    Some(v) => reply.field(v),
                     None => reply.raw(b"$-1\r\n"),
                 }
                 if reply.over() {
@@ -241,23 +239,16 @@ pub fn cmd_hincrbyfloat(art: &mut OxidArt, key: &[u8], field: &[u8], incr: &[u8]
     }
 }
 
-pub fn cmd_hrandfield(art: &mut OxidArt, key: &[u8], count: Option<i64>, with_values: bool) -> Frame {
-    if count.is_some_and(|c| c < -radixox_lib::cmd::MAX_RAND_REPEAT) && art.type_of(key) == oxidart::value::RedisType::Hash {
-        return Frame::Error("ERR value is out of range".into());
-    }
-    let picked = match art.cmd_hrandfield(key, count) {
-        Ok(p) => p,
-        Err(_) => return wrongtype(),
-    };
-    if count.is_none() {
-        return picked.into_iter().next().map_or(Frame::Null, |(f, _)| Frame::BulkString(f));
-    }
-    let mut out = Vec::with_capacity(picked.len() * (1 + with_values as usize));
-    for (f, v) in picked {
-        out.push(Frame::BulkString(f));
+pub fn hrandfield_reply(art: &mut OxidArt, key: &[u8], count: Option<i64>, with_values: bool, out: &mut Vec<u8>) {
+    let len = art.cmd_hlen(key).map(|n| n as usize).map_err(|_| ());
+    let per = 1 + with_values as usize;
+    let Some((mut reply, n)) = super::sset::rand_reply(len, count, per, out) else { return };
+    let _ = art.hrandfield(key, n, |f, v| {
+        reply.field(f);
         if with_values {
-            out.push(Frame::BulkString(v));
+            reply.field(v);
         }
-    }
-    Frame::Array(out)
+        !reply.over()
+    });
+    reply.finish();
 }

@@ -28,6 +28,7 @@ use crate::prelude::*;
 use core::cell::RefCell;
 use hashbrown::HashMap;
 
+use super::slices::{Reply, page_max};
 use crate::mono::Mono;
 
 use oxidart::OxidArt;
@@ -383,12 +384,12 @@ pub fn cmd_zscan(
     noscores: bool,
     out: &mut Vec<u8>,
 ) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk, extend_encode};
+    use radixox_lib::shared_frame::extend_encode;
     let now = art.now;
     let mut err = None;
     let r = with_cursor(client_id, cursor, now, |from| {
         let from = from.filter(|f| f.len() >= 8).map(|from| (u64::from_be_bytes(from[..8].try_into().unwrap()), &from[8..]));
-        match art.zscan_page(key, from, count.unwrap_or(10)) {
+        match art.zscan_page(key, from, count.unwrap_or(10), page_max()) {
             Ok((items, next)) => (
                 items,
                 next.map(|(s, m)| {
@@ -411,15 +412,14 @@ pub fn cmd_zscan(
         Err(e) => extend_encode(out, &e),
         Ok((next, items)) => {
             let items: Vec<_> = items.into_iter().filter(|(m, _)| pattern.is_none_or(|p| glob_match(p, m))).collect();
-            encode_array_len(out, 2);
-            encode_bulk(out, next.to_string().as_bytes());
-            encode_array_len(out, items.len() * if noscores { 1 } else { 2 });
+            let mut reply = page_reply(out, next, items.len() * if noscores { 1 } else { 2 });
             for (m, s) in items {
-                encode_bulk(out, &m);
+                reply.bulk(&m);
                 if !noscores {
-                    oxidart::zset::push_score_bulk(out, s);
+                    reply.score(s);
                 }
             }
+            reply.finish();
         }
     }
 }
@@ -437,15 +437,25 @@ fn encode_member_pos((k, m): (u64, Vec<u8>)) -> Vec<u8> {
     b
 }
 
+/// Réponse `[curseur, [éléments…` ouverte. Page bornée par [`page_max`] : elle tient toujours,
+/// à part un élément démesuré.
+pub fn page_reply(out: &mut Vec<u8>, next: u64, items: usize) -> Reply<'_> {
+    let mut reply = Reply::new(out, super::slices::work_max());
+    reply.array(2);
+    reply.bulk(next.to_string().as_bytes());
+    reply.array(items);
+    reply
+}
+
 /// Réponse `[curseur, [éléments…]]` de SSCAN / HSCAN, ou l'erreur.
 fn encode_member_scan<T>(
     out: &mut Vec<u8>,
     r: Result<(u64, Vec<T>), Frame>,
     wrongtype: bool,
     per: usize,
-    mut item: impl FnMut(&mut Vec<u8>, T),
+    mut item: impl FnMut(&mut Reply<'_>, T),
 ) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk, extend_encode};
+    use radixox_lib::shared_frame::extend_encode;
     if wrongtype {
         extend_encode(out, &Frame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into()));
         return;
@@ -453,12 +463,11 @@ fn encode_member_scan<T>(
     match r {
         Err(e) => extend_encode(out, &e),
         Ok((next, items)) => {
-            encode_array_len(out, 2);
-            encode_bulk(out, next.to_string().as_bytes());
-            encode_array_len(out, items.len() * per);
+            let mut reply = page_reply(out, next, items.len() * per);
             for it in items {
-                item(out, it);
+                item(&mut reply, it);
             }
+            reply.finish();
         }
     }
 }
@@ -480,7 +489,7 @@ pub fn cmd_sscan(
     let now = art.now;
     let r = with_cursor(client_id, cursor, now, |from| {
         let keep = |m: &[u8]| pattern.is_none_or(|p| glob_match(p, m));
-        match art.sscan_page(key, member_pos(from), count, budget(count), keep) {
+        match art.sscan_page(key, member_pos(from), count, budget(count), page_max(), keep) {
             Ok((items, next)) => (items, next.map(encode_member_pos)),
             Err(_) => {
                 wrongtype = true;
@@ -488,7 +497,7 @@ pub fn cmd_sscan(
             }
         }
     });
-    encode_member_scan(out, r, wrongtype, 1, |out, m| radixox_lib::shared_frame::encode_bulk(out, &m));
+    encode_member_scan(out, r, wrongtype, 1, |reply, m| reply.value(&m));
 }
 
 /// HSCAN key cursor [MATCH] [COUNT] [NOVALUES] : comme [`cmd_sscan`], sur les champs.
@@ -503,13 +512,12 @@ pub fn cmd_hscan(
     novalues: bool,
     out: &mut Vec<u8>,
 ) {
-    use radixox_lib::shared_frame::encode_bulk;
     let count = count.unwrap_or(DEFAULT_COUNT);
     let mut wrongtype = false;
     let now = art.now;
     let r = with_cursor(client_id, cursor, now, |from| {
         let keep = |f: &[u8]| pattern.is_none_or(|p| glob_match(p, f));
-        match art.hscan_page(key, member_pos(from), count, budget(count), keep) {
+        match art.hscan_page(key, member_pos(from), count, budget(count), page_max(), keep) {
             Ok((items, next)) => (items, next.map(encode_member_pos)),
             Err(_) => {
                 wrongtype = true;
@@ -517,10 +525,10 @@ pub fn cmd_hscan(
             }
         }
     });
-    encode_member_scan(out, r, wrongtype, if novalues { 1 } else { 2 }, |out, (f, v)| {
-        encode_bulk(out, &f);
+    encode_member_scan(out, r, wrongtype, if novalues { 1 } else { 2 }, |reply, (f, v)| {
+        reply.value(&f);
         if !novalues {
-            encode_bulk(out, &v);
+            reply.value(&v);
         }
     });
 }
@@ -536,12 +544,12 @@ fn scan_page(
     let type_ok = |t: RedisType| ty.is_none_or(|want| want == t);
     match pattern.map(glob_kind) {
         // `user:*` (ou pas de MATCH) : tout le sous-arbre, sans test de motif.
-        None => art.scan_keys(b"", from, count, budget, |_, t| type_ok(t)),
-        Some(GlobKind::Prefix(p)) => art.scan_keys(p, from, count, budget, |_, t| type_ok(t)),
-        Some(GlobKind::Exact(k)) => art.scan_keys(k, from, count, budget, |key, t| key == k && type_ok(t)),
+        None => art.scan_keys(b"", from, count, budget, page_max(), |_, t| type_ok(t)),
+        Some(GlobKind::Prefix(p)) => art.scan_keys(p, from, count, budget, page_max(), |_, t| type_ok(t)),
+        Some(GlobKind::Exact(k)) => art.scan_keys(k, from, count, budget, page_max(), |key, t| key == k && type_ok(t)),
         Some(GlobKind::Pattern) => {
             let pat = pattern.expect("motif présent");
-            art.scan_keys(glob_literal_prefix(pat), from, count, budget, |key, t| {
+            art.scan_keys(glob_literal_prefix(pat), from, count, budget, page_max(), |key, t| {
                 type_ok(t) && glob_match(pat, key)
             })
         }

@@ -20,6 +20,8 @@ serveur ; la reprise se fait strictement après, dans l'ordre de l'arbre :
 - sans `COUNT`, pages de 1000 (Redis : 10, une simple indication chez lui).
   Chaque page redescend depuis la racine : à 10, un scan complet coûtait
   ~15× plus de CPU serveur (redis-py `scan_iter` n'envoie pas COUNT) ;
+- sous `maxmemory`, une page s'arrête aussi à une taille en octets (1/16 du tampon de réponse, 64 Kio à
+  64 Mio, 1 Mio dès 1 Gio ; DURABILITY_DESIGN §17.7) : `COUNT` n'est alors plus qu'un maximum ;
 - `COUNT` exact : `COUNT` clés retenues par appel, sauf si le budget
   d'examen (`max(COUNT, 1000)` clés, expirées et rejetées comprises) est
   épuisé avant ;

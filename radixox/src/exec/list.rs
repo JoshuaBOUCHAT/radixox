@@ -39,6 +39,50 @@ pub fn cmd_lpop(art: &mut OxidArt, key: &[u8], right: bool, count: Option<u64>) 
     }
 }
 
+/// LPOP / RPOP avec un nombre, sous `maxmemory` : trop pour une réponse, rien n'est retiré.
+pub fn lpop_reply(art: &mut OxidArt, key: &[u8], right: bool, count: u64, out: &mut Vec<u8>) {
+    use super::slices::{Fits, Reply, buf_max, too_big, work_max};
+    let (mut fits, mut n) = (Fits::default(), 0);
+    if let Err(t) = art.lpop_lens(key, end(right), count, |len| {
+        fits.add(len);
+        n += 1;
+    }) {
+        return radixox_lib::shared_frame::extend_encode(out, &wrongtype(t));
+    }
+    if !fits.ok() || n * size_of::<SharedByte>() > work_max() {
+        return too_big(out);
+    }
+    match art.cmd_lpop(key, end(right), count) {
+        Ok(Some(v)) => {
+            let mut reply = Reply::new(out, buf_max());
+            reply.array(v.len());
+            v.iter().for_each(|x| reply.value(x));
+            reply.finish();
+        }
+        _ => out.extend_from_slice(b"*-1\r\n"),
+    }
+}
+
+/// LPOS avec COUNT (0 : toutes les positions).
+pub fn lpos_reply(art: &mut OxidArt, key: &[u8], val: &[u8], rank: i64, count: u64, maxlen: u64, out: &mut Vec<u8>) {
+    use super::slices::{bounded, too_big, work_max};
+    // `:4294967295\r\n` et la position : au-delà de ce nombre, refusé (une de plus le dit)
+    let most = if bounded() { (work_max() / 32) as u64 } else { u64::MAX };
+    let ask = if count == 0 { u64::MAX } else { count }.min(most.saturating_add(1));
+    match art.cmd_lpos(key, val, LPosOpts { rank, count: Some(ask), maxlen }) {
+        Ok(v) if v.len() as u64 > most => too_big(out),
+        Ok(v) => {
+            radixox_lib::shared_frame::encode_array_len(out, v.len());
+            for i in v {
+                out.push(b':');
+                radixox_lib::shared_frame::write_usize(out, i as usize);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        Err(t) => radixox_lib::shared_frame::extend_encode(out, &wrongtype(t)),
+    }
+}
+
 pub fn cmd_llen(art: &mut OxidArt, key: &[u8]) -> Frame {
     match art.cmd_llen(key) {
         Ok(n) => Frame::Integer(n as i64),

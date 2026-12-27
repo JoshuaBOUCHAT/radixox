@@ -605,6 +605,9 @@ connexion gardait la capacité de sa plus grosse réponse).
 
 ### 6.2 quater Grandes valeurs envoyées depuis l'arbre (2026-10-28)
 
+> Depuis le 2026-12-27 : en-tête et valeur partent dans un seul `sendmsg`, et sous `maxmemory` les
+> réponses à plusieurs valeurs partent en tranches (`Seg::Slices`, DURABILITY_DESIGN §17.7).
+
 Une réponse faite d'une seule valeur d'au moins `exec::BIG_REPLY` (1 Mio) ne passe plus par
 `out` : `encode_reply` n'y écrit que `$len\r\n` et dépose la valeur (le `SharedByte`
 lui-même, sans copie) ; le cœur la met dans `ConnOut::tail`. **Depuis le 2026-12-12** :

@@ -38,7 +38,7 @@ fn main() {
                 let mut from: Option<Vec<u8>> = None;
                 total = 0;
                 loop {
-                    let page = art.scan_keys(b"", from.as_deref(), count, count.max(1000), |k, _| {
+                    let page = art.scan_keys(b"", from.as_deref(), count, count.max(1000), usize::MAX, |k, _| {
                         pattern.is_none_or(|p| oxidart::regex::glob_match(p, k))
                     });
                     for k in page.iter() {

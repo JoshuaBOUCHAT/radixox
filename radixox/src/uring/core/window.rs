@@ -169,12 +169,14 @@ struct Outcome {
     /// Un écrivain attend le GC (dans `aof_stops`) : réveil à armer.
     mem_wait: bool,
     /// Une grosse réponse attend de la place dans le budget de sortie.
-    out_wait: bool,
+    out_wait: u64,
+    /// Une grosse réponse a eu sa place.
+    out_got: bool,
 }
 
 impl Outcome {
     fn new() -> Self {
-        Self { afters: Fixed::new(), aof_stops: SmallVec::new(), park_stops: SmallVec::new(), mem_wait: false, out_wait: false }
+        Self { afters: Fixed::new(), aof_stops: SmallVec::new(), park_stops: SmallVec::new(), mem_wait: false, out_wait: 0, out_got: false }
     }
 
     fn parked(&self, slot: Slot) -> bool {
@@ -253,11 +255,15 @@ impl Core {
             radixox_lib::pool::gc_press();
             self.gc_trigger();
         }
-        if outcome.out_wait {
+        if outcome.out_got {
+            self.out_big_wait.set(0);
+        }
+        if outcome.out_wait > 0 {
+            self.out_big_wait.set(self.out_big_wait.get().max(outcome.out_wait));
             // compté : un client qui ne lit pas et tient la place est fermé
             self.out_res_waits.set(self.out_res_waits.get() + 1);
         }
-        if outcome.mem_wait || outcome.out_wait {
+        if outcome.mem_wait || outcome.out_wait > 0 {
             self.arm_mem_wait();
         }
         self.commit_window(&mut plans, &mut outcome)
@@ -499,7 +505,7 @@ impl<'f> Amac<'f> {
             let hinted = o.client.authed
                 && o.subs == 0
                 // grosse réponse : place réservée d'abord (`exec_normal`)
-                && !(crate::exec::strict() && crate::exec::reply_buf(&it.cmd) > 0)
+                && !(crate::exec::strict() && crate::exec::reply_need(&it.cmd) > 0)
                 && (blocked.is_empty() || produced_key(&it.cmd).is_none_or(|k| !blocked.watched(k)))
                 && crate::exec::hint_keys(&it.cmd, |k| {
                     if n < B {
@@ -770,10 +776,12 @@ impl Exec<'_> {
                 }
             }
         }
-        let extra = if crate::exec::strict() { crate::exec::reply_buf(&cmd) as u64 } else { 0 };
+        let extra = if crate::exec::strict() { crate::exec::reply_need(&cmd) as u64 } else { 0 };
+        // jamais plus que ce que le budget peut donner : elle attendrait sans fin
+        let extra = extra.min((self.cfg.output_budget as u64).saturating_sub(self.cfg.out_unit()));
         if extra > 0 && !self.reserve_reply(slot, extra) {
             out.aof_stops.push((slot, at.start()));
-            out.out_wait = true;
+            out.out_wait = out.out_wait.max(extra);
             return;
         }
         let At { raw, end, .. } = at;
@@ -810,11 +818,18 @@ impl Exec<'_> {
         } else {
             run_cmd(cmd, self.art, o, gate.job_budget)
         };
-        // petite réponse finalement : la place revient tout de suite
-        if extra > 0 && !matches!(tail, Some(crate::exec::Tail::Slices(_))) {
-            *self.out_reserved -= extra;
-            o.out_res -= extra;
-            o.out_extra = 0;
+        // ce qui n'a pas servi revient tout de suite
+        if extra > 0 {
+            out.out_got = true;
+            let used = match &tail {
+                Some(crate::exec::Tail::Slices(s)) => s.capacity(),
+                _ if o.out.len() - before > crate::exec::BIG_REPLY_MAXMEM => o.out.capacity(),
+                _ => 0,
+            };
+            let back = extra.saturating_sub(used as u64);
+            *self.out_reserved -= back;
+            o.out_res -= back;
+            o.out_extra -= back;
         }
         if range && park_deferred_range(o, slot, before, end, out) {
             return;

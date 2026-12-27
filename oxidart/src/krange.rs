@@ -257,6 +257,14 @@ trait Sink<'a> {
 struct RangeSink<'a> {
     out: RangeOut<'a>,
     count: usize,
+    /// Octets du résultat au plus, environ.
+    bytes: usize,
+}
+
+impl RangeSink<'_> {
+    fn over(&self) -> bool {
+        self.out.keys.len() + self.out.entries.len() * size_of::<(u32, RangeVal<'_>)>() >= self.bytes
+    }
 }
 
 impl<'a> Sink<'a> for RangeSink<'a> {
@@ -275,7 +283,7 @@ impl<'a> Sink<'a> for RangeSink<'a> {
 
     #[inline]
     fn full(&self) -> bool {
-        self.out.len() >= self.count
+        self.out.len() >= self.count || self.over()
     }
 }
 
@@ -448,19 +456,34 @@ impl OxidArt {
     /// clés < `from`). `from` vide = depuis le début (resp. la fin) du préfixe.
     /// Les valeurs non string (hash, set, zset, list) sont sautées sans compter.
     pub fn krange<'a>(&'a self, prefix: &[u8], from: &[u8], count: usize, rev: bool) -> RangeOut<'a> {
+        self.krange_max(prefix, from, count, rev, usize::MAX).expect("sans borne")
+    }
+
+    /// Comme [`krange`](Self::krange) ; `None` si le résultat (clés et entrées, valeurs non
+    /// comprises) dépasse environ `bytes` octets.
+    pub fn krange_max<'a>(
+        &'a self,
+        prefix: &[u8],
+        from: &[u8],
+        count: usize,
+        rev: bool,
+        bytes: usize,
+    ) -> Option<RangeOut<'a>> {
         if count == 0 {
-            return RangeOut::default();
+            return Some(RangeOut::default());
         }
-        let cap = count.min(4096);
+        let cap = count.min(4096).min(bytes / 64);
         let sink = RangeSink {
             out: RangeOut {
                 keys: Vec::with_capacity(cap * (prefix.len() + 32)),
                 entries: Vec::with_capacity(cap),
             },
             count,
+            bytes,
         };
         let from = (!from.is_empty()).then_some(from);
-        self.range_walk(prefix, from, rev, sink, |_| ()).0.out
+        let sink = self.range_walk(prefix, from, rev, sink, |_| ()).0;
+        (!sink.over()).then_some(sink.out)
     }
 
     /// Comme [`krange`](Self::krange), mais rend un range possédé qui survit
@@ -521,7 +544,7 @@ impl OxidArt {
     /// strictement après `from` (`None` : depuis le début ; la clé vide `""` est une
     /// position comme une autre), retenues par `keep(clé, type)`.
     ///
-    /// S'arrête après `count` clés retenues ou `budget` clés examinées
+    /// S'arrête après `count` clés retenues, environ `bytes` octets ou `budget` clés examinées
     /// (expirées et rejetées comprises : un MATCH qui ne retient presque rien
     /// ne bloque pas le serveur). [`ScanPage::next`] est la clé de reprise
     /// (la dernière examinée), `None` quand le préfixe est épuisé.
@@ -531,12 +554,14 @@ impl OxidArt {
         from: Option<&[u8]>,
         count: usize,
         budget: usize,
+        bytes: usize,
         keep: impl FnMut(&[u8], RedisType) -> bool,
     ) -> ScanPage {
         let sink = ScanSink {
             page: ScanPage::default(),
             count: count.max(1),
             budget: budget.max(1),
+            bytes: bytes.max(1),
             keep,
         };
         let (sink, next) = self.range_walk(prefix, from, false, sink, <[u8]>::to_vec);
@@ -578,6 +603,7 @@ struct ScanSink<F> {
     page: ScanPage,
     count: usize,
     budget: usize,
+    bytes: usize,
     keep: F,
 }
 
@@ -594,7 +620,9 @@ impl<'a, F: FnMut(&[u8], RedisType) -> bool> Sink<'a> for ScanSink<F> {
 
     #[inline]
     fn full(&self) -> bool {
-        self.page.ends.len() >= self.count || self.budget == 0
+        self.page.ends.len() >= self.count
+            || self.budget == 0
+            || self.page.keys.len() + self.page.ends.len() * size_of::<u32>() >= self.bytes
     }
 }
 
@@ -862,7 +890,7 @@ mod tests {
                     let mut from: Option<Vec<u8>> = None;
                     let mut pages = 0;
                     loop {
-                        let page = art.scan_keys(prefix, from.as_deref(), count, budget, keep);
+                        let page = art.scan_keys(prefix, from.as_deref(), count, budget, usize::MAX, keep);
                         assert!(page.len() <= count);
                         got.extend(page.iter().map(<[u8]>::to_vec));
                         pages += 1;
@@ -893,7 +921,7 @@ mod tests {
         let mut got = Vec::new();
         let mut from: Option<Vec<u8>> = None;
         for _ in 0..want.len() + 1 {
-            let page = art.scan_keys(b"", from.as_deref(), 1, 1000, |_, _| true);
+            let page = art.scan_keys(b"", from.as_deref(), 1, 1000, usize::MAX, |_, _| true);
             got.extend(page.iter().map(<[u8]>::to_vec));
             from = page.next;
             if from.is_none() {
@@ -925,7 +953,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut from: Option<Vec<u8>> = None;
         loop {
-            let page = art.scan_keys(b"", from.as_deref(), 13, 40, |_, _| true);
+            let page = art.scan_keys(b"", from.as_deref(), 13, 40, usize::MAX, |_, _| true);
             seen.extend(page.iter().map(<[u8]>::to_vec));
             let Some(n) = page.next else { break };
             from = Some(n);

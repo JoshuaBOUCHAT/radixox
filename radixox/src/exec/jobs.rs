@@ -120,7 +120,7 @@ impl KeysJob {
         let budget = budget.max(KEYS_BUDGET);
         if st.counting {
             let from = self.from.as_deref();
-            let page = art.scan_keys(prefix, from, budget, budget, |key, _| exact || glob_match(pat, key));
+            let page = art.scan_keys(prefix, from, budget, budget, usize::MAX, |key, _| exact || glob_match(pat, key));
             st.total += page.len();
             self.from = page.next;
             if self.from.is_none() {
@@ -137,7 +137,7 @@ impl KeysJob {
         while !self.done && out.len() < max && self.count < st.total && pages < 8 {
             let from = self.from.as_deref();
             let n = STREAM_STEP.min(st.total - self.count);
-            let page = art.scan_keys(prefix, from, n, budget, |key, _| exact || glob_match(pat, key));
+            let page = art.scan_keys(prefix, from, n, budget, usize::MAX, |key, _| exact || glob_match(pat, key));
             for key in page.iter() {
                 encode_bulk(out, key);
                 self.count += 1;
@@ -178,7 +178,7 @@ impl KeysJob {
             GlobKind::Pattern => (glob_literal_prefix(pat), false),
         };
         let from = self.from.as_deref();
-        let page = art.scan_keys(prefix, from, budget, budget, |key, _| exact || glob_match(pat, key));
+        let page = art.scan_keys(prefix, from, budget, budget, usize::MAX, |key, _| exact || glob_match(pat, key));
         for key in page.iter() {
             self.out.push_bulk(key);
         }
@@ -339,7 +339,7 @@ impl RangeJob {
                 Kind::Hash { keys, vals } => {
                     let from = st.from.as_ref().map(|(k, m)| (*k, m.as_slice()));
                     let n = STREAM_STEP.min(room);
-                    match art.hscan_page(&self.key, from, n, n, |_| true) {
+                    match art.hscan_page(&self.key, from, n, n, usize::MAX, |_| true) {
                         Ok((page, last)) => {
                             for (f, v) in &page {
                                 if keys {
@@ -358,7 +358,7 @@ impl RangeJob {
                 Kind::Set => {
                     let from = st.from.as_ref().map(|(k, m)| (*k, m.as_slice()));
                     let n = STREAM_STEP.min(room);
-                    match art.sscan_page(&self.key, from, n, n, |_| true) {
+                    match art.sscan_page(&self.key, from, n, n, usize::MAX, |_| true) {
                         Ok((page, last)) => {
                             for m in &page {
                                 emit(m.as_slice());

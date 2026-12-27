@@ -180,6 +180,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// Sortie au plus d'une connexion tirée sous `maxmemory` : `out` jusqu'au plafond plus
+    /// une réponse recopiée (au plus `big_reply`, au-delà elle part de l'arbre), et autant
+    /// en vol (MEMORY_ARCH.md §10.6).
+    fn out_unit(&self) -> u64 {
+        2 * (self.out_backpressure + crate::exec::big_reply() + 512) as u64
+    }
+
     /// Mémoire d'une save sous la limite `max`, gardée libre entre deux saves.
     pub fn save_mem(&self, max: u64) -> u64 {
         crate::exec::merge::save_mem_total(max, self.save_parallel.on(max))
@@ -1065,6 +1072,9 @@ pub struct Core {
     out_reserved: u64,
     /// Tirages refusés faute de réserve de sortie libre, depuis le démarrage.
     out_res_waits: core::cell::Cell<u64>,
+    /// Une grosse réponse attend cette place : les nouvelles réserves la laissent libre, sinon
+    /// un flot de petites réponses la ferait attendre sans fin.
+    out_big_wait: core::cell::Cell<u64>,
     /// `out_res_waits` au dernier relevé.
     out_waits_seen: u64,
     /// Tampons alignés des écritures `O_DIRECT` en vol, comptés dans `used_memory`.
@@ -1209,6 +1219,7 @@ impl Core {
             accept_paused: false,
             out_reserved: 0,
             out_res_waits: core::cell::Cell::new(0),
+            out_big_wait: core::cell::Cell::new(0),
             out_waits_seen: 0,
             stream_wait: Vec::new(),
             file_cache: 0,
@@ -1537,6 +1548,7 @@ impl Core {
     fn mem_unpark(&mut self) {
         let outs = &mut self.outs;
         let (ins, ready) = (&self.ins, &mut self.ready);
+        let mut big = false;
         self.aof_waiting.retain(|&slot| {
             let s = slot as usize;
             let o = &mut outs[s];
@@ -1544,13 +1556,16 @@ impl Core {
                 return o.aof_wait;
             }
             o.aof_wait = false;
-            o.out_wait = false;
+            big |= core::mem::take(&mut o.out_wait);
             if ins[s].has_work() && !o.ready && matches!(o.mode, Mode::Normal | Mode::Closing) {
                 o.ready = true;
                 ready.push(slot);
             }
             false
         });
+        if !big {
+            self.out_big_wait.set(0);
+        }
     }
 
     /// Prochaine échéance : borne l'attente dans `enter` (sinon l'horloge et
@@ -3235,11 +3250,8 @@ impl Core {
             && self.may_produce(slot)
     }
 
-    /// Sortie au plus d'une connexion tirée sous `maxmemory` : `out` jusqu'au plafond plus
-    /// une réponse recopiée (au plus `big_reply`, au-delà elle part de l'arbre), et autant
-    /// en vol (MEMORY_ARCH.md §10.6).
     fn out_unit(&self) -> u64 {
-        2 * (self.cfg.out_backpressure + crate::exec::big_reply() + 512) as u64
+        self.cfg.out_unit()
     }
 
     /// Sous `maxmemory`, la connexion tient sa réserve de sortie ou il en reste une libre.
@@ -3254,7 +3266,7 @@ impl Core {
     fn out_res_free(&self, slot: Slot) -> bool {
         self.cfg.maxmemory == 0
             || self.outs[slot as usize].out_res > 0
-            || self.out_reserved + self.out_unit() <= self.cfg.output_budget as u64
+            || self.out_reserved + self.out_unit() + self.out_big_wait.get() <= self.cfg.output_budget as u64
     }
 
     /// Prend la réserve de sortie d'une connexion tirée (sous `maxmemory`).

@@ -34,7 +34,7 @@ pub use hash::{
 pub use sset::{cmd_sadd, cmd_scard, cmd_sismember, cmd_smembers, cmd_spop, cmd_srem};
 pub use zset::try_bzpop;
 pub use zset::{
-    cmd_zadd, cmd_zcard, cmd_zcount, cmd_zincrby, cmd_zmscore, cmd_zpop, cmd_zrandmember, cmd_zrange, cmd_zrank, cmd_zrem,
+    cmd_zadd, cmd_zcard, cmd_zcount, cmd_zincrby, cmd_zpop, cmd_zrange, cmd_zrank, cmd_zrem,
     cmd_zremrange, cmd_zscore,
 };
 
@@ -258,8 +258,11 @@ pub fn execute_into<'a>(
         }
         Cmd::KRange { prefix, from, count, rev } => {
             // Valeurs par référence (pas de clone/refcount), préchargées au parcours.
-            let range = art.krange(prefix, from, count, rev);
-            encode_krange(out, &range);
+            let bytes = if slices::bounded() { slices::work_max() } else { usize::MAX };
+            match art.krange_max(prefix, from, count, rev, bytes) {
+                Some(range) => encode_krange(out, &range),
+                None => slices::too_big(out),
+            }
             return Executed::Done;
         }
         Cmd::Scan { cursor, pattern, count, ty } => {
@@ -323,6 +326,39 @@ pub fn execute_into<'a>(
         }
         Cmd::HScan { key, cursor, pattern, count, novalues } => {
             scan::cmd_hscan(art, client.id, key, cursor, pattern, count, novalues, out);
+            return Executed::Done;
+        }
+        Cmd::SRandMember { key, count } => {
+            sset::srandmember_reply(art, key, count, out);
+            return Executed::Done;
+        }
+        Cmd::HRandField { key, count, with_values } => {
+            hash::hrandfield_reply(art, key, count, with_values, out);
+            return Executed::Done;
+        }
+        Cmd::ZRandMember { key, count, with_scores } => {
+            zset::zrandmember_reply(art, key, count, with_scores, out);
+            return Executed::Done;
+        }
+        Cmd::SMIsMember { key, members } => {
+            sset::smismember_reply(art, key, &members, out);
+            return Executed::Done;
+        }
+        Cmd::LPos { key, val, rank, count: Some(count), maxlen } => {
+            list::lpos_reply(art, key, val, rank, count, maxlen, out);
+            return Executed::Done;
+        }
+        // retraits multiples : refusés avant de rien retirer
+        Cmd::LPop { key, right, count: Some(count) } if slices::bounded() => {
+            list::lpop_reply(art, key, right, count, out);
+            return Executed::Done;
+        }
+        Cmd::ZPop { key, max, count: Some(count) } if slices::bounded() => {
+            zset::zpop_reply(art, key, max, count, out);
+            return Executed::Done;
+        }
+        Cmd::SPop { key, count: Some(count) } if slices::bounded() => {
+            sset::spop_reply(art, key, count, out);
             return Executed::Done;
         }
         Cmd::Invalid { name, err } => Frame::Error(err.message(name)),
@@ -491,7 +527,7 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
         }
         Cmd::MGet(keys) => {
             use oxidart::krange::RangeVal;
-            let mut reply = slices::Reply::new(out, keys.len());
+            let mut reply = slices::Reply::new(out, slices::buf_for(keys.len(), slices::ITEM_MAX));
             reply.array(keys.len());
             for (j, (k, &h)) in keys.iter().zip(hints).enumerate() {
                 prefetch_next(art, hints, j);
@@ -538,6 +574,10 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
         }
         Cmd::ZIncrBy { key, delta, member } => {
             art.with_hint(key, h, |art| zset::zincrby_reply(art, key, delta, member, out));
+            return;
+        }
+        Cmd::ZRandMember { key, count, with_scores } => {
+            art.with_hint(key, h, |art| zset::zrandmember_reply(art, key, count, with_scores, out));
             return;
         }
         cmd => execute_with_hint(cmd, art, keys[0], h),
@@ -614,7 +654,6 @@ pub fn execute_sync(cmd: Cmd<'_>, art: &mut OxidArt) -> Frame {
         Cmd::HSetNx { key, field, val } => hash::cmd_hsetnx(art, key, field, val),
         Cmd::HStrLen { key, field } => hash::cmd_hstrlen(art, key, field),
         Cmd::HIncrByFloat { key, field, incr } => hash::cmd_hincrbyfloat(art, key, field, incr),
-        Cmd::HRandField { key, count, with_values } => hash::cmd_hrandfield(art, key, count, with_values),
         // ── Set ──────────────────────────────────────────────────────────────
         Cmd::SAdd { key, members } => cmd_sadd(art, key, &members),
         Cmd::SRem { key, members } => cmd_srem(art, key, &members),
@@ -622,8 +661,6 @@ pub fn execute_sync(cmd: Cmd<'_>, art: &mut OxidArt) -> Frame {
         Cmd::SCard(key) => cmd_scard(art, key),
         Cmd::SMembers(key) => cmd_smembers(art, key),
         Cmd::SPop { key, count } => cmd_spop(art, key, count),
-        Cmd::SMIsMember { key, members } => sset::cmd_smismember(art, key, &members),
-        Cmd::SRandMember { key, count } => sset::cmd_srandmember(art, key, count),
         Cmd::SMove { src, dst, member } => sset::cmd_smove(art, src, dst, member),
         // ── ZSet ─────────────────────────────────────────────────────────────
         Cmd::ZAdd { key, flags, members } => cmd_zadd(art, key, flags, &members),
@@ -633,8 +670,6 @@ pub fn execute_sync(cmd: Cmd<'_>, art: &mut OxidArt) -> Frame {
         Cmd::ZCount { key, range } => cmd_zcount(art, key, range),
         Cmd::ZPop { key, max, count } => cmd_zpop(art, key, max, count),
         Cmd::ZRemRange { key, range } => cmd_zremrange(art, key, range),
-        Cmd::ZMScore { key, members } => cmd_zmscore(art, key, &members),
-        Cmd::ZRandMember { key, count, with_scores } => cmd_zrandmember(art, key, count, with_scores),
         Cmd::ZScore { key, member } => cmd_zscore(art, key, member),
         Cmd::ZRem { key, members } => cmd_zrem(art, key, &members),
         Cmd::ZIncrBy { key, delta, member } => cmd_zincrby(art, key, delta, member),
@@ -666,6 +701,11 @@ pub fn execute_sync(cmd: Cmd<'_>, art: &mut OxidArt) -> Frame {
         Cmd::BZPop { keys, max, .. } => zset::try_bzpop(art, &keys, max).unwrap_or(Frame::NullArray),
         // ── Should not reach here (handled in dispatch) ───────────────────
         Cmd::FlushDb
+        | Cmd::SRandMember { .. }
+        | Cmd::HRandField { .. }
+        | Cmd::ZRandMember { .. }
+        | Cmd::SMIsMember { .. }
+        | Cmd::ZMScore { .. }
         | Cmd::Ping(_)
         | Cmd::Quit
         | Cmd::Echo(_)
@@ -851,33 +891,33 @@ fn proc_rss() -> (u64, u64) {
     (kb("VmRSS:"), kb("RssAnon:"))
 }
 
-pub fn encode_krange(buf: &mut Vec<u8>, range: &oxidart::krange::RangeOut<'_>) {
+pub fn encode_krange(out: &mut Vec<u8>, range: &oxidart::krange::RangeOut<'_>) {
     use oxidart::krange::RangeVal;
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
-    encode_array_len(buf, 2 * range.len());
+    let mut reply = slices::Reply::new(out, slices::buf_max());
+    reply.array(2 * range.len());
     for (key, val) in range.iter() {
-        encode_bulk(buf, key);
+        reply.bulk(key);
         match val {
-            RangeVal::Bytes(b) => encode_bulk(buf, b.as_slice()),
-            RangeVal::Int(n) => encode_int_bulk(buf, n),
+            RangeVal::Bytes(b) => reply.value(b),
+            RangeVal::Int(n) => reply.int(n),
+        }
+        if reply.over() {
+            break;
         }
     }
+    reply.finish();
 }
 
 /// Réponse SCAN : [curseur, [clés…]], le curseur en bulk string décimale.
-pub fn encode_scan(buf: &mut Vec<u8>, cursor: u64, page: &oxidart::krange::ScanPage) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
-    encode_array_len(buf, 2);
-    encode_int_bulk(buf, cursor as i64);
-    encode_array_len(buf, page.len());
-    for key in page.iter() {
-        encode_bulk(buf, key);
-    }
+pub fn encode_scan(out: &mut Vec<u8>, cursor: u64, page: &oxidart::krange::ScanPage) {
+    let mut reply = scan::page_reply(out, cursor, page.len());
+    page.iter().for_each(|key| reply.bulk(key));
+    reply.finish();
 }
 
 fn mget_reply(out: &mut Vec<u8>, vals: &[Option<oxidart::krange::RangeVal<'_>>]) {
     use oxidart::krange::RangeVal;
-    let mut reply = slices::Reply::new(out, vals.len());
+    let mut reply = slices::Reply::new(out, slices::buf_for(vals.len(), slices::ITEM_MAX));
     reply.array(vals.len());
     for v in vals {
         match *v {
@@ -892,13 +932,28 @@ fn mget_reply(out: &mut Vec<u8>, vals: &[Option<oxidart::krange::RangeVal<'_>>])
     reply.finish();
 }
 
-/// Tampon de réponse à réserver avant d'exécuter `cmd` sous `maxmemory`
-/// ([`slices::buf_for`]) ; 0 : la réserve ordinaire de la connexion suffit.
+/// Place à prendre dans le budget de sortie avant d'exécuter `cmd` sous `maxmemory`, en plus
+/// de la réserve ordinaire de la connexion (0 : elle suffit). Majorant, d'après la commande
+/// seule : ce qui ne sert pas est rendu aussitôt.
 #[inline]
-pub fn reply_buf(cmd: &Cmd<'_>) -> usize {
+pub fn reply_need(cmd: &Cmd<'_>) -> usize {
+    use slices::{ITEM_MAX, buf_for, buf_max, reserve_for, work_max};
+    // taille des éléments inconnue (membres et clés recopiés)
+    let whole = |n: u64| if n > 1 { reserve_for(buf_max(), work_max()) } else { 0 };
     match cmd {
-        Cmd::MGet(keys) => slices::buf_for(keys.len()),
-        Cmd::HMGet { fields, .. } => slices::buf_for(fields.len()),
+        Cmd::MGet(keys) => reserve_for(buf_for(keys.len(), ITEM_MAX), 0),
+        Cmd::HMGet { fields, .. } => reserve_for(buf_for(fields.len(), ITEM_MAX), 0),
+        Cmd::SMIsMember { members, .. } => reserve_for(buf_for(members.len(), sset::FLAG), 0),
+        Cmd::ZMScore { members, .. } => reserve_for(buf_for(members.len(), zset::SCORE_MAX), 0),
+        Cmd::SRandMember { count: Some(n), .. }
+        | Cmd::HRandField { count: Some(n), .. }
+        | Cmd::ZRandMember { count: Some(n), .. } => whole(n.unsigned_abs()),
+        Cmd::LPop { count: Some(n), .. } | Cmd::SPop { count: Some(n), .. } | Cmd::ZPop { count: Some(n), .. } => whole(*n),
+        Cmd::LPos { count: Some(n), .. } => whole(if *n == 0 { u64::MAX } else { *n }),
+        Cmd::KRange { count, .. } => whole(*count as u64),
+        Cmd::ZSetOp { dest: None, .. } => whole(u64::MAX),
+        // page de `page_max` octets, en éléments puis encodée
+        Cmd::Scan { .. } | Cmd::SScan { .. } | Cmd::HScan { .. } | Cmd::ZScan { .. } => work_max(),
         _ => 0,
     }
 }

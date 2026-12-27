@@ -2,6 +2,9 @@
 use crate::prelude::*;
 
 use oxidart::OxidArt;
+use radixox_lib::shared_frame::{encode_array_len, encode_bulk, extend_encode};
+
+use super::slices::{self, Reply};
 use oxidart::error::TypeError;
 use oxidart::scommand::SPOPResult;
 use radixox_lib::shared_byte::SharedByte;
@@ -89,21 +92,82 @@ fn wrongtype() -> Frame {
     Frame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
 }
 
-pub fn cmd_smismember(art: &mut OxidArt, key: &[u8], members: &[&[u8]]) -> Frame {
-    match art.cmd_smismember(key, members) {
-        Ok(v) => Frame::Array(v.into_iter().map(|b| Frame::Integer(b as i64)).collect()),
-        Err(_) => wrongtype(),
+/// `:1\r\n`.
+pub const FLAG: usize = 4;
+
+pub fn smismember_reply(art: &mut OxidArt, key: &[u8], members: &[&[u8]], out: &mut Vec<u8>) {
+    let start = out.len();
+    let mut reply = Reply::new(out, slices::buf_for(members.len(), FLAG));
+    reply.array(members.len());
+    match art.smismember(key, members, |b| reply.raw(if b { b":1\r\n" } else { b":0\r\n" })) {
+        Ok(()) => reply.finish(),
+        // rien n'a été rendu : l'en-tête seul est à reprendre
+        Err(_) => {
+            out.truncate(start);
+            extend_encode(out, &wrongtype());
+        }
     }
 }
 
-pub fn cmd_srandmember(art: &mut OxidArt, key: &[u8], count: Option<i64>) -> Frame {
-    if count.is_some_and(|c| c < -radixox_lib::cmd::MAX_RAND_REPEAT) && art.type_of(key) == oxidart::value::RedisType::Set {
-        return Frame::Error("ERR value is out of range".into());
+/// Début commun de SRANDMEMBER / HRANDFIELD / ZRANDMEMBER : réponse ouverte (en-tête écrit)
+/// et nombre à tirer, ou `None` si la réponse est déjà faite. `len` : éléments de la clé
+/// (`Err` : mauvais type) ; `per` : bulk strings par élément.
+pub fn rand_reply<'o>(len: Result<usize, ()>, count: Option<i64>, per: usize, out: &'o mut Vec<u8>) -> Option<(Reply<'o>, i64)> {
+    let len = match len {
+        Ok(n) => n,
+        Err(()) => {
+            extend_encode(out, &wrongtype());
+            return None;
+        }
+    };
+    let Some(count) = count else {
+        if len == 0 {
+            out.extend_from_slice(b"$-1\r\n");
+            return None;
+        }
+        return Some((Reply::new(out, 0), 1));
+    };
+    if len > 0 && count < -radixox_lib::cmd::MAX_RAND_REPEAT {
+        extend_encode(out, &Frame::Error("ERR value is out of range".into()));
+        return None;
     }
-    match art.cmd_srandmember(key, count) {
-        Err(_) => wrongtype(),
-        Ok(v) if count.is_none() => v.into_iter().next().map_or(Frame::Null, Frame::BulkString),
-        Ok(v) => Frame::Array(v.into_iter().map(Frame::BulkString).collect()),
+    let n = if count < 0 { count.unsigned_abs() as usize } else { (count as u64).min(len as u64) as usize };
+    let n = if len == 0 { 0 } else { n };
+    // tirer sans doublon prend aussi un octet par élément
+    if slices::bounded() && n * per * slices::ITEM_MIN > slices::buf_max() {
+        slices::too_big(out);
+        return None;
+    }
+    let mut reply = Reply::new(out, slices::buf_max());
+    reply.array(n * per);
+    if n == 0 {
+        reply.finish();
+        return None;
+    }
+    Some((reply, count))
+}
+
+pub fn srandmember_reply(art: &mut OxidArt, key: &[u8], count: Option<i64>, out: &mut Vec<u8>) {
+    let len = art.cmd_scard(key).map(|n| n as usize).map_err(|_| ());
+    let Some((mut reply, n)) = rand_reply(len, count, 1, out) else { return };
+    let _ = art.srandmember(key, n, |m| {
+        reply.value(m);
+        !reply.over()
+    });
+    reply.finish();
+}
+
+/// SPOP avec un nombre, sous `maxmemory` : la réponse va dans `out` (le journal y lit les
+/// membres). Trop grosse : les membres déjà pris sont remis, comme si rien n'avait eu lieu.
+pub fn spop_reply(art: &mut OxidArt, key: &[u8], count: u64, out: &mut Vec<u8>) {
+    // réponse, puis `SREM` du journal et la liste de ses membres
+    match art.cmd_spop_max(key, count, slices::work_max() / 2) {
+        Ok(Some(v)) => {
+            encode_array_len(out, v.len());
+            v.iter().for_each(|m| encode_bulk(out, m));
+        }
+        Ok(None) => slices::too_big(out),
+        Err(_) => extend_encode(out, &wrongtype()),
     }
 }
 

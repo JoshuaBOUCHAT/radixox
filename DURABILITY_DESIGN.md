@@ -1307,51 +1307,54 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 - Tests : `uring/tests/failover.rs`, « `maxmemory` et réplicas » ; `tests/replication.rs`,
   `only_the_primary_evicts`.
 
-### 17.7 Commandes sous `maxmemory` (bugs 31 à 34)
+### 17.7 Commandes sous `maxmemory` (bugs 31 à 34) : **fait le 2026-12-27**
 
-- `MGET` et les autres lectures restent **atomiques** : tout est pris dans la même exécution.
-  **Tampon de taille fixe, rempli par les deux bouts** (utilisateur, 2026-12-27, pas codé), en une
-  passe : octets recopiés (en-têtes, petites valeurs) depuis le début ; descripteurs depuis la fin,
-  en sens inverse (« ce morceau du tampon », puis « cette grosse valeur dans la base », etc.).
-  **Les deux bouts se touchent : réponse annulée**, erreur. Rien n'est encore parti.
-  - La mémoire neuve d'une réponse est donc bornée d'avance, et le tampon ne bouge jamais (les
-    pointeurs vers lui restent bons). Il est réservé avant d'exécuter (`reserve_out`, qui existe) :
-    pas de place → la commande attend, sans avoir rien construit.
-  - **Deux seuils séparés.** Une valeur référencée est déjà allouée et au registre : elle ne coûte au
-    tampon que son descripteur, pas sa taille. Son propre plafond, bien plus large, ne vise que le
-    client lent : tant qu'il n'a pas tout reçu, une valeur supprimée ou évincée entre-temps ne peut
-    pas être rendue. La même clé répétée 1 000 fois compte 1 000 fois dans la somme alors qu'elle
-    n'est tenue qu'une fois : autre raison de garder ce plafond large.
-  - Existe déjà : file de segments et envoi par iovec (`conn::SegQ`), une seule grosse valeur par
-    réponse (`push_tail`), à partir de 16 Kio sous `maxmemory`.
-  - **Les descripteurs sont une liste de tranches, pas forcément des iovecs** (utilisateur,
-    2026-12-27) : « prends de là, puis de là ». Qui recompose est un choix de l'envoi.
-  - **Envoi, v1 : tout en `sendmsg`**, sans recopie partielle (utilisateur, 2026-12-27) : dès qu'un
-    envoi passe par des iovecs, y ajouter les petites tranches ne coûte pas d'appel de plus, alors
-    que les recopier demande un tampon à réserver et du code. Au plus 1 024 iovecs par appel, soit
-    environ 512 valeurs. À mesurer : une réponse faite seulement de petites valeurs (512 o à 4 Kio)
-    gagnerait peut-être à être recopiée en entier ; jamais un mélange des deux dans un envoi.
-  - Le seuil de référence ne dépend donc plus du coût des petits iovecs : il peut descendre près de
-    la taille d'un descripteur. 10 000 valeurs de 500 o : environ 220 Kio de tampon (descripteurs
-    de 16 o et en-têtes) au lieu de 5 Mio. Restent recopiées les valeurs rangées dans les nœuds,
-    qui n'ont pas de compteur de références.
-  - **Seuil de référence : 512 o** (utilisateur : 1 Kio, voire 512 o), séparé de `COPY_MAX` (4 Kio),
-    qui ne sert qu'à l'envoi des autres segments (Pub/Sub). Un seuil haut fait une marche absurde : dans 64 Kio, 21 valeurs de
-    3 Kio recopiées, mais 2 600 de 5 Kio référencées (25 o chacune : descripteur et en-tête). À 512 o,
-    le pire cas reste d'environ 125 valeurs pour 64 Kio, 2 000 pour 1 Mio.
-  - Un descripteur de 16 o couvre deux tranches : « le tampon jusqu'à telle position, puis cette
-    valeur ».
-  - Plafond des valeurs référencées : indispensable, le tampon ne les borne pas (1 Mio peut
-    désigner 205 Mio de valeurs de 5 Kio).
-  - À mesurer : taille du tampon, ce plafond, et le coût de 512 o (compteur à monter puis à
-    descendre, valeur relue à l'envoi, peut-être sortie du cache).
-  - Sans `maxmemory` : pas de plafond, comme aujourd'hui. `HGETALL`, `ZRANGE`… partent déjà en flux.
+- Les lectures restent **atomiques** : tout est pris dans la même exécution. Sans `maxmemory`, rien
+  ne change. Avec, une réponse va dans `out` jusqu'à 16 Kio (le cas courant), puis dans un **tampon de
+  taille fixe rempli par les deux bouts** (`exec/slices.rs`, `Slices` ; l'écriture passe par `Reply`) :
+  octets recopiés depuis le début, descripteurs de 16 o depuis la fin (« le tampon jusqu'à telle
+  position, puis cette valeur »). **Les deux bouts se touchent : réponse annulée**,
+  `-ERR reply too large under maxmemory, split the command into smaller ones`. Rien n'est encore parti.
+- **Réservation avant d'exécuter** (`exec::reply_need`, `reserve_reply`) : majorant d'après la
+  commande seule, dans le budget de sortie ; ce qui n'a pas servi est rendu aussitôt. Pas de place : la
+  commande attend, sans rien construire. Une grosse réponse à la fois par connexion. Tant qu'une
+  attend, les nouvelles réserves lui laissent sa place (`out_big_wait`), sinon un flot de petites
+  réponses la ferait attendre sans fin. Une réserve ne demande jamais plus que le budget.
+- **Deux plafonds séparés** : le tampon (moitié du budget de sortie, 16 Mio au plus : 1 Mio pour
+  `maxmemory` 64 Mio, 16 Mio dès 1 Gio) et les valeurs référencées (`maxmemory / 4` ; une clé répétée
+  compte à chaque fois). Les secondes sont déjà au registre : leur plafond ne vise que le client lent.
+- **Seuil de référence : 512 o** (`REF_MIN`), distinct de `COPY_MAX` (Pub/Sub). Les octets sans
+  compteur de références (petits Hash, membres de ZSet, clés) sont recopiés.
+- **Envoi tout en `sendmsg`**, 256 Kio au plus à la fois sous `maxmemory` : avec `MSG_WAITALL`, le CQE
+  n'arrive qu'à la fin, et un client qui lisait 15 Mio passait pour bloqué (fermé après 500 ms si
+  d'autres attendaient). L'en-tête `$len` d'une grosse valeur part dans le même envoi qu'elle.
+- Mesuré (CPU serveur par `MGET` de 200 valeurs, un cœur) contre la recopie entière : 512 o +20 %
+  (29 µs contre 24), 1 Kio +3 %, 4 Kio −13 %. 512 o gardé : deux fois plus de valeurs dans le même
+  tampon qu'à 1 Kio. Chemin ordinaire (`GET`, `MGET`, `HMGET` petits) : écarts dans le bruit.
+
+| Commandes | Sous `maxmemory` |
+|---|---|
+| `MGET`, `HMGET` | tranches ; refus au-delà des plafonds |
+| `GETRANGE` | dès 16 Kio, la partie demandée part de l'arbre, sans copie |
+| `SRANDMEMBER`, `HRANDFIELD`, `ZRANDMEMBER` | chaque tirage écrit aussitôt dans la réponse, sans liste (`kcommand::sample`, partout) ; refus |
+| `SMISMEMBER`, `ZMSCORE`, `LPOS … COUNT` | écrites au fil de l'eau ; refus |
+| `KRANGE`, `ZUNION`, `ZINTER`, `ZDIFF` | liste de travail bornée (moitié du tampon) ; refus |
+| `LPOP`, `RPOP`, `ZPOPMIN`, `ZPOPMAX` avec un nombre | taille vérifiée d'abord : refus sans rien retirer |
+| `SPOP` avec un nombre | trop gros : les membres déjà pris sont remis, refus |
+| `SCAN`, `HSCAN`, `SSCAN`, `ZSCAN` | page bornée aussi en octets (1/16 du tampon) : jamais refusées, plus d'appels |
+| `HGETALL`, `SMEMBERS`, `LRANGE`, `ZRANGE`, `KEYS` | déjà en flux |
+
+- Un rejeu (AOF, réplica) n'est jamais borné : il doit tout exécuter.
+- Tests : `uring/tests/replies.rs` (comparées aux réponses sans limite), `tests/maxmemory.rs`
+  (`*replies*` : reproductions de l'audit, base pleine).
+- Pas couvert : les listes de travail de `ZUNIONSTORE` et compagnie.
+- Constaté au passage, déjà là avant : à 64 Mio, `SO_SNDBUF` vaut 16 Kio, et sur la boucle locale une
+  grosse réponse tombe à 3 Mio/s (64 Kio : plus de 1 Gio/s). Écraser une valeur de 8 Mio répond `-OOM`.
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
   ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
   (`core::takes_no_room`) : TTL déjà posé, échéance passée, condition fausse, clé absente. Redis ne
   refuse ni l'un ni l'autre. Tests : `tests/maxmemory.rs`, `*_stays_under_the_limit`,
   `*_evicts_under_the_limit`, `expire_that_takes_no_room_is_never_refused`.
-- Reste : les lectures (bugs 31 et 34).
 
 ### 17.8 Master plus rapide que ses réplicas : **validé le 2026-12-26**
 

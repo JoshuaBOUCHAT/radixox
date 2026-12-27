@@ -112,19 +112,23 @@ pub fn zincrby_reply(art: &mut OxidArt, key: &[u8], delta: f64, member: &[u8], o
     }
 }
 
+/// Un score en bulk string, au plus.
+pub const SCORE_MAX: usize = 40;
+
 pub fn zmscore_reply(art: &mut OxidArt, key: &[u8], members: &[&[u8]], out: &mut Vec<u8>) {
-    use radixox_lib::shared_frame::{encode_array_len, extend_encode};
-    match art.cmd_zmscore(key, members) {
-        Ok(v) => {
-            encode_array_len(out, v.len());
-            for s in v {
-                match s {
-                    Some(s) => oxidart::zset::push_score_bulk(out, s),
-                    None => out.extend_from_slice(b"$-1\r\n"),
-                }
-            }
+    let start = out.len();
+    let mut reply = super::slices::Reply::new(out, super::slices::buf_for(members.len(), SCORE_MAX));
+    reply.array(members.len());
+    match art.zmscore(key, members, |s| match s {
+        Some(s) => reply.score(s),
+        None => reply.raw(b"$-1\r\n"),
+    }) {
+        Ok(()) => reply.finish(),
+        // rien n'a été rendu : l'en-tête seul est à reprendre
+        Err(t) => {
+            out.truncate(start);
+            radixox_lib::shared_frame::extend_encode(out, &wrongtype(t));
         }
-        Err(t) => extend_encode(out, &wrongtype(t)),
     }
 }
 
@@ -212,23 +216,40 @@ pub fn cmd_zremrange(art: &mut OxidArt, key: &[u8], range: ZRangeBy<'_>) -> Fram
     }
 }
 
-pub fn cmd_zmscore(art: &mut OxidArt, key: &[u8], members: &[&[u8]]) -> Frame {
-    match art.cmd_zmscore(key, members) {
-        Ok(v) => Frame::Array(v.into_iter().map(|s| s.map_or(Frame::Null, score_bulk)).collect()),
-        Err(t) => wrongtype(t),
-    }
+/// Sans count : un membre (nul si absent) ; avec : tableau (vide si absent).
+pub fn zrandmember_reply(art: &mut OxidArt, key: &[u8], count: Option<i64>, with_scores: bool, out: &mut Vec<u8>) {
+    // les scores ne sont rendus qu'avec un count
+    let with_scores = with_scores && count.is_some();
+    let len = art.cmd_zcard(key).map(|n| n as usize).map_err(|_| ());
+    let Some((mut reply, n)) = super::sset::rand_reply(len, count, 1 + with_scores as usize, out) else { return };
+    let _ = art.zrandmember(key, n, |m, s| {
+        reply.bulk(m);
+        if with_scores {
+            reply.score(s);
+        }
+        !reply.over()
+    });
+    reply.finish();
 }
 
-/// Sans count : un membre (nul si absent) ; avec : tableau (vide si absent).
-pub fn cmd_zrandmember(art: &mut OxidArt, key: &[u8], count: Option<i64>, with_scores: bool) -> Frame {
-    if count.is_some_and(|c| c < -radixox_lib::cmd::MAX_RAND_REPEAT) && art.type_of(key) == oxidart::value::RedisType::ZSet {
-        return Frame::Error("ERR value is out of range".into());
+/// ZPOPMIN / ZPOPMAX avec un nombre, sous `maxmemory` : trop pour une réponse, rien n'est
+/// retiré.
+pub fn zpop_reply(art: &mut OxidArt, key: &[u8], max: bool, count: u64, out: &mut Vec<u8>) {
+    use super::slices::{Reply, buf_max, too_big, work_max};
+    match art.zpop_bytes(key, max, count) {
+        // copie de chaque membre, puis la réponse
+        Ok((bytes, n)) if bytes + n * (SCORE_MAX + 24) > work_max() => return too_big(out),
+        Ok(_) => {}
+        Err(t) => return radixox_lib::shared_frame::extend_encode(out, &wrongtype(t)),
     }
-    match art.cmd_zrandmember(key, count) {
-        Ok(v) if count.is_none() => v.into_iter().next().map_or(Frame::Null, |(m, _)| Frame::BulkString(m)),
-        Ok(v) => pairs(v, with_scores),
-        Err(t) => wrongtype(t),
+    let v = art.cmd_zpop(key, max, count).unwrap_or_default();
+    let mut reply = Reply::new(out, buf_max());
+    reply.array(2 * v.len());
+    for (m, s) in &v {
+        reply.bulk(m);
+        reply.score(*s);
     }
+    reply.finish();
 }
 
 /// BZPOPMIN / BZPOPMAX sans attente : la première clé non vide, `[clé, membre, score]` ;
@@ -294,15 +315,24 @@ pub fn zsetop_reply(
     with_scores: bool,
     out: &mut Vec<u8>,
 ) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk, extend_encode};
+    use super::slices::{Reply, bounded, buf_max, too_big, work_max};
+    use radixox_lib::shared_frame::extend_encode;
+    if bounded() && art.zsetop_bytes(op, keys).is_ok_and(|n| n > work_max()) {
+        return too_big(out);
+    }
     let r = art.zsetop_with(op, keys, weights, agg, |res| {
-        encode_array_len(out, res.len() * if with_scores { 2 } else { 1 });
+        let mut reply = Reply::new(out, buf_max());
+        reply.array(res.len() * if with_scores { 2 } else { 1 });
         for &(s, m) in res {
-            encode_bulk(out, m);
+            reply.bulk(m);
             if with_scores {
-                oxidart::zset::push_score_bulk(out, s);
+                reply.score(s);
+            }
+            if reply.over() {
+                break;
             }
         }
+        reply.finish();
     });
     if let Err(t) = r {
         extend_encode(out, &wrongtype(t));

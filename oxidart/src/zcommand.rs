@@ -496,48 +496,59 @@ impl OxidArt {
         Ok(removed)
     }
 
-    /// ZMSCORE.
-    pub fn cmd_zmscore(&mut self, key: &[u8], members: &[&[u8]]) -> Result<Vec<Option<f64>>, RedisType> {
+    /// ZMSCORE : le score de chaque membre, dans l'ordre, donné à `f`.
+    pub fn zmscore(&mut self, key: &[u8], members: &[&[u8]], mut f: impl FnMut(Option<f64>)) -> Result<(), RedisType> {
         let Some(val) = self.get_ref(key) else {
-            return Ok(vec![None; members.len()]);
+            members.iter().for_each(|_| f(None));
+            return Ok(());
         };
         let zset = val.as_zset()?;
-        Ok(members.iter().map(|m| zset.score(m).map(decode_score)).collect())
+        members.iter().for_each(|m| f(zset.score(m).map(decode_score)));
+        Ok(())
     }
 
-    /// ZRANDMEMBER : `count > 0` = membres distincts (au plus tous), `count < 0` =
-    /// `|count|` tirages avec répétition ; sans count, un seul. Tirage uniforme par rang
-    /// (sélection O(log n)).
-    pub fn cmd_zrandmember(&mut self, key: &[u8], count: Option<i64>) -> Result<Vec<(SharedByte, f64)>, RedisType> {
-        use radixox_lib::rng;
-        let Some(val) = self.get_ref(key) else {
-            return Ok(Vec::new());
-        };
+    /// ZRANDMEMBER : `count > 0` = membres distincts (au plus tous), `count < 0` = `|count|`
+    /// tirages avec répétition, uniformes par rang (sélection O(log n)) ; donnés un à un à
+    /// `emit`, jusqu'à `false`.
+    pub fn zrandmember(&mut self, key: &[u8], count: i64, mut emit: impl FnMut(&[u8], f64) -> bool) -> Result<(), RedisType> {
+        let Some(val) = self.get_ref(key) else { return Ok(()) };
         let zset = val.as_zset()?;
         let len = zset.len();
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let at = |r: usize| {
-            let (s, m) = zset.iter_from(r).next().expect("rang dans le ZSet");
-            (SharedByte::from_slice(m), decode_score(s))
-        };
-        Ok(match count {
-            None => vec![at(rng::below(len as u64) as usize)],
-            Some(c) if c < 0 => (0..c.unsigned_abs()).map(|_| at(rng::below(len as u64) as usize)).collect(),
-            Some(c) if c as usize >= len => zset.iter().map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect(),
-            Some(c) => {
-                // rangs distincts (Floyd) : c tirages, sans rejet
-                let mut picked = alloc::collections::BTreeSet::new();
-                for j in len - c as usize..len {
-                    let r = rng::below(j as u64 + 1) as usize;
-                    if !picked.insert(r) {
-                        picked.insert(j);
-                    }
-                }
-                picked.into_iter().map(at).collect()
-            }
+        crate::kcommand::sample(
+            len,
+            count,
+            |rnd| zset.iter_from((rnd % len as u64) as usize).next().expect("rang dans le ZSet"),
+            |f| zset.iter().for_each(f),
+            |&(_, m)| m,
+            &mut |(s, m)| emit(m, decode_score(s)),
+        );
+        Ok(())
+    }
+
+    /// Octets de travail d'un ZUNION / ZINTER / ZDIFF au plus ([`zsetop_with`](Self::zsetop_with)).
+    pub fn zsetop_bytes(&mut self, op: ZOp, keys: &[&[u8]]) -> Result<usize, RedisType> {
+        /// Une entrée du résultat ; en plus, pour ZUNION, sa place dans la table (à moitié vide).
+        const ITEM: usize = size_of::<(f64, &[u8])>();
+        const SLOT: usize = 2 * (size_of::<(&[u8], u32)>() + 1);
+        let ins = self.zop_inputs(keys)?;
+        Ok(match op {
+            ZOp::Union => ins.iter().map(ZInput::len).sum::<usize>() * (ITEM + SLOT),
+            ZOp::Inter => ins.iter().map(ZInput::len).min().unwrap_or(0) * ITEM,
+            ZOp::Diff => ins.first().map_or(0, ZInput::len) * ITEM,
         })
+    }
+
+    /// Octets de membres que ZPOPMIN / ZPOPMAX `count` retirerait, et leur nombre.
+    pub fn zpop_bytes(&mut self, key: &[u8], max: bool, count: u64) -> Result<(usize, usize), RedisType> {
+        let Some(val) = self.get_ref(key) else { return Ok((0, 0)) };
+        let zset = val.as_zset()?;
+        let n = count.min(zset.len() as u64) as usize;
+        let bytes = if max {
+            zset.iter_back_from_n(zset.len().wrapping_sub(1), n).take(n).map(|(_, m)| m.len()).sum()
+        } else {
+            zset.iter_from_n(0, n).take(n).map(|(_, m)| m.len()).sum()
+        };
+        Ok((bytes, n))
     }
 
     /// ZCARD.
@@ -919,25 +930,29 @@ impl OxidArt {
         Ok(n)
     }
 
-    /// Page de ZSCAN : jusqu'à `count` entrées examinées strictement après `from`
+    /// Page de ZSCAN : jusqu'à `count` entrées (ou environ `bytes` octets) examinées strictement après `from`
     /// (`(score encodé, membre)`), dans l'ordre du ZSet ; et la position où reprendre
     /// (`None` : fini). Un petit ZSet (ou qui tient dans `count`) est rendu en entier.
-    pub fn zscan_page(&mut self, key: &[u8], from: Option<(u64, &[u8])>, count: usize) -> Result<(Vec<(SharedByte, f64)>, Option<(u64, Vec<u8>)>), RedisType> {
+    pub fn zscan_page(&mut self, key: &[u8], from: Option<(u64, &[u8])>, count: usize, bytes: usize) -> Result<(Vec<(SharedByte, f64)>, Option<(u64, Vec<u8>)>), RedisType> {
         let Some(v) = self.get_ref(key) else { return Ok((Vec::new(), None)) };
         let zset = v.as_zset()?;
         let all = |z: &ZSet| z.iter().map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect::<Vec<_>>();
-        if from.is_none() && (matches!(zset, ZSet::Small(_)) || zset.len() <= count) {
+        if from.is_none() && (matches!(zset, ZSet::Small(_)) || zset.len() <= count && bytes == usize::MAX) {
             return Ok((all(zset), None));
         }
         let start = match from {
             None => 0,
             Some((fs, fm)) => zset.lower_bound(|s, m| if (s, m) <= (fs, fm) { Ordering::Greater } else { Ordering::Less }),
         };
-        let mut out = Vec::with_capacity(count.min(zset.len().saturating_sub(start)));
-        let mut last = None;
+        let mut out = Vec::with_capacity(count.min(zset.len().saturating_sub(start)).min(bytes / 64));
+        let (mut last, mut used) = (None, 0);
         for (s, m) in zset.iter_from_n(start, count).take(count) {
             out.push((SharedByte::from_slice(m), decode_score(s)));
             last = Some((s, m));
+            used += m.len() + crate::scommand::PAGE_ITEM;
+            if used >= bytes {
+                break;
+            }
         }
         let next = (start + out.len() < zset.len()).then(|| last.map(|(s, m)| (s, m.to_vec()))).flatten();
         Ok((out, next))

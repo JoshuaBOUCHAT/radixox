@@ -207,6 +207,31 @@ impl OxidArt {
         Ok(SPOPResult::Multiple(popped))
     }
 
+    /// SPOP `count`, si les membres retirés tiennent dans `bytes` octets (en-têtes et liste
+    /// compris) ; sinon ils sont remis et le résultat est `None`.
+    pub fn cmd_spop_max(&mut self, key: &[u8], count: u64, bytes: usize) -> Result<Option<Vec<SharedByte>>, RedisType> {
+        if self.set_view(key)?.is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        let Ok(Some(mut set)) = self.set_mut(key) else { return Ok(Some(Vec::new())) };
+        let (mut out, mut used) = (Vec::new(), 0);
+        while (out.len() as u64) < count
+            && let Some(m) = set.pop(radixox_lib::rng::u64())
+        {
+            used += m.len() + PAGE_ITEM;
+            out.push(m);
+            if used > bytes {
+                // le Set existe encore, même vidé : son TTL reste
+                let _ = self.cmd_sadd(key, &out, None);
+                return Ok(None);
+            }
+        }
+        if set.len() == 0 {
+            self.del(key);
+        }
+        Ok(Some(out))
+    }
+
     pub fn cmd_sadd(
         &mut self,
         key: &[u8],
@@ -291,38 +316,30 @@ fn parse_u32(data: &[u8]) -> Option<u32> {
 }
 
 impl OxidArt {
-    /// SMISMEMBER : appartenance de chaque membre.
-    pub fn cmd_smismember(&mut self, key: &[u8], members: &[&[u8]]) -> Result<Vec<bool>, RedisType> {
-        let Some(s) = self.set_view(key)? else {
-            return Ok(vec![false; members.len()]);
-        };
-        Ok(members.iter().map(|m| s.contains(m)).collect())
+    /// SMISMEMBER : appartenance de chaque membre, dans l'ordre, donnée à `f`.
+    pub fn smismember(&mut self, key: &[u8], members: &[&[u8]], mut f: impl FnMut(bool)) -> Result<(), RedisType> {
+        let s = self.set_view(key)?;
+        members.iter().for_each(|m| f(s.as_ref().is_some_and(|s| s.contains(m))));
+        Ok(())
     }
 
-    /// SRANDMEMBER : `count` comme Redis (négatif : avec répétitions), `None` : un membre.
-    pub fn cmd_srandmember(&mut self, key: &[u8], count: Option<i64>) -> Result<Vec<SharedByte>, RedisType> {
-        let Some(s) = self.set_view(key)? else {
-            return Ok(Vec::new());
-        };
-        let len = s.len() as usize;
-        if len == 0 || count == Some(0) {
-            return Ok(Vec::new());
-        }
-        let one = |rnd: u64| -> &SharedByte {
-            match s {
+    /// SRANDMEMBER : `count` comme Redis (négatif : avec répétitions) ; membres donnés un à un
+    /// à `emit`, jusqu'à `false`.
+    pub fn srandmember(&mut self, key: &[u8], count: i64, mut emit: impl FnMut(&SharedByte) -> bool) -> Result<(), RedisType> {
+        let Some(s) = self.set_view(key)? else { return Ok(()) };
+        crate::kcommand::sample(
+            s.len() as usize,
+            count,
+            |rnd| match s {
                 SetView::Small(e) => &e[(rnd % e.len() as u64) as usize][0],
                 SetView::Tree(root, _) => valart().set_random(root, rnd).expect("Set non vide"),
-            }
-        };
-        let picked = crate::kcommand::sample(
-            len,
-            count.unwrap_or(1),
-            one,
-            // SAFETY: comme `cmd_hrandfield` : les membres vivent autant que la vue.
-            |v| s.for_each(|m| v.push(unsafe { &*(m as *const SharedByte) })),
+            },
+            // SAFETY: les membres vivent autant que la vue ; rien n'est modifié ici.
+            |f| s.for_each(|m| f(unsafe { &*(m as *const SharedByte) })),
             |m| m.as_slice(),
+            &mut |m| emit(m),
         );
-        Ok(picked.into_iter().cloned().collect())
+        Ok(())
     }
 
     /// SMOVE : `Err` si `src` ou `dst` tient un autre type ; `Ok(true)` si le membre a
@@ -346,6 +363,15 @@ impl OxidArt {
     }
 }
 
+/// Place d'une entrée dans une page, hors de ses octets.
+pub(crate) const PAGE_ITEM: usize = 32;
+
+/// Coût d'un membre ou d'une valeur dans une page bornée en octets (`bytes`) : une grosse
+/// valeur part sans copie, elle ne compte que pour un seizième.
+pub(crate) fn page_cost(v: &[u8]) -> usize {
+    PAGE_ITEM + if v.len() < 512 { v.len() } else { 32 + v.len() / 16 }
+}
+
 /// Page de SSCAN / HSCAN : entrées retenues, et position de reprise (clé d'ordre,
 /// membre), `None` à la fin.
 pub type ScanOut<T> = (Vec<T>, Option<(u64, Vec<u8>)>);
@@ -359,6 +385,7 @@ impl OxidArt {
         from: Option<(u64, &[u8])>,
         count: usize,
         budget: usize,
+        bytes: usize,
         mut keep: impl FnMut(&[u8]) -> bool,
     ) -> Result<ScanOut<SharedByte>, RedisType> {
         let Some(s) = self.set_view(key)? else {
@@ -371,14 +398,15 @@ impl OxidArt {
                 None,
             )),
             SetView::Tree(root, _) => {
-                let (mut out, mut seen, mut last) = (Vec::new(), 0usize, None);
+                let (mut out, mut seen, mut last, mut used) = (Vec::new(), 0usize, None, 0usize);
                 let (count, budget) = (count.max(1), budget.max(1));
                 valart().set_scan(root, from, |m| {
                     seen += 1;
                     if keep(m) {
                         out.push(m.clone());
+                        used += page_cost(m);
                     }
-                    let go = out.len() < count && seen < budget;
+                    let go = out.len() < count && seen < budget && used < bytes;
                     if !go {
                         last = Some((valart().scan_order_key(m), m.as_slice().to_vec()));
                     }

@@ -166,55 +166,141 @@ impl OxidArt {
     }
 }
 
-/// Tirage de SRANDMEMBER / HRANDFIELD parmi `len` éléments (`len > 0`), comme Redis :
+/// Tirage de SRANDMEMBER / HRANDFIELD / ZRANDMEMBER parmi `len` éléments, comme Redis :
 /// `count` négatif, avec répétitions ; positif, distincts, au plus `len`. `one` tire un
-/// élément au hasard (descente aléatoire, pas forcément uniforme), `all` les énumère,
-/// `id` est l'identité d'un élément (membre, champ).
+/// élément au hasard (descente aléatoire, pas forcément uniforme), `all` les énumère, `id`
+/// désigne un élément (sa place en mémoire suffit). Chacun est donné à `emit` aussitôt tiré,
+/// jusqu'à ce qu'il réponde `false` : rien n'est gardé, à part un octet par élément distinct
+/// demandé.
 pub(crate) fn sample<'a, T: Copy>(
     len: usize,
     count: i64,
     one: impl Fn(u64) -> T,
-    all: impl FnOnce(&mut Vec<T>),
+    all: impl Fn(&mut dyn FnMut(T)),
     id: impl Fn(&T) -> &'a [u8],
-) -> Vec<T> {
+    emit: &mut dyn FnMut(T) -> bool,
+) {
     use radixox_lib::rng;
+    if len == 0 || count == 0 {
+        return;
+    }
     if count < 0 {
-        return (0..count.unsigned_abs()).map(|_| one(rng::u64())).collect();
-    }
-    let count = count as usize;
-    let shuffled = |mut v: Vec<T>| {
-        // Fisher-Yates partiel : les `count` premiers
-        for i in 0..count.min(v.len()) {
-            let j = i + rng::below((v.len() - i) as u64) as usize;
-            v.swap(i, j);
+        for _ in 0..count.unsigned_abs() {
+            if !emit(one(rng::u64())) {
+                return;
+            }
         }
-        v.truncate(count);
-        v
+        return;
+    }
+    let mut need = (count as u64).min(len as u64) as usize;
+    // Énumération : chaque élément retenu avec la probabilité `need / left` (tirage
+    // séquentiel, uniforme, sans mémoire), `left` éléments restant à voir hors `skip`.
+    let pick = |mut left: usize, mut need: usize, skip: &dyn Fn(&T) -> bool, emit: &mut dyn FnMut(T) -> bool| {
+        all(&mut |x| {
+            if need == 0 || skip(&x) {
+                return;
+            }
+            if (rng::below(left.max(1) as u64) as usize) < need {
+                need = if emit(x) { need - 1 } else { 0 };
+            }
+            left = left.saturating_sub(1);
+        })
     };
-    if count >= len {
-        let mut v = Vec::with_capacity(len);
-        all(&mut v);
-        return v;
+    if need * 3 >= len {
+        return pick(len, need, &|_| false, emit);
     }
-    if count * 3 >= len {
-        let mut v = Vec::with_capacity(len);
-        all(&mut v);
-        return shuffled(v);
-    }
-    // peu d'éléments parmi beaucoup : tirages sans doublon, puis repli sur l'énumération
-    // si la descente aléatoire tombe trop souvent sur les mêmes
-    let mut seen = alloc::collections::BTreeSet::new();
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count.saturating_mul(16).saturating_add(64) {
+    // Peu d'éléments parmi beaucoup : tirages sans doublon. Filtre de 8 bits par élément
+    // plutôt qu'un ensemble : au pire un élément sur huit passe pour déjà tiré ; graine
+    // aléatoire à chaque appel, donc aucun n'est défavorisé.
+    let seed = rng::u64() | 1;
+    let bits = need * 8;
+    let mut seen = alloc::vec![0u8; need];
+    let bit = |x: &T| {
+        let b = id(x);
+        let h = (b.as_ptr() as u64 ^ (b.len() as u64) << 48).wrapping_add(seed) as u128 * 0x9e37_79b9_7f4a_7c15;
+        let h = ((h >> 64) as u64 ^ h as u64).wrapping_mul(seed);
+        let i = ((h as u128 * bits as u128) >> 64) as usize;
+        (i / 8, 1u8 << (i % 8))
+    };
+    for _ in 0..need.saturating_mul(16).saturating_add(64) {
         let x = one(rng::u64());
-        if seen.insert(id(&x)) {
-            out.push(x);
-            if out.len() == count {
-                return out;
+        let (i, m) = bit(&x);
+        if seen[i] & m == 0 {
+            seen[i] |= m;
+            need -= 1;
+            if !emit(x) || need == 0 {
+                return;
             }
         }
     }
-    let mut v = Vec::with_capacity(len);
-    all(&mut v);
-    shuffled(v)
+    // la descente tombe trop souvent sur les mêmes : le reste par énumération
+    let skip = |x: &T| {
+        let (i, m) = bit(x);
+        seen[i] & m != 0
+    };
+    let mut left = 0;
+    all(&mut |x| left += !skip(&x) as usize);
+    pick(left, need, &skip, emit);
+}
+
+#[cfg(test)]
+mod tests {
+    #[allow(unused_imports)]
+    use alloc::{vec, vec::Vec};
+
+    use super::sample;
+
+    /// Tirages de `count` parmi `n` ; `one` : `rnd` → élément.
+    fn draw(items: &[Vec<u8>], count: i64, one: impl Fn(u64) -> usize, stop: usize) -> Vec<usize> {
+        let mut got = Vec::new();
+        sample(
+            items.len(),
+            count,
+            |r| (one(r), items[one(r)].as_slice()),
+            |f| items.iter().enumerate().for_each(|(i, m)| f((i, m.as_slice()))),
+            |x| x.1,
+            &mut |x: (usize, &[u8])| {
+                got.push(x.0);
+                got.len() < stop
+            },
+        );
+        got
+    }
+
+    fn distinct(mut v: Vec<usize>) -> usize {
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    }
+
+    #[test]
+    fn sample_is_distinct_uniform_and_stops() {
+        let items: Vec<Vec<u8>> = (0..100u32).map(|i| i.to_be_bytes().to_vec()).collect();
+        let any = |r: u64| (r % 100) as usize;
+        // 5 et 30 : filtre ; 50 et 99 : énumération
+        for count in [5, 30, 50, 99] {
+            let mut seen = vec![0u32; 100];
+            let rounds = 4000;
+            for _ in 0..rounds {
+                let got = draw(&items, count, any, usize::MAX);
+                assert_eq!((got.len(), distinct(got.clone())), (count as usize, count as usize));
+                got.iter().for_each(|&i| seen[i] += 1);
+            }
+            let want = rounds as f64 * count as f64 / 100.0;
+            // écart-type au plus √want : 6 de large
+            assert!(seen.iter().all(|&n| (n as f64 - want).abs() < 6.0 * want.sqrt()), "{count} : {seen:?}");
+        }
+        assert_eq!(draw(&items, 1000, any, usize::MAX), (0..100).collect::<Vec<_>>());
+        assert_eq!(draw(&items, -1000, any, usize::MAX).len(), 1000);
+        assert_eq!(draw(&items, 0, any, usize::MAX), []);
+        assert_eq!(draw(&[], 5, any, usize::MAX), []);
+        for count in [-50, 20, 50, 100] {
+            assert_eq!(draw(&items, count, any, 7).len(), 7, "arrêté : {count}");
+        }
+        // descente qui tombe toujours sur les mêmes : le reste par énumération, sans doublon
+        for _ in 0..200 {
+            let got = draw(&items, 30, |r| (r % 3) as usize, usize::MAX);
+            assert_eq!((got.len(), distinct(got)), (30, 30));
+        }
+    }
 }

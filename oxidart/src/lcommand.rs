@@ -123,6 +123,22 @@ impl OxidArt {
         Ok(Some(out))
     }
 
+    /// Longueurs des éléments que LPOP / RPOP `count` retirerait, dans l'ordre.
+    pub fn lpop_lens(&mut self, key: &[u8], end: End, count: u64, mut f: impl FnMut(usize)) -> Result<(), RedisType> {
+        let Some(idx) = self.list_idx(key)? else { return Ok(()) };
+        let l = list_ref(idx);
+        let mut c = if end == End::Left { l.first_cursor() } else { l.last_cursor() };
+        let mut n = 0;
+        while let Some(at) = c
+            && n < count
+        {
+            f(list::value(at).len());
+            n += 1;
+            c = if end == End::Left { list::next(at) } else { list::prev(at) };
+        }
+        Ok(())
+    }
+
     pub fn cmd_llen(&mut self, key: &[u8]) -> Result<u32, RedisType> {
         Ok(self.list_idx(key)?.map_or(0, |i| list_ref(i).len()))
     }
