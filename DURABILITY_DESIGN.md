@@ -1332,8 +1332,16 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
     la taille d'un descripteur. 10 000 valeurs de 500 o : environ 220 Kio de tampon (descripteurs
     de 16 o et en-têtes) au lieu de 5 Mio. Restent recopiées les valeurs rangées dans les nœuds,
     qui n'ont pas de compteur de références.
-  - À mesurer : taille du tampon, plafond des valeurs référencées, seuil de référence (compteur à
-    monter puis à descendre, valeur relue à l'envoi, peut-être sortie du cache).
+  - **Seuil de référence : 512 o** (utilisateur : 1 Kio, voire 512 o), séparé de `COPY_MAX` (4 Kio),
+    qui ne sert qu'à l'envoi. Un seuil haut fait une marche absurde : dans 64 Kio, 21 valeurs de
+    3 Kio recopiées, mais 2 600 de 5 Kio référencées (25 o chacune : descripteur et en-tête). À 512 o,
+    le pire cas reste d'environ 125 valeurs pour 64 Kio, 2 000 pour 1 Mio.
+  - Un descripteur de 16 o couvre deux tranches : « le tampon jusqu'à telle position, puis cette
+    valeur ».
+  - Plafond des valeurs référencées : indispensable, le tampon ne les borne pas (1 Mio peut
+    désigner 205 Mio de valeurs de 5 Kio).
+  - À mesurer : taille du tampon, ce plafond, et le coût de 512 o (compteur à monter puis à
+    descendre, valeur relue à l'envoi, peut-être sortie du cache).
   - Sans `maxmemory` : pas de plafond, comme aujourd'hui. `HGETALL`, `ZRANGE`… partent déjà en flux.
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
   ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
