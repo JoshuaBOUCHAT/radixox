@@ -127,7 +127,7 @@ fn an_interrupted_dump_does_not_refuse_the_next_blocks() {
     net.settle();
     // même source, autre connexion : dump commencé, jamais fini
     let s = net.n[1].connect();
-    Net::cmd(&mut net.n[1], s, format!("RXHELLO {id}\r\nRXLOAD BEGIN 1000\r\nRXLOAD DATA abc\r\n").as_bytes());
+    Net::cmd(&mut net.n[1], s, format!("RXHELLO {id}\r\nRXLOAD BEGIN 5 1000\r\nRXLOAD DATA abc\r\n").as_bytes());
     let info = Net::cmd(&mut net.n[1], s, b"INFO\r\n");
     assert_eq!(info_field(&info, "master_sync_in_progress").as_deref(), Some("1"), "{info}");
     net.n[1].peers.get_mut(&s).unwrap().eof = true;
@@ -505,4 +505,205 @@ fn traffic(net: &mut Net, rng: &mut Rng, at: usize, rounds: usize) {
     net.settle();
     net.n[at].peers.get_mut(&c).unwrap().eof = true;
     net.settle();
+}
+
+// ── Synchronisation complète (§17.4) ────────────────────────────────────────
+
+/// De quoi charger en beaucoup de tranches (`LOAD_SLICE` de 4 Kio dans les tests).
+fn fill(net: &mut Net, i: usize, keys: usize) {
+    let c = net.n[i].connect();
+    for k in 0..keys {
+        net.n[i].send(c, format!("SET plein:{k} {k}{}\r\n", "x".repeat(100)).as_bytes());
+    }
+    net.n[i].settle();
+    net.n[i].peers.get_mut(&c).unwrap().eof = true;
+    net.n[i].settle();
+    net.pump();
+}
+
+/// Avance jusqu'à ce que le nœud `i` charge son dump, sans aller au bout.
+fn until_loading(net: &mut Net, i: usize) {
+    for _ in 0..100_000 {
+        if net.n[i].core.sync_loading() {
+            return;
+        }
+        net.step();
+    }
+    panic!("le nœud {i} ne charge rien");
+}
+
+/// Écritures pendant toute la synchronisation (save, envoi, chargement, rejeu) : les blocs
+/// partent avec le dump, la source ne garde rien, le réplica finit identique. Avec l'AOF, le
+/// dump et ces blocs sont ses fichiers : relancé dessus, il a le même état.
+#[test]
+fn blocks_travel_with_the_dump() {
+    for with_aof in [false, true] {
+        let base = small();
+        let (mut net, dir) = cluster("fs-blocks", 2, base.clone());
+        let aof_dir = dir.join("aof1");
+        if with_aof {
+            net.n[1] = fake_with_aof(&aof_dir, node_cfg(&base, &dir, 1));
+        }
+        fill(&mut net, 0, 2_000);
+        let c = net.n[0].connect();
+        net.n[0].send(c, b"REPLICATE 127.0.0.1 7001\r\n");
+        let (mut n, mut during, mut loading) = (0, 0, 0);
+        let mut quiet = 0;
+        // deux cents tours après la fin du chargement
+        while quiet < 200 {
+            net.n[0].send(c, format!("SET n{n} {}\r\nINCR total\r\n", "y".repeat(50)).as_bytes());
+            n += 1;
+            net.step();
+            during += u32::from(net.n[0].core.bgsave_running());
+            loading += u32::from(net.n[1].core.sync_loading());
+            quiet = if loading > 0 && !net.n[1].core.sync_loading() { quiet + 1 } else { 0 };
+            assert!(n < 100_000, "synchronisation sans fin");
+        }
+        assert!(during > 5 && loading > 20, "save {during} tours, chargement {loading} tours");
+        net.settle_all();
+        seconds(&mut net, 2);
+        assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()));
+        assert_eq!(ask(&mut net, 1, "GET total"), format!("${}\r\n{n}\r\n", n.to_string().len()));
+        net.assert_same("après la synchronisation");
+        let seq = info(&mut net, 0, "repl_seq");
+        assert!(info(&mut net, 0, "replica0").contains(&format!("seq={seq},lag_bytes=0")), "tout est acquitté");
+        for name in ["replica-sync.rxdb.tmp", "replica-sync.rxj.tmp"] {
+            assert!(!dir.join("n1").join(name).exists(), "{name} oublié");
+        }
+        if with_aof {
+            let want = state(&mut net.n[1].core.art);
+            net.cut();
+            net.n[1] = fake_recover(&aof_dir, node_cfg(&base, &dir, 1));
+            assert_eq!(info(&mut net, 1, "repl_seq"), seq);
+            assert_eq!(state(&mut net.n[1].core.art), want, "relancé sur ses fichiers");
+            seconds(&mut net, 3);
+            assert_eq!(syncs(&mut net, 0), ("1".into(), "1".into()), "repris sans dump");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Pendant le chargement : les clés ne sont pas lisibles, le reste répond, pas de promotion
+/// ni de save ; `WAIT` ne compte pas ce réplica.
+#[test]
+fn a_loading_replica_answers_loading() {
+    let (mut net, dir) = cluster("fs-loading", 2, small());
+    fill(&mut net, 0, 2_000);
+    let c = net.n[0].connect();
+    let r = net.n[1].connect();
+    net.n[0].send(c, b"REPLICATE 127.0.0.1 7001\r\n");
+    until_loading(&mut net, 1);
+    net.n[0].take(c);
+    net.n[0].send(c, b"SET b 2\r\nWAIT 1 0\r\n");
+    let cmds = ["GET a", "DBSIZE", "SAVE", "BGSAVE", "DEBUG DIGEST", "REPLICAOF NO ONE", "FLUSHALL"];
+    net.n[1].send(r, format!("PING\r\n{}\r\nECHO x\r\n", cmds.join("\r\n")).as_bytes());
+    let mut got = String::new();
+    while got.matches("\r\n").count() < cmds.len() + 3 {
+        net.step();
+        got += &net.n[1].take(r);
+        assert!(net.n[1].core.sync_loading(), "chargement trop court pour le test : {got}");
+    }
+    assert!(got.starts_with("+PONG\r\n-LOADING ") && got.ends_with("$1\r\nx\r\n"), "{got}");
+    assert_eq!(got.matches("-LOADING ").count(), cmds.len(), "{got}");
+    assert_eq!(net.n[0].take(c), "+OK\r\n", "WAIT attend");
+    net.settle_all();
+    assert_eq!(net.n[0].take(c), ":1\r\n");
+    assert_eq!(ask(&mut net, 1, "GET b"), "$1\r\n2\r\n");
+    net.assert_same("chargé");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// La source disparaît en plein chargement : le réplica le finit, puis reprend par un patch,
+/// ou se laisse promouvoir.
+#[test]
+fn a_full_dump_is_loaded_even_if_the_source_leaves() {
+    for promoted in [false, true] {
+        let (mut net, dir) = cluster("fs-leave", 2, small());
+        fill(&mut net, 0, 2_000);
+        let c = net.n[0].connect();
+        net.n[0].send(c, b"REPLICATE 127.0.0.1 7001\r\n");
+        until_loading(&mut net, 1);
+        net.cut();
+        net.down = true;
+        // la source revient avant la fin du chargement : refusée, elle réessaiera
+        net.n[0].send(c, b"SET apres 1\r\n");
+        net.settle_all();
+        assert_eq!(info(&mut net, 1, "loading"), "0");
+        assert_eq!(info(&mut net, 1, "role"), "replica");
+        assert!(ask(&mut net, 1, "GET plein:1999").contains("1999x"));
+        if promoted {
+            assert_eq!(ask(&mut net, 1, "REPLICAOF NO ONE"), "+OK\r\n");
+            assert_eq!(ask(&mut net, 1, "SET a promu"), "+OK\r\n");
+        } else {
+            net.down = false;
+            seconds(&mut net, 3);
+            assert_eq!(syncs(&mut net, 0), ("1".into(), "1".into()));
+            net.assert_same("repris");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Save de la source en échec après l'envoi des premiers blocs : la cible jette tout au dump
+/// suivant.
+#[test]
+fn a_failed_save_restarts_the_sync() {
+    let (mut net, dir) = cluster("fs-fail", 2, small());
+    fill(&mut net, 0, 2_000);
+    let c = net.n[0].connect();
+    net.n[0].send(c, b"REPLICATE 127.0.0.1 7001\r\n");
+    while !net.n[0].core.bgsave_running() {
+        net.step();
+    }
+    for i in 0..5 {
+        net.n[0].send(c, format!("SET pendant{i} 1\r\n").as_bytes());
+        net.step();
+    }
+    assert!(net.n[0].core.bgsave_running());
+    net.n[0].save_fails = true;
+    net.settle_all();
+    assert!(!net.n[0].save_fails, "aucune écriture n'a échoué");
+    seconds(&mut net, 3);
+    assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()), "même connexion");
+    assert_eq!(info(&mut net, 0, "connected_replicas"), "1");
+    net.assert_same("second dump");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Dump illisible (un octet changé en route) : tout est vidé, la source l'apprend, et le
+/// serveur attend un autre dump. Le même, intact, se charge.
+#[test]
+fn a_corrupt_dump_is_thrown_away() {
+    let (mut net, dir) = cluster("fs-corrupt", 2, small());
+    fill(&mut net, 0, 2_000);
+    assert_eq!(ask(&mut net, 0, "SAVE"), "+OK\r\n");
+    let good = std::fs::read(dir.join("n0").join("dump.rxd")).unwrap();
+    let push = |net: &mut Net, dump: &[u8], id: char| {
+        let s = net.n[1].connect();
+        let hello = format!("RXHELLO {}\r\nRXLOAD BEGIN 0 0\r\n", id.to_string().repeat(40));
+        net.n[1].send(s, hello.as_bytes());
+        net.n[1].send(s, format!("*3\r\n$6\r\nRXLOAD\r\n$4\r\nDATA\r\n${}\r\n", dump.len()).as_bytes());
+        net.n[1].send(s, dump);
+        net.n[1].send(s, format!("\r\nRXLOAD END {}\r\nRXTICK 5\r\n", dump.len()).as_bytes());
+        net.n[1].settle();
+        let closed = !net.n[1].peers.contains_key(&s);
+        let got = if closed { net.n[1].closed.pop().unwrap().1 } else { net.n[1].take(s).into_bytes() };
+        if !closed {
+            net.n[1].peers.get_mut(&s).unwrap().eof = true;
+            net.settle();
+        }
+        (closed, String::from_utf8(got).unwrap())
+    };
+    ask(&mut net, 1, "SET vieux 1");
+    let mut bad = good.clone();
+    let n = bad.len();
+    bad[n - 3] ^= 1;
+    let (closed, got) = push(&mut net, &bad, 'a');
+    assert!(closed && got.starts_with(":-1\r\n+OK\r\n+OK\r\n-ERR RXLOAD") && got.matches("\r\n").count() == 4, "{got}");
+    assert_eq!(ask(&mut net, 1, "DBSIZE"), ":0\r\n");
+    assert_eq!(info(&mut net, 1, "master_replid"), "0".repeat(40));
+    let (closed, got) = push(&mut net, &good, 'b');
+    assert_eq!((closed, got.as_str()), (false, ":-1\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"));
+    assert_eq!(ask(&mut net, 1, "DBSIZE"), ask(&mut net, 0, "DBSIZE"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

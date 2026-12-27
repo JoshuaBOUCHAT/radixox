@@ -804,7 +804,7 @@ impl<R: Source> Loader<R> {
     /// Fichier de dump (flux + pied), brut ou compressé (une frame zstd, reconnue à son
     /// magic). Sans la feature `zstd`, un fichier compressé est refusé (dump invalide).
     /// `art` doit être vide ; les clés expirées à `art.now` seront sautées.
-    pub fn open(art: &OxidArt, mut src: R) -> Result<Self, LoadError> {
+    pub fn open(art: &mut OxidArt, mut src: R) -> Result<Self, LoadError> {
         art.check_empty()?;
         let mut head = [0u8; 4];
         let mut got = 0;
@@ -824,9 +824,11 @@ impl<R: Source> Loader<R> {
         Self::new(art, Body::Raw(src), Footer::Crc)
     }
 
-    fn new(art: &OxidArt, src: Body<R>, footer: Footer) -> Result<Self, LoadError> {
+    fn new(art: &mut OxidArt, src: Body<R>, footer: Footer) -> Result<Self, LoadError> {
+        let rd = DumpReader::new(src, footer)?;
+        art.loading = true;
         Ok(Self {
-            rd: DumpReader::new(src, footer)?,
+            rd,
             phase: Phase::Main,
             now: art.now,
             stats: LoadStats::default(),
@@ -842,13 +844,16 @@ impl<R: Source> Loader<R> {
     }
 
     /// Une tranche d'environ `budget` octets du flux brut (un enregistrement n'est pas
-    /// coupé) ; le bilan une fois tout chargé et vérifié. En cas d'erreur, le contenu de
+    /// coupé ; à appeler jusqu'au bilan ou à l'erreur) ; le bilan une fois tout chargé et vérifié. En cas d'erreur, le contenu de
     /// l'arbre est indéterminé, mais entier : le vider rend tout.
     pub fn step(&mut self, art: &mut OxidArt, budget: u64) -> Result<Option<LoadStats>, LoadError> {
         let res = self.advance(art, budget);
         if res.is_err() && matches!(self.phase, Phase::Main) {
             self.attach_root(art);
             self.phase = Phase::Over;
+        }
+        if !matches!(res, Ok(None)) {
+            art.loading = false;
         }
         res
     }

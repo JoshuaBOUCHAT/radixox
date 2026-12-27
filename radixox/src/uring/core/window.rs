@@ -31,7 +31,7 @@ use crate::exec::journal::{self, Stream};
 use super::super::bufs::BufPool;
 use super::super::conn::{ConnIn, ConnOut, RxBuf, Slots};
 use super::{
-    After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round,
+    After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round, repl,
     journal_finish, misconf, produced_key, run_cmd, stops_window, write_cost, growth_cost,
 };
 #[cfg(radixox_gc_debug)]
@@ -90,10 +90,8 @@ struct Gate {
     refuse_writes: Option<Frame>,
     /// Flux trop en retard sur le disque : les écrivains attendent (§7.6).
     over_cap: bool,
-    /// Réplica avec AOF : la fin d'un `RXLOAD` refait les fichiers de l'AOF
-    /// (`rebase_aof`) ; elle attend qu'aucune suite de la file `Aof` ne soit en cours
-    /// (une rotation de l'ancien écrivain écrirait par-dessus).
-    aof_files_busy: bool,
+    /// Un dump de synchronisation se charge : les clés ne sont ni lues ni écrites.
+    loading: bool,
     job_budget: usize,
     now: Instant,
 }
@@ -275,7 +273,7 @@ impl Core {
             release_upto: self.aof.as_ref().and_then(|w| w.release_upto()),
             refuse_writes,
             over_cap,
-            aof_files_busy: self.aof_files_busy(),
+            loading: self.sync_loading(),
             job_budget: self.cfg.job_budget,
             now: self.now,
         }
@@ -733,10 +731,12 @@ impl Exec<'_> {
     fn exec_normal(&mut self, at: At<'_>, cmd: Cmd<'_>, gate: &Gate, out: &mut Outcome) {
         let slot = at.slot;
         // Réplica avec AOF : les blocs reçus attendent aussi le disque.
-        if (gate.over_cap && matches!(cmd, Cmd::RxBlock(_)))
-            || (gate.aof_files_busy && matches!(cmd, Cmd::RxLoad(radixox_lib::cmd::RxLoad::End)))
-        {
+        if gate.over_cap && !gate.loading && matches!(cmd, Cmd::RxBlock(_)) {
             out.aof_stops.push((slot, at.start()));
+            return;
+        }
+        if gate.loading && !cmd.allowed_while_loading() && self.outs[slot as usize].client.authed {
+            self.reply(slot, &Frame::Error(repl::LOADING.into()), out);
             return;
         }
         let weight = cmd.write_weight();

@@ -357,6 +357,8 @@ enum Lane {
     Save,
     /// Suppressions de fichiers que plus rien ne cite.
     Trash,
+    /// Dump et blocs reçus par un réplica (fsync).
+    Sync,
 }
 
 /// À qui rendre une suite finie.
@@ -367,6 +369,8 @@ enum FsOwner {
     /// BGSAVE, par numéro.
     Save(u32),
     Trash,
+    /// Synchronisation d'un réplica, par numéro.
+    Sync(u32),
 }
 
 struct FsJob {
@@ -724,9 +728,9 @@ enum After {
     ReplicateStop { host: String, port: u16 },
     ReplicaOfNoOne,
     RxHello { replid: Vec<u8>, epoch: u64, now: u64, prev: Option<(Vec<u8>, u64)> },
-    RxLoadBegin(u64),
+    RxLoadBegin { seq: u64, offset: u64 },
     RxLoadData(Vec<u8>),
-    RxLoadEnd,
+    RxLoadEnd(u64),
     RxBlock(Vec<u8>),
     RxTick(u64),
     Wait { replicas: u64, timeout_ms: u64 },
@@ -1108,8 +1112,10 @@ pub struct Core {
     follow: Option<repl::Follow>,
     /// Connexion de la source qui nous pousse (slot, époque).
     upstream: Option<repl::Upstream>,
-    /// Synchronisation complète en cours de réception.
+    /// Synchronisation complète en cours de réception ou de chargement.
     loading: Option<repl::LoadIn>,
+    /// Numéro de la dernière synchronisation reçue.
+    sync_seq: u32,
     /// Époque de la réplication, augmentée à chaque promotion : une source plus ancienne
     /// est refusée (§17.3).
     epoch: repl::Epoch,
@@ -1212,6 +1218,7 @@ impl Core {
             follow: None,
             upstream: None,
             loading: None,
+            sync_seq: 0,
             epoch: repl::Epoch::default(),
             prev: None,
             waiters: Vec::new(),
@@ -1383,7 +1390,7 @@ impl Core {
     /// Soumet l'étape courante de la première suite de chaque file qui n'a
     /// rien en vol.
     fn fs_kick(&mut self) {
-        for lane in [Lane::Aof, Lane::Save, Lane::Trash] {
+        for lane in [Lane::Aof, Lane::Save, Lane::Trash, Lane::Sync] {
             let Some(job) = self.fs_jobs.iter_mut().find(|j| j.lane == lane) else { continue };
             if !job.in_flight && job.task.step().is_some() {
                 job.in_flight = true;
@@ -1440,6 +1447,7 @@ impl Core {
                 self.aof_unpark();
             }
             FsOwner::Save(save) => self.on_save_fs(save, job.task),
+            FsOwner::Sync(id) => self.sync_fs_done(id, job.task),
             FsOwner::Trash => {
                 if let Some(e) = job.task.error() {
                     radixox_lib::rx_eprintln!("[aof] suppression d'un ancien fichier : {e}");
@@ -1586,7 +1594,7 @@ impl Core {
                     let due = self.aof.as_ref().is_some_and(|w| {
                         w.rewrite_due(self.cfg.aof_rewrite_percentage, self.cfg.aof_rewrite_min_size)
                     });
-                    if due && self.bgsave.is_none() && !self.art.is_saving() {
+                    if due && self.bgsave.is_none() && !self.art.is_saving() && !self.sync_loading() {
                         radixox_lib::rx_eprintln!("[aof] journal au-delà du seuil de réécriture automatique : BGREWRITEAOF");
                         if let Err(e) = self.start_bgsave() {
                             radixox_lib::rx_eprintln!("[aof] échec du démarrage de la réécriture : {e}");
@@ -1597,6 +1605,7 @@ impl Core {
                 Timer::AutoSave => {
                     if self.bgsave.is_none()
                         && !self.art.is_saving()
+                        && !self.sync_loading()
                         && let Some(rule) = self.persist.due(self.now)
                     {
                         radixox_lib::rx_eprintln!("[autosave] règle « save {} {} » atteinte : BGSAVE", rule.secs, rule.changes);
@@ -1763,6 +1772,7 @@ impl Core {
     /// tranche de BGSAVE (hors attente du disque), plafond de CPU ou non.
     pub fn has_background(&self) -> bool {
         !self.conn_jobs.is_empty()
+            || self.sync_ready()
             || self.free_jobs_ready()
             || self.bgsave.as_ref().is_some_and(|b| b.wants_slice())
             || self.gc.pass.is_some()
@@ -1969,6 +1979,9 @@ impl Core {
     /// c'est une réécriture : coupure du flux à cet instant, nouvelle base
     /// (DURABILITY_DESIGN.md §8).
     fn start_bgsave(&mut self) -> Result<(), String> {
+        if self.sync_loading() {
+            return Err("a synchronization dump is being loaded".into());
+        }
         let now = Instant::now();
         let target = match (&mut self.aof, &mut self.journal) {
             (Some(w), _) if w.rewriting() => return Err("Background append only file rewriting already in progress".into()),
@@ -2820,7 +2833,7 @@ impl Core {
     fn maxmem_step(&mut self) {
         use crate::exec::maxmem::Policy;
         let Some(limit) = self.oom_limit() else { return };
-        if self.cfg.maxmemory_policy == Policy::NoEviction {
+        if self.cfg.maxmemory_policy == Policy::NoEviction || self.art.is_loading() {
             return;
         }
         let mut target = limit - limit / MAXMEM_TARGET_DIV;
@@ -2869,7 +2882,7 @@ impl Core {
         if let Some(p) = &self.gc.pass {
             return p.is_evict();
         }
-        if !self.block_evict_on() || self.gc.compact.is_some() || self.gc.compact_more.is_some() {
+        if self.art.is_loading() || !self.block_evict_on() || self.gc.compact.is_some() || self.gc.compact_more.is_some() {
             return false;
         }
         let Some(limit) = self.oom_limit() else { return false };
@@ -3644,7 +3657,7 @@ impl Core {
             After::Info => {
                 let mut info = String::new();
                 crate::exec::info_server(&mut info);
-                self.persist.info(self.now, &mut info);
+                self.persist.info(self.now, self.sync_loading(), &mut info);
                 match (&self.aof, &self.journal) {
                     (Some(w), Some(j)) => w.info(j, &mut info),
                     _ => info.push_str("aof_enabled:0\r\n"),
@@ -3728,9 +3741,9 @@ impl Core {
             | After::ReplicateStop { .. }
             | After::ReplicaOfNoOne
             | After::RxHello { .. }
-            | After::RxLoadBegin(_)
+            | After::RxLoadBegin { .. }
             | After::RxLoadData(_)
-            | After::RxLoadEnd
+            | After::RxLoadEnd(_)
             | After::RxBlock(_)
             | After::RxTick(_)
             | After::Wait { .. } => {
@@ -3933,7 +3946,7 @@ impl Core {
     /// libération, BGSAVE) : la boucle doit envoyer les réponses du tour avant
     /// de la faire (RUNTIME_ARCH.md §2).
     pub fn has_jobs(&self) -> bool {
-        !self.conn_jobs.is_empty() || self.free_jobs_ready() || self.bgsave_slice_due() || self.gc.pass.is_some() || self.gc.compact.is_some() || self.gc.compact_more.is_some()
+        !self.conn_jobs.is_empty() || self.sync_ready() || self.free_jobs_ready() || self.bgsave_slice_due() || self.gc.pass.is_some() || self.gc.compact.is_some() || self.gc.compact_more.is_some()
     }
 
     /// Une tranche de BGSAVE est à faire à ce tour-ci (pas de tranche à
@@ -4000,6 +4013,7 @@ impl Core {
     /// Une tranche de travail de fond : un job de connexion parquée (tour à
     /// tour), puis la libération de FLUSHDB.
     pub fn run_jobs(&mut self) {
+        self.sync_slice();
         self.conn_job_step();
         self.free_step();
         self.bgsave_slice();
@@ -4013,7 +4027,7 @@ impl Core {
     /// Un client parqué d'abord, puis la libération, puis la save. Rend `true`
     /// s'il reste du travail de fond.
     pub fn idle_step(&mut self) -> bool {
-        let _ = self.conn_job_step() || self.free_step() || self.bgsave_idle_slice() || self.gc_slice() || self.compact_slice();
+        let _ = self.sync_slice() || self.conn_job_step() || self.free_step() || self.bgsave_idle_slice() || self.gc_slice() || self.compact_slice();
         self.has_background()
     }
 
@@ -4028,6 +4042,9 @@ impl Core {
     /// Une tranche de compactage. Faux sans passe. Une save ou un job apparu entre-temps
     /// arrête la passe (l'arbre est cohérent après chaque déplacement ; rien n'est rendu).
     fn compact_slice(&mut self) -> bool {
+        if self.art.is_loading() {
+            return false;
+        }
         if self.gc.compact.is_none() {
             return self.compact_list_slice();
         }
@@ -4118,6 +4135,9 @@ impl Core {
     /// compactage de la slab des nœuds si ses trous dépassent le seuil.
     pub(super) fn gc_trigger(&mut self) {
         use radixox_lib::pool;
+        if self.art.is_loading() {
+            return;
+        }
         // Rognage de la fin des HiSlab : rien ne bouge, indépendant du GC ; pas pendant
         // un compactage (sa fin rend elle-même la fin de sa slab).
         if self.gc.compact.is_none() && self.gc.compact_more.is_none() {
@@ -4199,6 +4219,9 @@ impl Core {
     /// Une tranche de la passe en cours. Faux sans passe.
     fn gc_slice(&mut self) -> bool {
         use radixox_lib::pool;
+        if self.art.is_loading() {
+            return false;
+        }
         let Some(pass) = self.gc.pass.as_mut() else { return false };
         let t0 = Instant::now();
         let done = if pass.is_evict() {
@@ -4277,6 +4300,9 @@ impl Core {
 
 
     fn conn_job_step(&mut self) -> bool {
+        if self.art.is_loading() {
+            return false;
+        }
         let Some((slot, epoch, mut job)) = self.conn_jobs.pop_front() else { return false };
         if job.is_stream() {
             self.stream_step(slot, epoch, job);
@@ -5034,9 +5060,9 @@ fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
             now: h.now,
             prev: h.prev.map(|(id, seq)| (id.to_vec(), seq)),
         },
-        Cmd::RxLoad(radixox_lib::cmd::RxLoad::Begin(len)) => After::RxLoadBegin(len),
+        Cmd::RxLoad(radixox_lib::cmd::RxLoad::Begin { seq, offset }) => After::RxLoadBegin { seq, offset },
         Cmd::RxLoad(radixox_lib::cmd::RxLoad::Data(d)) => After::RxLoadData(d.to_vec()),
-        Cmd::RxLoad(radixox_lib::cmd::RxLoad::End) => After::RxLoadEnd,
+        Cmd::RxLoad(radixox_lib::cmd::RxLoad::End(len)) => After::RxLoadEnd(len),
         Cmd::RxBlock(b) => After::RxBlock(b.to_vec()),
         Cmd::RxTick(now) => After::RxTick(now),
         Cmd::Wait { replicas, timeout_ms } => After::Wait { replicas, timeout_ms },

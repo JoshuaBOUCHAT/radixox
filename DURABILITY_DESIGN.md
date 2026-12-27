@@ -674,16 +674,16 @@ suites d'une file dans l'ordre de leur demande :
   création. Une erreur de création (dossier en lecture seule…) arrive **après** la réponse
   « Background saving started », comme chez Valkey (l'enfant forké échoue après) : le
   statut passe à `err`, `MISCONF` ensuite.
-- Réplica avec AOF : la fin d'un `RXLOAD` (qui refait les fichiers par `rebase_aof`)
-  attend qu'aucune suite de la file `Aof` ne soit en cours ; la connexion de la source est
-  parquée comme un écrivain au plafond (§7.6).
+- Réplica avec AOF : la fin d'une synchronisation (qui refait les fichiers par `rebase_aof`)
+  attend qu'aucune suite de la file `Aof` ne soit en cours. Le dump et les blocs reçus sont
+  fsyncés hors de la boucle (file `Sync`) pendant le chargement et le rejeu.
 - Arrêt : la boucle attend la fin des suites en cours (`finish_fs`), puis `flush_sync` mène
   une rotation restante et la publication d'une base déjà écrite à leur terme, d'une traite.
 
 **Reste synchrone sur la boucle**, mesuré négligeable ou assumé : `fallocate` d'un palier de
 64 Mio (< 1 ms mesuré), lecture du dossier et `stat` de la base à la publication, démarrage
-et arrêt, `rebase_aof` et l'écriture des données d'un `RXLOAD` sur un réplica
-(synchronisation complète, déjà bloquante par conception, §10), suppression du
+et arrêt, `rebase_aof` (renommages, fsync des derniers blocs reçus) et l'écriture des données
+d'une synchronisation sur un réplica (cache de pages), suppression du
 temporaire d'un BGSAVE abandonné.
 
 **Après** : à mesurer machine au repos (le run de vérification a tourné avec un jeu actif,
@@ -764,7 +764,9 @@ Côté **cible** (réservées à la réplication ; refusées hors connexion auth
 | Commande | Réponse | Effet |
 |---|---|---|
 | `RXHELLO <replid> <époque> <horloge> [<ancien replid> <seq>]` | `:<seq>` si la cible suit cette histoire ou son début (dernier `seq` appliqué), sinon `:-1` | la connexion devient la source ; adopte la nouvelle histoire (§17.3) |
-| `RXLOAD <dump>` | `+OK` ou erreur | vide la base, charge le dump (bulk string, flux du dump v2), vérifie CRC et condensé, adopte `replid`/`seq`/`offset`, entre en mode suivi |
+| `RXLOAD BEGIN <seq> <offset>` | `+OK` | une synchronisation commence, coupée après ce bloc ; jette la précédente si elle n'était pas finie |
+| `RXLOAD DATA <morceau>` | `+OK` | morceau du dump, gardé dans un fichier ; des `RXBLOCK` peuvent venir entre deux |
+| `RXLOAD END <taille>` | `+OK` ou erreur, **à la fin du chargement** | vide la base, charge le dump (CRC et condensé vérifiés), rejoue les blocs reçus, adopte `replid`/`seq`/`offset`, entre en mode suivi |
 | `RXBLOCK <bloc>` | `:<seq>` (acquittement, voir 10.6) | valide le bloc (§6.1, continuité `seq`), `art.set_now(now)`, applique la charge, entre en mode suivi si besoin |
 | `REPLICAOF NO ONE` | `+OK` | promotion |
 
@@ -778,9 +780,8 @@ tampon propre à l'envoi) puis le tampon partagé du bloc, puis `\r\n`.
 2. Réponse `:<s>` avec `s` dans le backlog (§10.5) : **reprise partielle**, envoi des blocs
    `s+1…`.
 3. Sinon **synchronisation complète** : BGSAVE (une réécriture si l'AOF est actif, sinon un dump
-   en mémoire ou dans un fichier temporaire), `RXLOAD` du dump (envoyé par `splice` depuis le
-   fichier : fichier → pipe → socket, sans passer par l'espace utilisateur), puis les blocs
-   `base_seq+1…` (gardés dans le backlog pendant la save).
+   dans un fichier), `RXLOAD` du dump, et **en même temps** les blocs `base_seq+1…`, dès la
+   coupure de la save (§17.4).
 
 ### 10.4 Envoi : zéro copie, chiffrement
 
@@ -801,11 +802,10 @@ tampon propre à l'envoi) puis le tampon partagé du bloc, puis `\r\n`.
 - Un réplica qui retient des blocs au-delà de `RADIXOX_REPL_MAX_LAG_MB` (défaut 256, le
   `client-output-buffer-limit replica` de Valkey) est déconnecté ; il repassera par §10.3.
   Depuis le 2026-10-28, ce plafond ne vaut plus que pendant une synchronisation complète
-  (file des blocs écrits pendant l'envoi du dump) ; **en ligne**, c'est
+  et jusqu'à ce que le réplica ait rattrapé ; **en ligne**, c'est
   `RADIXOX_REPL_ONLINE_LAG_MB` (défaut 6 : trois tampons de 2 Mio, MEMORY_ARCH §10.5) plus
   le plus gros bloc poussé (une seule grosse écriture ne déconnecte personne). Test :
-  `online_replica_too_slow_is_dropped`. Reste : pendant une synchronisation complète, lire
-  dans le backlog au lieu de dupliquer les blocs dans une file.
+  `online_replica_too_slow_is_dropped`.
 
 ### 10.6 Acquittements, `WAIT`, réplication synchrone
 
@@ -843,17 +843,18 @@ l'écrivain de l'AOF et la réplication), `journal::apply_into`.
   `Online`. Le flux est créé au premier `REPLICATE` s'il n'existe pas (sans AOF il ne garde
   rien hors du backlog : `Stream::keep = false`). À chaque fin de tour, les blocs fermés vont
   au backlog (`RADIXOX_REPL_BACKLOG_MB`) et à chaque lien en ligne (`RXBLOCK`, octets du
-  disque) ; un lien qui synchronise les met en file après sa base. Lien qui retient plus de
-  `RADIXOX_REPL_MAX_LAG_MB` (sortie + file) : coupé.
+  disque), y compris celui qui synchronise, dès la coupure de son dump. Lien qui retient plus de
+  `RADIXOX_REPL_MAX_LAG_MB` de sortie : coupé.
 - **Synchronisation complète.** Un BGSAVE lancé pour les cibles en attente (ou à la fin de
   celui en cours) : avec l'AOF c'est une réécriture (base `base.N.rxdb`), sans AOF le dump
   `dump.rxd`, coupé dans le flux comme une réécriture (sa position est dans l'en-tête v2).
   Le fichier est ouvert à la fin du BGSAVE (une réécriture suivante peut le supprimer, le fd
   reste lisible) et envoyé par morceaux de 1 Mio, au rythme de l'envoi (4 Mio en attente au
-  plus) ; puis `RXLOAD END` et les blocs mis en file.
+  plus), entre les blocs ; puis `RXLOAD END`.
 - **Cible.** `RXHELLO` lie la connexion (une seule source à la fois) ; `RXLOAD` écrit le dump
-  dans `RADIXOX_DIR/replica-sync.rxdb.tmp`, puis à `END` : BGSAVE local abandonné, arbre vidé,
-  dump chargé (CRC et condensé exigés), mode suivi à la coupure du dump. `RXBLOCK` : bloc
+  dans `RADIXOX_DIR/replica-sync.rxdb.tmp` et les blocs reçus avec lui dans
+  `replica-sync.rxj.tmp`, puis à `END` : BGSAVE local abandonné, arbre vidé, dump chargé (CRC et
+  condensé exigés) puis blocs rejoués, par tranches (§17.4), mode suivi au dernier. `RXBLOCK` : bloc
   validé (`read_block` : CRC, continuité), `now` posé, charge appliquée ; une charge
   inapplicable fait oublier l'histoire (prochaine connexion : dump). Les libérations de
   FLUSHDB / `UNLINK prefix*` qui ne peuvent pas se faire tout de suite (BGSAVE du réplica)
@@ -863,7 +864,7 @@ l'écrivain de l'AOF et la réplication), `journal::apply_into`.
 
 Écarts avec §10.1–10.8 (décidés pendant l'étape, à reprendre si besoin) :
 
-- **`RXLOAD BEGIN <taille>` / `RXLOAD DATA <morceau>` / `RXLOAD END`** au lieu d'une seule
+- **`RXLOAD BEGIN` / `DATA` / `END`** au lieu d'une seule
   bulk string : une bulk string est bornée à 512 Mio (`MAX_BULK_LEN`) et la cible devrait
   tout garder en mémoire.
 - **`RXTICK <now>`** (nouveau) : chaque seconde, la source envoie aux cibles en ligne son
@@ -883,8 +884,8 @@ l'écrivain de l'AOF et la réplication), `journal::apply_into`.
 - **Copies** : les blocs sont recopiés dans la sortie de chaque lien, le dump est lu par
   `pread` synchrone (1 Mio par morceau, depuis le cache de pages) ; zéro copie et `splice` :
   étape 8. La résolution du nom de la cible est synchrone, à chaque essai (une IP en pratique).
-- **Chargement synchrone** sur la cible : elle ne sert personne pendant le chargement du dump
-  (comme un réplica Valkey sans `repl-diskless-load`).
+- Pendant le chargement, la cible répond `-LOADING` à tout ce qui touche les clés, comme Valkey ;
+  `PING`, `INFO`, `CONFIG`, Pub/Sub et l'arrêt passent.
 - Un bloc de plus de 512 Mio (une seule commande énorme) ne passe pas en `RXBLOCK`.
 - `DEBUG DIGEST [at]` (nouveau) : condensé du contenu (§6.4) des clés vivantes à `at` ; sert
   aux tests à comparer deux serveurs.
@@ -907,8 +908,9 @@ numérotation) : l'écrivain de l'AOF les écrit, les cibles d'un réplica qui c
 reçoivent par le même `tap`. Une coupure (réécriture locale, synchronisation d'un réplica
 chaîné) n'ajoute pas de bloc : elle se fait après le dernier bloc reçu.
 
-- `RXLOAD END` sur un réplica avec AOF : le dump reçu, fsyncé, devient `base.N.rxdb`, suivi
-  d'un segment vide, manifeste marqué `follow` ; les anciens fichiers sont supprimés et un
+- Fin d'une synchronisation sur un réplica avec AOF : le dump reçu, fsyncé, devient
+  `base.N.rxdb`, le fichier des blocs reçus avec lui son segment (rien n'est écrit deux fois),
+  manifeste marqué `follow` ; les anciens fichiers sont supprimés et un
   nouvel écrivain prend la suite. L'ancien peut avoir une écriture ou un fsync en vol : il est
   gardé jusqu'à son CQE, reconnu par une **génération** (`AofWriter::generation`, portée par
   `Op::JournalWrite` / `JournalSync` dans le champ slot du `user_data`). Les réponses retenues
@@ -1157,7 +1159,7 @@ Configuration, commandes supportées).
 
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
-Codé : §17.1, §17.2, §17.3. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
+Codé : §17.1, §17.2, §17.3, et §17.4 sauf l'envoi du dump pendant sa création. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
 lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Valeurs marquées « à mesurer » :
 points de départ.
 
@@ -1225,9 +1227,21 @@ pas de retour en arrière sur le même AOF.
     compression n'avance plus). Un seul thread.
   - Mémoire : un budget pour chaque (8 Mio au plus au lieu de 4), réservé dès 512 Mio de
     `maxmemory` ; en dessous, l'un après l'autre sauf réglage.
-- **Les blocs partent en même temps**, sur la même connexion ; le réplica les met dans un fichier,
-  lit le réseau entre deux morceaux du dump (1 Mio), puis rejoue. Le master ne garde presque rien.
-  Avec l'AOF, le dump devient la base et ce fichier son segment : rien n'est écrit deux fois.
+- **Les blocs partent en même temps : fait le 2026-12-27**, sur la même connexion ; le réplica les
+  met dans un fichier, lit le réseau entre deux morceaux du dump (1 Mio), puis rejoue. Le master ne
+  garde presque rien. Avec l'AOF, le dump devient la base et ce fichier son segment : rien n'est
+  écrit deux fois.
+  - Chargement par tranches : `oxidart::Loader` (dump, correctifs, condensé), puis
+    `replay_slice`, avancés par `Core::sync_slice`. Une seule valeur énorme n'est pas coupée.
+    Entre deux tranches : ni GC, ni compactage, ni éviction, ni save ; clients : `-LOADING`.
+  - La réponse à `RXLOAD END` vient à la fin, suivie de celles des blocs arrivés entre-temps
+    (`LoadIn::owed`) : pour la source, un bloc acquitté reste un bloc appliqué (`WAIT`).
+  - Conclure dans la tranche qui a tout rattrapé : sinon une source qui écrit sans arrêt a toujours
+    un bloc d'avance et la synchronisation ne finit jamais (trouvé par test).
+  - La source part pendant le chargement : il va au bout, puis un patch suffit. D'ici là, `RXHELLO`
+    et `REPLICAOF NO ONE` répondent `-LOADING`.
+  - Save en échec : rien à dire au réplica, le `BEGIN` suivant lui fait tout jeter.
+  - Tests : `uring/tests/failover.rs`, « Synchronisation complète ».
 - **Coupure en boucle : reproduite et corrigée le 2026-12-27.** Dès le dump parti, le lien était
   « en ligne » et son plafond tombait de 256 à 6 Mio alors que le réplica chargeait encore. Pareil
   après une reprise partielle de plus de 6 Mio. Maintenant `RADIXOX_REPL_ONLINE_LAG_MB` ne vaut

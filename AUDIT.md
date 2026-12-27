@@ -92,6 +92,7 @@
 | 58 | latent | Flux des correctifs de save illisible ; non atteignable d'après la lecture | oxidart/src/save.rs:936 `drain_big` | **intégré** 0bdcca6 |
 | 59 | perf | maxmemory sous 256 Mio : 30 Mio de réponse en 14,5 s au lieu de 0,03 s (loopback) | src/server.rs:751 `sock_buf_maxmem` : tampon d'envoi trop petit | **ouvert**, décision 9 |
 | 60 | perf | maxmemory + AOF : une relecture disque bloquante par écriture | src/direct.rs:164 : fin d'un fichier fermé gardée sous le même descripteur | **intégré** b250d1b |
+| 61 | faible | `BGSAVE` refusé de temps en temps sur une base pleine sous écritures (`not enough free memory for the save reserve`) : 6 Kio de trop mesurés, ~3 % des essais de `bgsave_starts_on_a_full_base_under_writes` | src/uring/core.rs `save_room_free` ; vu le 2026-12-27, déjà là en 27b8bd1 ; crédit de réemploi mis hors de cause | **ouvert** |
 
 ## Pannes noyau et disque, contre Valkey 9.2.1 (même banc)
 | Scénario | RadixOx (avec correctifs) | Valkey |

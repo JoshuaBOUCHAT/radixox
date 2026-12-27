@@ -156,10 +156,12 @@ pub struct RxHello<'a> {
 /// `RXLOAD` : synchronisation complète, le dump en morceaux.
 #[derive(Debug)]
 pub enum RxLoad<'a> {
-    /// Taille totale du dump.
-    Begin(u64),
+    /// Coupure du dump dans le flux (`seq` du dernier bloc contenu, offset après lui) : les
+    /// `RXBLOCK` qui suivent sont mêlés aux morceaux du dump.
+    Begin { seq: u64, offset: u64 },
     Data(&'a [u8]),
-    End,
+    /// Taille totale du dump, connue à la fin seulement.
+    End(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +246,7 @@ pub enum Cmd<'a> {
     ReplicaOf(Option<(&'a [u8], &'a [u8])>),
     /// RXHELLO replid [epoch now [ancien-replid seq]]
     RxHello(RxHello<'a>),
-    /// RXLOAD BEGIN len | RXLOAD DATA octets | RXLOAD END
+    /// RXLOAD BEGIN seq offset | RXLOAD DATA octets | RXLOAD END len
     RxLoad(RxLoad<'a>),
     /// RXBLOCK bloc
     RxBlock(&'a [u8]),
@@ -1986,9 +1988,11 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
             Cmd::RxHello(RxHello { replid: args[0], epoch, now, prev })
         }
         b"rxload" => match *args {
-            [sub, len] if sub.eq_ignore_ascii_case(b"begin") => Cmd::RxLoad(RxLoad::Begin(uint(len)?)),
+            [sub, seq, offset] if sub.eq_ignore_ascii_case(b"begin") => {
+                Cmd::RxLoad(RxLoad::Begin { seq: uint(seq)?, offset: uint(offset)? })
+            }
             [sub, data] if sub.eq_ignore_ascii_case(b"data") => Cmd::RxLoad(RxLoad::Data(data)),
-            [sub] if sub.eq_ignore_ascii_case(b"end") => Cmd::RxLoad(RxLoad::End),
+            [sub, len] if sub.eq_ignore_ascii_case(b"end") => Cmd::RxLoad(RxLoad::End(uint(len)?)),
             [] => return Err(CmdError::Arity),
             _ => return Err(CmdError::Syntax),
         },
@@ -2160,6 +2164,40 @@ impl<'a> Cmd<'a> {
     /// Autorisée avant `AUTH` quand un mot de passe est configuré.
     pub fn allowed_unauthenticated(&self) -> bool {
         matches!(self, Cmd::Auth { .. } | Cmd::Hello(_) | Cmd::Quit | Cmd::Empty)
+    }
+
+    /// Autorisée pendant qu'un réplica charge un dump (`-LOADING` pour les autres) : rien
+    /// qui lise ou écrive les clés.
+    pub fn allowed_while_loading(&self) -> bool {
+        matches!(
+            self,
+            Cmd::Ping(_)
+                | Cmd::Echo(_)
+                | Cmd::Auth { .. }
+                | Cmd::Hello(_)
+                | Cmd::Client(_)
+                | Cmd::Command(_)
+                | Cmd::Config(_)
+                | Cmd::Select(_)
+                | Cmd::Info
+                | Cmd::LastSave
+                | Cmd::Quit
+                | Cmd::Empty
+                | Cmd::Invalid { .. }
+                | Cmd::Subscribe(_)
+                | Cmd::Unsubscribe(_)
+                | Cmd::PSubscribe(_)
+                | Cmd::PUnsubscribe(_)
+                | Cmd::Publish { .. }
+                | Cmd::Pubsub(_)
+                | Cmd::Replicate(_)
+                | Cmd::ReplicaOf(_)
+                | Cmd::RxHello(_)
+                | Cmd::RxLoad(_)
+                | Cmd::RxBlock(_)
+                | Cmd::RxTick(_)
+                | Cmd::Shutdown { .. }
+        )
     }
 
     /// Autorisée en mode abonné (Pub/Sub).

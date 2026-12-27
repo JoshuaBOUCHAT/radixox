@@ -211,6 +211,9 @@ pub struct OxidArt {
     pub(crate) cow_off: bool,
     /// Curseur de l'éviction `maxmemory` (bitmap d'occupation ou tagué selon la politique).
     mem_cursor: u32,
+    /// Un [`Loader`] construit l'arbre : ses nœuds ne sont pas encore accrochés, rien ne doit
+    /// évincer ni déplacer.
+    pub(crate) loading: bool,
     _live: gc::LiveTree,
 }
 
@@ -454,6 +457,7 @@ impl OxidArt {
             evict_cursor: 0,
             cow_off: false,
             mem_cursor: 0,
+            loading: false,
             _live: gc::LiveTree::new(),
         }
     }
@@ -488,6 +492,12 @@ impl OxidArt {
     #[inline]
     pub fn is_saving(&self) -> bool {
         self.save.active
+    }
+
+    /// Un chargement par tranches est en cours ([`Loader`]) : ni lecture des clés, ni
+    /// écriture, ni GC, ni compactage jusqu'à sa fin ; les évictions ne font rien.
+    pub fn is_loading(&self) -> bool {
+        self.loading
     }
 
     /// Une save tient les slabs globaux (ZSet, List, valart) : celle de cet arbre, ou celle
@@ -1665,6 +1675,10 @@ impl OxidArt {
     /// comme pour l'éviction `maxmemory`) ; ils sont revus au tour suivant.
     pub fn evict_step(&mut self, budget: u32) -> EvictStep {
         let mut st = EvictStep::default();
+        if self.loading {
+            st.lap_done = true;
+            return st;
+        }
         let mut at = self.evict_cursor;
         while st.visited < budget {
             let Some(idx) = self.map.next_tagged(at) else {
@@ -1786,6 +1800,10 @@ impl OxidArt {
         on_key: &mut impl FnMut(&[u8]),
     ) -> EvictStep {
         let mut st = EvictStep::default();
+        if self.loading {
+            st.lap_done = true;
+            return st;
+        }
         if self.window.is_open() {
             return st;
         }

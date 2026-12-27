@@ -5,11 +5,15 @@
 //! blocs fermés du flux (`Stream::tap`) vont au backlog et aux liens en ligne
 //! (`RXBLOCK`, les octets du disque). Une cible qui ne peut pas reprendre dans
 //! le backlog reçoit un dump (`RXLOAD`, pris par un BGSAVE coupé dans le flux) ;
-//! les blocs d'après la coupure attendent dans la file du lien.
+//! les blocs d'après la coupure partent en même temps, entre les morceaux du dump :
+//! la source ne garde rien pour lui (§17.4).
 //!
 //! **Cible** : `RXHELLO`, `RXLOAD`, `RXBLOCK`, `RXTICK`, d'une connexion
 //! authentifiée. Le mode suivi ([`Follow`]) prend l'horloge des blocs
-//! (`Core::tick`) et refuse les écritures des clients (`exec_window`).
+//! (`Core::tick`) et refuse les écritures des clients (`exec_window`). Le dump et les
+//! blocs reçus avec lui vont dans deux fichiers ; une fois le dump complet, il est chargé
+//! puis les blocs rejoués, par tranches ([`Core::sync_slice`]) : entre deux, la boucle lit
+//! le réseau, et la source ne prend pas de retard.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -18,19 +22,22 @@ use alloc::collections::VecDeque;
 use core::time::Duration;
 use radixox_lib::rx_eprintln;
 use radixox_lib::sys::{Instant, OsError};
+use oxidart::{LoadStats, Loader, OxidArt};
 use rustix::fd::OwnedFd;
+use rustix::fs::{Mode as FileMode, OFlags};
 
 use radixox_lib::shared_frame::{SharedFrame as Frame, encode_array_len, encode_bulk, extend_encode};
 
 use crate::exec::aof::{self, AofWriter, Manifest, ReplId, Resume, hex, new_replid, unhex};
 use crate::exec::jobs::{FlushJob, Step};
-use crate::exec::journal::{self, Blk, Cursor, Stream};
+use crate::exec::fs_task::FsTask;
+use crate::exec::journal::{self, BadBlock, Blk, Cursor, Stream};
 use crate::exec::persist::Target;
 use crate::exec::resp_ok;
 use crate::fs::{self, FdSource};
 
 use super::super::conn::{ConnOut, Mode};
-use super::{After, Core, Op, REPL_EVERY, Slot, Timer};
+use super::{After, Core, FsOwner, Lane, Op, REPL_EVERY, Slot, Timer};
 use core::cmp::Reverse;
 
 /// Morceau de dump par `RXLOAD DATA`.
@@ -40,8 +47,14 @@ const LOAD_CHUNK: u64 = 1 << 20;
 const LOAD_WINDOW: usize = 4 << 20;
 /// Nouvel essai après une coupure ou un refus.
 const RETRY: Duration = Duration::from_secs(1);
-/// Dump reçu par une cible, avant son chargement (dans `RADIXOX_DIR`).
+/// Dump reçu par une cible, avant son chargement, et blocs reçus d'ici la fin de celui-ci
+/// (dans `RADIXOX_DIR`).
 const LOAD_TMP: &str = "replica-sync.rxdb.tmp";
+const LOAD_BLOCKS_TMP: &str = "replica-sync.rxj.tmp";
+/// Dump chargé, ou blocs rejoués, entre deux lectures du réseau.
+const LOAD_SLICE: u64 = if cfg!(test) { 4 << 10 } else { 1 << 20 };
+/// Réponse aux clients pendant le chargement (texte de Redis).
+pub(super) const LOADING: &str = "LOADING RadixOx is loading the dataset of its primary";
 /// Époque de la réplication (dans `RADIXOX_DIR`), absente tant qu'elle vaut 0.
 const EPOCH_FILE: &str = "repl-epoch";
 /// Sans réplica à servir, le backlog prend au plus cette part de `maxmemory`.
@@ -92,6 +105,9 @@ impl Epoch {
     }
 }
 
+/// Histoire suivie quand le contenu n'est celui d'aucune : tout est à recharger.
+const NO_HISTORY: ReplId = [0; 20];
+
 // ── Source ──────────────────────────────────────────────────────────────────
 
 pub(in super::super) enum State {
@@ -100,7 +116,8 @@ pub(in super::super) enum State {
     Connecting,
     /// `RXHELLO` envoyé, réponse attendue.
     Hello,
-    /// Synchronisation complète : attend un BGSAVE (`Link::base` une fois lancé).
+    /// Synchronisation complète : attend un BGSAVE. Une fois lancé (`Link::base`), les blocs
+    /// d'après sa coupure partent déjà.
     WaitSave,
     /// Envoi du dump, de `off` à `len`.
     Loading { file: OwnedFd, off: u64, len: u64 },
@@ -147,13 +164,10 @@ pub(in super::super) struct Link {
     /// Connexion en cours : (slot, époque).
     pub slot: Option<(Slot, u32)>,
     expect: VecDeque<Expect>,
-    /// Synchronisation complète : coupure du dump envoyé (`seq`, offset du
-    /// flux après elle) ; les blocs d'après attendent dans `queue` jusqu'à la
-    /// fin du dump.
+    /// Synchronisation complète : coupure du dump (`seq`, offset du flux après elle),
+    /// jusqu'à ce que la cible l'ait chargé.
     base: Option<(u64, u64)>,
-    queue: VecDeque<Blk>,
-    queue_bytes: u64,
-    /// Prochain bloc à envoyer (en ligne).
+    /// Prochain bloc à envoyer.
     next_seq: u64,
     /// Dernier bloc acquitté, offset du flux après lui.
     acked_seq: u64,
@@ -179,8 +193,6 @@ impl Link {
             slot: None,
             expect: VecDeque::new(),
             base: None,
-            queue: VecDeque::new(),
-            queue_bytes: 0,
             next_seq: 0,
             acked_seq: 0,
             acked_offset: 0,
@@ -200,8 +212,8 @@ impl Link {
     }
 
     /// Octets qui attendent de partir vers la cible.
-    fn lag_bytes(&self, o: &ConnOut) -> u64 {
-        (o.out.len() + o.sending.len()) as u64 + self.queue_bytes
+    fn lag_bytes(o: &ConnOut) -> u64 {
+        (o.out.len() + o.sending.len()) as u64
     }
 }
 
@@ -254,12 +266,59 @@ pub(in super::super) struct Waiter {
     pub deadline: Option<Instant>,
 }
 
-/// Dump d'une synchronisation complète en cours de réception.
+/// Synchronisation complète, de `RXLOAD BEGIN` à la fin du rejeu.
 pub(in super::super) struct LoadIn {
+    id: u32,
+    up: Upstream,
+    dump: Received,
+    /// Blocs d'après la coupure du dump, tels quels : avec l'AOF, ce fichier devient son
+    /// premier segment.
+    blocks: Received,
+    /// Coupure annoncée du dump, puis dernier bloc reçu.
+    base: (u64, u64),
+    last: Cursor,
+    stage: Stage,
+    /// Réponses dues depuis `RXLOAD END`, dans l'ordre : la sienne n'est connue qu'à la fin.
+    owed: Vec<u8>,
+    start: Instant,
+    /// fsync en vol (avec l'AOF), et le premier raté.
+    syncs: u32,
+    disk_err: Option<String>,
+}
+
+impl LoadIn {
+    /// Les fichiers qui n'ont pas été repris par l'AOF.
+    fn unlink(&self) {
+        let _ = rustix::fs::unlink(&self.dump.path);
+        let _ = rustix::fs::unlink(&self.blocks.path);
+    }
+}
+
+/// Fichier d'une synchronisation, écrit au fil de la réception.
+struct Received {
     file: OwnedFd,
     path: String,
     len: u64,
-    got: u64,
+}
+
+impl Received {
+    fn create(path: String) -> crate::Result<Self> {
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC;
+        Ok(Self { file: fs::open(&path, flags, FileMode::from_raw_mode(0o644))?, path, len: 0 })
+    }
+
+    fn append(&mut self, d: &[u8]) -> Result<(), String> {
+        fs::pwrite_all(&self.file, d, self.len).map_err(|e| format!("{}: {}", self.path, OsError::from(e)))?;
+        self.len += d.len() as u64;
+        Ok(())
+    }
+}
+
+enum Stage {
+    Receiving,
+    Loading(Box<Loader<FdSource>>),
+    /// Dump chargé ; les blocs reçus sont rejoués, de `at` à la fin de leur fichier.
+    Replaying { stats: LoadStats, cur: Cursor, at: u64, buf: Vec<u8> },
 }
 
 /// Erreur d'une commande de réplication : texte de la réponse, et fermeture
@@ -370,6 +429,10 @@ impl Core {
     /// Ouvre la connexion de la cible `i` (résolution synchrone : une adresse
     /// IP en pratique, résolue à chaque essai).
     fn link_connect(&mut self, i: usize) {
+        // Contenu incomplet (chargement en cours ou raté) : pas d'histoire à transmettre.
+        if self.follow.as_ref().is_some_and(|f| f.replid == NO_HISTORY) {
+            return self.link_failed(i, "ce serveur attend lui-même un dump complet".into());
+        }
         let l = &self.src.as_ref().unwrap().links[i];
         let addr = match resolve(&l.host, l.port) {
             Ok(Some(a)) => a,
@@ -415,8 +478,6 @@ impl Core {
         l.slot = None;
         l.state = State::Down { retry_at: now + RETRY };
         l.expect.clear();
-        l.queue.clear();
-        l.queue_bytes = 0;
         l.base = None;
     }
 
@@ -569,8 +630,9 @@ impl Core {
             (Expect::Auth | Expect::Load | Expect::Tick, Reply::Ok) => Ok(()),
             (Expect::LoadEnd { seq, end }, Reply::Ok) => {
                 rx_eprintln!("[repl] {}:{} : dump chargé par la cible", l.host, l.port);
-                l.acked_seq = seq;
-                l.acked_offset = end;
+                // Les blocs envoyés avec le dump sont déjà acquittés : reçus, puis rejoués.
+                l.acked_seq = l.acked_seq.max(seq);
+                l.acked_offset = l.acked_offset.max(end);
                 l.base = None;
                 Ok(())
             }
@@ -650,9 +712,16 @@ impl Core {
         match self.start_bgsave() {
             Ok(()) => {
                 let pos = self.bgsave.as_ref().unwrap().target().pos;
-                for l in &mut self.src.as_mut().unwrap().links {
-                    if matches!(l.state, State::WaitSave) && l.base.is_none() {
+                let Core { src, outs, dirty, .. } = self;
+                for l in &mut src.as_mut().unwrap().links {
+                    if let (State::WaitSave, None, Some((slot, _))) = (&l.state, l.base, l.slot) {
                         l.base = Some((pos.seq, pos.offset));
+                        l.next_seq = pos.seq + 1;
+                        (l.acked_seq, l.acked_offset) = (0, 0);
+                        let o = &mut outs[slot as usize];
+                        command(&mut o.out, &[b"RXLOAD", b"BEGIN", pos.seq.to_string().as_bytes(), pos.offset.to_string().as_bytes()]);
+                        l.expect.push_back(Expect::Load);
+                        mark_dirty(o, dirty, slot);
                     }
                 }
             }
@@ -671,22 +740,16 @@ impl Core {
                 continue;
             }
             if !ok {
+                // Le prochain `RXLOAD BEGIN` fera jeter à la cible ce qu'elle a déjà.
                 l.base = None;
-                l.queue.clear();
-                l.queue_bytes = 0;
                 continue;
             }
             let file = fs::open_read(&path)
                 .and_then(|f| fs::len(&f).map(|len| (f, len)).map_err(|e| crate::Error::from(e).ctx(&path)));
             match file {
                 Ok((file, len)) => {
-                    let Some((slot, _)) = l.slot else { continue };
-                    let o = &mut self.outs[slot as usize];
-                    command(&mut o.out, &[b"RXLOAD", b"BEGIN", len.to_string().as_bytes()]);
-                    l.expect.push_back(Expect::Load);
                     rx_eprintln!("[repl] {}:{} : envoi du dump ({:.1} MB, bloc {})", l.host, l.port, len as f64 / 1e6, target.pos.seq);
                     l.state = State::Loading { file, off: 0, len };
-                    mark_dirty(o, &mut self.dirty, slot);
                 }
                 Err(e) => failed.push((i, format!("{e}"))),
             }
@@ -704,8 +767,8 @@ impl Core {
         if idle { self.cfg.repl_backlog.min(self.cfg.maxmemory / IDLE_BACKLOG_SHARE) } else { self.cfg.repl_backlog }
     }
 
-    /// Fin de tour : les blocs fermés vont au backlog et aux cibles (en ligne :
-    /// envoyés ; en synchronisation : en file après leur base).
+    /// Fin de tour : les blocs fermés vont au backlog et aux cibles (en synchronisation :
+    /// ceux d'après leur base, entre deux morceaux du dump).
     pub(super) fn repl_absorb(&mut self) {
         let Some(tap) = self.journal.as_mut().and_then(|j| j.tap.as_mut()) else { return };
         if tap.is_empty() {
@@ -729,24 +792,22 @@ impl Core {
             let seq = blk_seq(b);
             for l in &mut src.links {
                 let Some((slot, _)) = l.slot else { continue };
-                match l.state {
-                    State::Online => {
-                        let o = &mut outs[slot as usize];
-                        l.push_block(o, b);
-                        mark_dirty(o, dirty, slot);
-                    }
-                    State::WaitSave | State::Loading { .. } if l.base.is_some_and(|(base, _)| seq > base) => {
-                        l.queue_bytes += b.len() as u64;
-                        l.queue.push_back(b.clone());
-                    }
-                    _ => {}
+                let wanted = match l.state {
+                    State::Online => true,
+                    State::WaitSave | State::Loading { .. } => l.base.is_some_and(|(base, _)| seq > base),
+                    _ => false,
+                };
+                if wanted {
+                    let o = &mut outs[slot as usize];
+                    l.push_block(o, b);
+                    mark_dirty(o, dirty, slot);
                 }
             }
         }
         for (i, l) in src.links.iter_mut().enumerate() {
             if let Some((slot, _)) = l.slot {
-                let lag = l.lag_bytes(&outs[slot as usize]);
-                // `base` : la cible n'a pas fini de charger son dump, elle ne lit pas.
+                let lag = Link::lag_bytes(&outs[slot as usize]);
+                // `base` : la cible n'a pas fini de charger son dump.
                 if l.base.is_none() && lag <= online_lag {
                     l.catching_up = false;
                 }
@@ -762,7 +823,7 @@ impl Core {
     }
 
     /// Envoi du dump aux cibles qui chargent, au rythme de l'envoi ; à la fin,
-    /// `RXLOAD END` puis les blocs mis en file : la cible est en ligne.
+    /// `RXLOAD END` : la cible est en ligne.
     pub(super) fn repl_pump(&mut self) {
         let Some(src) = &mut self.src else { return };
         let mut failed = Vec::new();
@@ -793,18 +854,13 @@ impl Core {
                 *off += n as u64;
             }
             if *off == *len {
-                command(&mut o.out, &[b"RXLOAD", b"END"]);
+                command(&mut o.out, &[b"RXLOAD", b"END", len.to_string().as_bytes()]);
                 let (base, base_offset) = l.base.expect("chargement sans base");
                 l.expect.push_back(Expect::LoadEnd { seq: base, end: base_offset });
-                l.next_seq = base + 1;
-                for b in core::mem::take(&mut l.queue) {
-                    l.push_block(o, &b);
-                }
-                l.queue_bytes = 0;
                 l.state = State::Online;
                 l.catching_up = true;
                 l.last_err = None;
-                rx_eprintln!("[repl] {}:{} : dump envoyé, en ligne à partir du bloc {}", l.host, l.port, base + 1);
+                rx_eprintln!("[repl] {}:{} : dump envoyé, avec les blocs {} à {}", l.host, l.port, base + 1, l.next_seq - 1);
             }
             mark_dirty(o, &mut self.dirty, slot);
         }
@@ -933,10 +989,19 @@ impl Core {
                 reply(self, resp_ok());
             }
             After::ReplicaOfNoOne => {
+                // Rien de complet à promouvoir avant la fin.
+                if self.sync_loading() {
+                    return Err(refuse(LOADING));
+                }
                 self.promote();
                 reply(self, resp_ok());
             }
             After::RxHello { replid, epoch, now, prev } => {
+                // Le dump est reçu en entier : le chargement va au bout, même si la source est
+                // partie, puis la suivante reprend de là.
+                if self.sync_loading() {
+                    return Err(refuse(LOADING));
+                }
                 let parse = |id: &[u8]| {
                     core::str::from_utf8(id).ok().and_then(unhex).ok_or_else(|| refuse("ERR invalid replication id"))
                 };
@@ -969,37 +1034,52 @@ impl Core {
                 let seq = self.adopt_source(id, epoch, now, prev).map_or(-1, |seq| seq as i64);
                 reply(self, Frame::Integer(seq));
             }
-            After::RxLoadBegin(len) => {
-                self.check_upstream(slot)?;
-                let path = fs::join(&self.dir(), LOAD_TMP);
-                let file = fs::create(&path).map_err(|e| fatal(format!("ERR {e}")))?;
-                self.loading = Some(LoadIn { file, path, len, got: 0 });
+            After::RxLoadBegin { seq, offset } => {
+                let up = self.check_upstream(slot)?;
+                if self.sync_loading() {
+                    return Err(fatal(LOADING));
+                }
+                self.drop_loading();
+                let file = |name: &str| Received::create(fs::join(&self.dir(), name)).map_err(|e| fatal(format!("ERR {e}")));
+                let (dump, blocks) = (file(LOAD_TMP)?, file(LOAD_BLOCKS_TMP)?);
+                self.sync_seq = self.sync_seq.wrapping_add(1);
+                self.loading = Some(LoadIn {
+                    id: self.sync_seq,
+                    up,
+                    dump,
+                    blocks,
+                    base: (seq, offset),
+                    last: Cursor { seq, offset, now: 0 },
+                    stage: Stage::Receiving,
+                    owed: Vec::new(),
+                    start: self.now,
+                    syncs: 0,
+                    disk_err: None,
+                });
                 reply(self, resp_ok());
             }
             After::RxLoadData(d) => {
                 self.check_upstream(slot)?;
-                let l = self.loading.as_mut().ok_or_else(|| fatal("ERR RXLOAD BEGIN first"))?;
-                if l.got + d.len() as u64 > l.len {
-                    return Err(fatal("ERR RXLOAD: more data than announced"));
-                }
-                fs::write_all(&l.file, &d).map_err(|e| fatal(format!("ERR {}: {}", l.path, OsError::from(e))))?;
-                l.got += d.len() as u64;
+                let l = self.loading.as_mut().filter(|l| matches!(l.stage, Stage::Receiving));
+                let l = l.ok_or_else(|| fatal("ERR RXLOAD BEGIN first"))?;
+                l.dump.append(&d).map_err(|e| fatal(format!("ERR {e}")))?;
                 reply(self, resp_ok());
             }
-            After::RxLoadEnd => {
-                let up = self.check_upstream(slot)?;
-                let l = self.loading.take().ok_or_else(|| fatal("ERR RXLOAD BEGIN first"))?;
-                if l.got != l.len {
-                    let _ = rustix::fs::unlink(&l.path);
-                    return Err(fatal(format!("ERR RXLOAD: {} bytes received, {} announced", l.got, l.len)));
+            After::RxLoadEnd(len) => {
+                self.check_upstream(slot)?;
+                let l = self.loading.as_ref().filter(|l| matches!(l.stage, Stage::Receiving));
+                let got = l.ok_or_else(|| fatal("ERR RXLOAD BEGIN first"))?.dump.len;
+                if got != len {
+                    self.drop_loading();
+                    return Err(fatal(format!("ERR RXLOAD: {got} bytes received, {len} announced")));
                 }
-                self.load_sync(l, up)?;
-                reply(self, resp_ok());
+                // Réponse à la fin du chargement.
+                self.sync_load();
             }
             After::RxBlock(b) => {
                 self.check_upstream(slot)?;
                 if self.loading.is_some() {
-                    return Err(fatal("ERR RXBLOCK during RXLOAD"));
+                    return self.sync_block(slot, &b);
                 }
                 let f = self.follow.as_mut().ok_or_else(|| fatal("ERR not following: RXLOAD first"))?;
                 let mut cur = f.cur;
@@ -1016,7 +1096,7 @@ impl Core {
                 if let Err(e) = res {
                     // L'état n'est plus celui de la source : la prochaine
                     // connexion repartira d'un dump.
-                    f.replid = [0; 20];
+                    f.replid = NO_HISTORY;
                     f.prev = None;
                     rx_eprintln!("[repl] bloc {} inapplicable : {} ; synchronisation complète à la reconnexion", blk.seq, e.0);
                     return Err(fatal(format!("ERR block {}: {}", blk.seq, e.0)));
@@ -1043,6 +1123,12 @@ impl Core {
             After::Wait { replicas, timeout_ms } => self.wait(slot, replicas, timeout_ms)?,
             After::RxTick(now) => {
                 self.check_upstream(slot)?;
+                // Pendant le chargement, l'horloge est celle du dump ; la réponse suit celles
+                // déjà dues.
+                if self.sync_loading() {
+                    extend_encode(&mut self.loading.as_mut().unwrap().owed, &resp_ok());
+                    return Ok(());
+                }
                 if self.follow.is_some() {
                     if now > self.art.now {
                         self.art.set_now(now);
@@ -1059,74 +1145,208 @@ impl Core {
         Ok(())
     }
 
-    /// Fin de `RXLOAD` : la base est vidée, le dump chargé (CRC et condensé
-    /// vérifiés), le serveur suit l'histoire de la source à sa coupure.
-    /// Synchrone : le serveur ne répond à personne pendant le chargement
-    /// (comme le chargement d'un RDB par un réplica Valkey).
-    fn load_sync(&mut self, l: LoadIn, up: Upstream) -> Result<(), ReplError> {
-        let start = Instant::now();
-        let replid = up.replid;
-        drop(l.file);
-        self.set_epoch(Epoch { n: up.src_epoch, primary: false });
+    /// Bloc reçu pendant une synchronisation : vérifié, puis gardé dans son fichier.
+    fn sync_block(&mut self, slot: Slot, b: &[u8]) -> Result<(), ReplError> {
+        let l = self.loading.as_mut().unwrap();
+        let mut cur = l.last;
+        let (blk, _) = journal::read_block(b, &mut cur).map_err(|e| fatal(format!("ERR bad block after {}: {e:?}", l.last.seq)))?;
+        if blk.size() != b.len() as u64 {
+            return Err(fatal("ERR RXBLOCK: trailing bytes after the block"));
+        }
+        l.blocks.append(b).map_err(|e| fatal(format!("ERR {e}")))?;
+        l.last = cur;
+        let out = if matches!(l.stage, Stage::Receiving) { &mut self.outs[slot as usize].out } else { &mut l.owed };
+        extend_encode(out, &Frame::Integer(blk.seq as i64));
+        Ok(())
+    }
+
+    /// Le dump est complet et se charge, ou les blocs reçus avec lui sont rejoués : les clés
+    /// ne sont ni lisibles, ni à sauver.
+    pub fn sync_loading(&self) -> bool {
+        self.loading.as_ref().is_some_and(|l| !matches!(l.stage, Stage::Receiving))
+    }
+
+    /// `RXLOAD END` : la base est vidée, le chargement commence. D'ici sa fin, ce serveur ne
+    /// suit aucune histoire.
+    fn sync_load(&mut self) {
+        let epoch = self.loading.as_ref().unwrap().up.src_epoch;
+        self.set_epoch(Epoch { n: epoch, primary: false });
         self.abort_bgsave();
         self.flush_tree();
         // Toutes les clés du dump : celles qui expirent sont absentes pour les
         // commandes des blocs suivants (DET2), l'évicteur les retirera.
         self.art.set_now(0);
-        let res = fs::open_read(&l.path)
-            .map_err(|e| e.to_string())
-            .and_then(|f| self.art.load_file(FdSource(f)).map_err(|e| e.to_string()))
-            .and_then(|stats| if stats.digest_checked { Ok(stats) } else { Err("dump sans condensé".into()) });
+        self.follow = Some(Follow { replid: NO_HISTORY, cur: Cursor::default(), prev: None });
         // Nouvelle histoire : les réplicas chaînés repartent d'un dump.
         if let Some(src) = &mut self.src {
             src.backlog.clear();
             src.backlog_bytes = 0;
         }
         self.links_drop("la source de ce serveur a changé d'histoire");
-        let res = res.and_then(|stats| {
-            let cur = Cursor { seq: stats.pos.seq, offset: stats.pos.offset, now: stats.t0 };
-            // Avec l'AOF, le dump reçu devient la base, suivie d'un segment vide.
-            if self.aof.is_some() {
-                self.rebase_aof(&l.path, stats.pos, cur, replid).map_err(|e| format!("AOF du réplica : {e}"))?;
+        self.sync_flush(|l| &l.dump);
+        let l = self.loading.as_mut().unwrap();
+        l.start = self.now;
+        let loader = fs::open_read(&l.dump.path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| Loader::open(&mut self.art, FdSource(f)).map_err(|e| e.to_string()));
+        match loader {
+            Ok(loader) => l.stage = Stage::Loading(Box::new(loader)),
+            Err(why) => self.sync_failed(why),
+        }
+    }
+
+    /// Avec l'AOF, le fichier `which` en sera un : son fsync part maintenant, hors de la
+    /// boucle ; il en restera peu à la fin.
+    fn sync_flush(&mut self, which: impl Fn(&LoadIn) -> &Received) {
+        if self.aof.is_none() {
+            return;
+        }
+        let l = self.loading.as_mut().unwrap();
+        l.syncs += 1;
+        let mut t = FsTask::new();
+        let f = t.open(&which(l).path, OFlags::WRONLY, FileMode::empty());
+        t.fsync(f, true);
+        t.close(f);
+        let id = l.id;
+        self.fs_push(Lane::Sync, FsOwner::Sync(id), t);
+    }
+
+    pub(super) fn sync_fs_done(&mut self, id: u32, t: FsTask) {
+        let Some(l) = self.loading.as_mut().filter(|l| l.id == id) else { return };
+        l.syncs -= 1;
+        // Un nouvel fsync réussirait sans que les pages perdues soient sur le disque.
+        if let Some(e) = t.error() {
+            l.disk_err = Some(format!("fsync : {e}"));
+        }
+    }
+
+    /// Une tranche de synchronisation peut avancer (sinon : un fsync, ou une suite de l'AOF
+    /// qu'il remplace, est attendu).
+    pub(super) fn sync_ready(&self) -> bool {
+        self.loading.as_ref().is_some_and(|l| match &l.stage {
+            Stage::Receiving => false,
+            Stage::Loading(_) => true,
+            Stage::Replaying { at, .. } => *at < l.blocks.len || (l.syncs == 0 && !self.aof_files_busy()),
+        })
+    }
+
+    /// Une tranche : [`LOAD_SLICE`] du dump, ou des blocs reçus ; à la fin, le serveur suit
+    /// l'histoire de la source au dernier bloc reçu.
+    pub(super) fn sync_slice(&mut self) -> bool {
+        if !self.sync_ready() {
+            return false;
+        }
+        let l = self.loading.as_mut().unwrap();
+        let res = match &mut l.stage {
+            Stage::Receiving => unreachable!(),
+            Stage::Loading(loader) => match loader.step(&mut self.art, LOAD_SLICE) {
+                Ok(None) => Ok(()),
+                Ok(Some(stats)) if !stats.digest_checked => Err("dump sans condensé".into()),
+                Ok(Some(stats)) if (stats.pos.seq, stats.pos.offset) != l.base => {
+                    Err(format!("dump coupé au bloc {}, {} annoncé", stats.pos.seq, l.base.0))
+                }
+                Ok(Some(stats)) => {
+                    let cur = Cursor { seq: stats.pos.seq, offset: stats.pos.offset, now: stats.t0 };
+                    self.art.set_now(stats.t0);
+                    l.stage = Stage::Replaying { stats, cur, at: 0, buf: Vec::new() };
+                    self.sync_flush(|l| &l.blocks);
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            Stage::Replaying { cur, at, buf, .. } if *at < l.blocks.len => {
+                replay_slice(&mut self.art, &l.blocks, cur, at, buf, &mut self.jobs)
             }
-            Ok((stats, cur))
-        });
-        let _ = rustix::fs::unlink(&l.path);
-        match res {
-            Ok((stats, cur)) => {
-                self.art.set_now(stats.t0);
-                self.follow = Some(Follow { replid, cur, prev: up.prev });
-                // Flux : pour l'AOF (blocs reçus écrits tels quels), les réplicas chaînés et
-                // le backlog, qui sert aux autres réplicas après une promotion.
-                let mut j = Stream::new(cur);
-                j.follow = true;
-                j.keep = self.aof.is_some();
-                j.tap = Some(Vec::new());
-                self.journal = Some(j);
-                self.ensure_source();
-                rx_eprintln!(
-                    "[repl] synchronisé avec {} : {} clés en {:.2?}, bloc {}",
-                    hex(&replid),
-                    stats.keys,
-                    start.elapsed(),
-                    stats.pos.seq
-                );
-                Ok(())
-            }
-            Err(why) => {
-                // Contenu indéterminé : vidé ; en lecture seule jusqu'au prochain dump.
-                self.flush_tree();
-                self.follow = Some(Follow { replid: [0; 20], cur: Cursor::default(), prev: None });
-                rx_eprintln!("[repl] chargement du dump de synchronisation : {why}");
-                Err(fatal(format!("ERR RXLOAD: {why}")))
+            Stage::Replaying { .. } => Ok(()),
+        };
+        // Conclure dans la tranche qui a tout rattrapé : à la suivante, une source qui écrit
+        // sans arrêt aurait déjà envoyé un autre bloc.
+        let caught_up = |l: &LoadIn| matches!(l.stage, Stage::Replaying { at, .. } if at == l.blocks.len);
+        let res = match res {
+            Ok(()) if self.sync_ready() && self.loading.as_ref().is_some_and(caught_up) => self.sync_finish(),
+            res => res,
+        };
+        if let Err(why) = res {
+            self.sync_failed(why);
+        }
+        true
+    }
+
+    /// Tout est chargé et rejoué : mode suivi, flux, et réponses dues à la source.
+    fn sync_finish(&mut self) -> Result<(), String> {
+        let l = self.loading.take().unwrap();
+        let Stage::Replaying { stats, cur, .. } = &l.stage else { unreachable!() };
+        let (stats, cur) = (*stats, *cur);
+        // Avec l'AOF, le dump reçu devient la base, et le fichier des blocs son segment.
+        if self.aof.is_some() {
+            let res = match &l.disk_err {
+                Some(e) => Err(e.clone()),
+                None => self.rebase_aof(&l, stats.pos, cur).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = res {
+                self.loading = Some(l);
+                return Err(format!("AOF du réplica : {e}"));
             }
         }
+        self.follow = Some(Follow { replid: l.up.replid, cur, prev: l.up.prev });
+        // Flux : pour l'AOF (blocs reçus écrits tels quels), les réplicas chaînés et
+        // le backlog, qui sert aux autres réplicas après une promotion.
+        let mut j = Stream::new(cur);
+        j.follow = true;
+        j.keep = self.aof.is_some();
+        j.tap = Some(Vec::new());
+        self.journal = Some(j);
+        self.ensure_source();
+        rx_eprintln!(
+            "[repl] synchronisé avec {} : {} clés en {:.2?}, bloc {} ({} blocs reçus pendant la synchronisation, {:.1} MB)",
+            hex(&l.up.replid),
+            stats.keys,
+            self.now.saturating_duration_since(l.start),
+            cur.seq,
+            cur.seq - stats.pos.seq,
+            l.blocks.len as f64 / 1e6,
+        );
+        self.sync_reply(&l, resp_ok());
+        l.unlink();
+        Ok(())
+    }
+
+    /// Contenu indéterminé : vidé ; en lecture seule jusqu'au prochain dump.
+    fn sync_failed(&mut self, why: String) {
+        rx_eprintln!("[repl] chargement du dump de synchronisation : {why}");
+        let l = self.loading.take().unwrap();
+        self.flush_tree();
+        self.follow = Some(Follow { replid: NO_HISTORY, cur: Cursor::default(), prev: None });
+        self.sync_reply(&l, Frame::Error(format!("ERR RXLOAD: {why}")));
+        if let Some(slot) = self.sync_slot(&l) {
+            self.begin_closing(slot, true);
+        }
+        l.unlink();
+    }
+
+    /// La source qui a envoyé le dump est toujours connectée.
+    fn sync_slot(&self, l: &LoadIn) -> Option<Slot> {
+        self.upstream_live().filter(|up| (up.slot, up.epoch) == (l.up.slot, l.up.epoch)).map(|up| up.slot)
+    }
+
+    /// Réponse à `RXLOAD END`, puis celles dues depuis (pas après une erreur : elle coupe).
+    fn sync_reply(&mut self, l: &LoadIn, end: Frame) {
+        let Some(slot) = self.sync_slot(l) else { return };
+        let Core { outs, dirty, .. } = self;
+        let o = &mut outs[slot as usize];
+        let ok = !matches!(end, Frame::Error(_));
+        extend_encode(&mut o.out, &end);
+        if ok {
+            o.out.extend_from_slice(&l.owed);
+        }
+        mark_dirty(o, dirty, slot);
     }
 
     /// Abandonne le dump en cours de réception.
     fn drop_loading(&mut self) {
+        debug_assert!(!self.sync_loading(), "chargement abandonné en route");
         if let Some(l) = self.loading.take() {
-            let _ = rustix::fs::unlink(&l.path);
+            l.unlink();
         }
     }
 
@@ -1206,7 +1426,7 @@ impl Core {
         let Some(f) = self.follow.take() else { return };
         self.set_epoch(Epoch { n: self.epoch.n + 1, primary: true });
         // Contenu incomplet (dump illisible, bloc inapplicable) : suite de rien.
-        self.prev = (f.replid != [0; 20]).then_some(Prev { replid: f.replid, seq: f.cur.seq });
+        self.prev = (f.replid != NO_HISTORY).then_some(Prev { replid: f.replid, seq: f.cur.seq });
         self.resume = Cursor { now: f.cur.now.max(self.art.now), ..f.cur };
         self.replid = new_replid();
         // Le flux continue la numérotation, avec les écritures locales.
@@ -1228,31 +1448,32 @@ impl Core {
         rx_eprintln!("[repl] promu (REPLICAOF NO ONE) : nouvelle histoire {}, après le bloc {}", hex(&self.replid), f.cur.seq);
     }
 
-    /// Réplica avec AOF qui reçoit un dump : il devient la base (renommé
-    /// dans `appendonlydir`), suivi d'un segment vide, manifeste marqué
-    /// `follow` ; nouvel écrivain (l'ancien finit ses opérations en vol).
-    fn rebase_aof(&mut self, dump: &str, pos: oxidart::JournalPos, cur: Cursor, follow: ReplId) -> crate::Result<()> {
+    /// Réplica avec AOF qui a reçu un dump : il devient la base (renommé dans
+    /// `appendonlydir`), et le fichier des blocs rejoués après lui le segment courant ;
+    /// manifeste marqué `follow` ; nouvel écrivain (l'ancien finit ses opérations en vol).
+    fn rebase_aof(&mut self, l: &LoadIn, pos: oxidart::JournalPos, cur: Cursor) -> crate::Result<()> {
         let w = self.aof.as_ref().expect("AOF");
         let (dir, fsync) = (w.dir.clone(), w.fsync);
         let index = w.manifest.last_index() + 1;
         let (base, seg) = (aof::base_name(index), aof::segment_name(index));
-        // Le dump sur disque avant que le manifeste ne le cite.
-        rustix::fs::fsync(fs::open_read(dump)?)?;
-        rustix::fs::rename(dump, &fs::join(&dir, &base))?;
-        let _ = rustix::fs::unlink(&fs::join(&dir, &seg));
-        aof::create_segment(&dir, &seg)?;
+        // Sur disque avant que le manifeste ne les cite : le dump l'est déjà, des blocs il ne
+        // reste que les derniers.
+        rustix::fs::fdatasync(&l.blocks.file)?;
+        rustix::fs::rename(&l.dump.path, &fs::join(&dir, &base))?;
+        rustix::fs::rename(&l.blocks.path, &fs::join(&dir, &seg))?;
+        fs::sync_dir(&dir)?;
         let manifest = Manifest {
             replid: pos.replid,
             base,
             base_seq: pos.seq,
             base_offset: pos.offset,
             incrs: vec![seg],
-            follow: Some(follow),
+            follow: Some(l.up.replid),
             local_from: 0,
         };
         manifest.write(&dir)?;
         let trash = aof::unlisted(&dir, &manifest)?;
-        let res = Resume { manifest, cursor: cur, tail_end: 0, tail_start_offset: pos.offset };
+        let res = Resume { manifest, cursor: cur, tail_end: l.blocks.len, tail_start_offset: pos.offset };
         let w = AofWriter::open(&dir, &res, fsync)?;
         self.replace_aof(w);
         self.fs_trash(trash);
@@ -1290,12 +1511,13 @@ impl Core {
             Some(f) => {
                 let _ = write!(
                     out,
-                    "role:replica\r\nmaster_replid:{}\r\nmaster_link_status:{}\r\nrepl_seq:{}\r\nmaster_repl_offset:{}\r\nmaster_sync_in_progress:{}\r\n",
+                    "role:replica\r\nmaster_replid:{}\r\nmaster_link_status:{}\r\nrepl_seq:{}\r\nmaster_repl_offset:{}\r\nmaster_sync_in_progress:{}\r\nmaster_sync_received_bytes:{}\r\n",
                     hex(&f.replid),
                     if self.upstream_live().is_some() { "up" } else { "down" },
                     f.cur.seq,
                     f.cur.offset,
                     u8::from(self.loading.is_some()),
+                    self.loading.as_ref().map_or(0, |l| l.dump.len + l.blocks.len),
                 );
                 f.cur
             }
@@ -1336,6 +1558,48 @@ impl Core {
                 src.partial_syncs,
             );
         }
+    }
+}
+
+/// Rejoue des blocs entiers de `src` à partir de `at`, [`LOAD_SLICE`] environ. `buf` : tampon
+/// de lecture, gardé d'une tranche à l'autre.
+fn replay_slice(
+    art: &mut OxidArt,
+    src: &Received,
+    cur: &mut Cursor,
+    at: &mut u64,
+    buf: &mut Vec<u8>,
+    jobs: &mut VecDeque<FlushJob>,
+) -> Result<(), String> {
+    let mut want = LOAD_SLICE;
+    loop {
+        buf.resize(want.min(src.len - *at) as usize, 0);
+        let got = fs::pread_full(&src.file, buf, *at).map_err(|e| format!("{}: {}", src.path, OsError::from(e)))?;
+        fs::forget_cache(&src.file, *at, got as u64);
+        let mut pos = 0;
+        let end = loop {
+            match journal::read_block(&buf[pos..got], cur) {
+                Ok((b, payload)) => {
+                    art.set_now(b.now.max(art.now));
+                    let mut pending = Vec::new();
+                    let res = journal::apply_into(art, payload, &mut pending);
+                    jobs.extend(pending);
+                    res.map_err(|e| format!("bloc {} : {}", b.seq, e.0))?;
+                    pos += b.size() as usize;
+                }
+                Err(e) => break e,
+            }
+        };
+        *at += pos as u64;
+        if *at == src.len || (pos > 0 && end == BadBlock::Truncated) {
+            return Ok(());
+        }
+        // Un bloc plus grand que la tranche : relu en entier (vérifié à la réception, il est
+        // complet dans le fichier).
+        if end != BadBlock::Truncated || got as u64 == src.len - *at {
+            return Err(format!("{} : bloc {} illisible à l'octet {at} ({end:?})", src.path, cur.seq + 1));
+        }
+        want *= 2;
     }
 }
 

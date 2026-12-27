@@ -89,6 +89,8 @@ struct Fake {
     /// Étapes des suites de fichiers retenues (disque lent à créer, renommer).
     fs_stalled: bool,
     fs_held: Vec<Op>,
+    /// La prochaine écriture d'un BGSAVE échoue (disque plein), une fois.
+    save_fails: bool,
 }
 
 impl Fake {
@@ -123,6 +125,7 @@ impl Fake {
             connecting: Vec::new(),
             fs_stalled: false,
             fs_held: Vec::new(),
+            save_fails: false,
         }
     }
 
@@ -202,6 +205,9 @@ impl Fake {
                 }
                 Op::ProvideBuf { bid } => self.ring.push_back(bid),
                 // Fichier du BGSAVE : écritures réelles (le dump est relu par le test).
+                Op::FileWrite { save, lane, .. } if std::mem::take(&mut self.save_fails) => {
+                    self.completions.push(Completion::File { res: -rustix::io::Errno::NOSPC.raw_os_error(), save, lane });
+                }
                 Op::FileWrite { fd, off, save, lane } => {
                     let buf = self.core.pending_file_write(save, lane);
                     let res = kpwrite(fd, buf, off);

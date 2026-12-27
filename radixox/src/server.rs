@@ -266,6 +266,11 @@ fn try_shutdown(core: &mut Core, save: bool) -> String {
     if !save {
         sys::exit(0)
     }
+    // Réplica en plein chargement : l'arbre est incomplet, ce qui est sur disque vaut mieux.
+    if core.sync_loading() {
+        rx_eprintln!("[shutdown] dump de synchronisation en cours de chargement : pas de save");
+        sys::exit(0)
+    }
     // BGSAVE en cours : abandonné (la save d'arrêt le remplace).
     core.abort_bgsave();
     match crate::exec::persist::save_sync(&mut core.art, crate::exec::persist::sync_level()) {

@@ -583,7 +583,7 @@ fn reload_in_slices_builds_the_same_tree() {
     for budget in [1, 100, 10_000, u64::MAX] {
         let mut back = OxidArt::new();
         back.set_now(art.now);
-        let mut loader = crate::Loader::open(&back, &file[..]).unwrap();
+        let mut loader = crate::Loader::open(&mut back, &file[..]).unwrap();
         let mut slices = 0;
         let stats = loop {
             slices += 1;
