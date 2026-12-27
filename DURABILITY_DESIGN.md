@@ -1325,15 +1325,18 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
   - Existe déjà : file de segments et envoi par iovec (`conn::SegQ`), une seule grosse valeur par
     réponse (`push_tail`), à partir de 16 Kio sous `maxmemory`.
   - **Les descripteurs sont une liste de tranches, pas forcément des iovecs** (utilisateur,
-    2026-12-27) : « prends de là, puis de là ». Qui recompose est un choix de l'envoi, tranche par
-    tranche : le noyau (iovec) pour les grosses, RadixOx pour les petites, recopiées par morceaux
-    dans un petit tampon d'envoi. `flatten_head` fait déjà ce tri (`COPY_MAX`, 4 Kio).
+    2026-12-27) : « prends de là, puis de là ». Qui recompose est un choix de l'envoi.
+  - **Envoi, v1 : tout en `sendmsg`**, sans recopie partielle (utilisateur, 2026-12-27) : dès qu'un
+    envoi passe par des iovecs, y ajouter les petites tranches ne coûte pas d'appel de plus, alors
+    que les recopier demande un tampon à réserver et du code. Au plus 1 024 iovecs par appel, soit
+    environ 512 valeurs. À mesurer : une réponse faite seulement de petites valeurs (512 o à 4 Kio)
+    gagnerait peut-être à être recopiée en entier ; jamais un mélange des deux dans un envoi.
   - Le seuil de référence ne dépend donc plus du coût des petits iovecs : il peut descendre près de
     la taille d'un descripteur. 10 000 valeurs de 500 o : environ 220 Kio de tampon (descripteurs
     de 16 o et en-têtes) au lieu de 5 Mio. Restent recopiées les valeurs rangées dans les nœuds,
     qui n'ont pas de compteur de références.
   - **Seuil de référence : 512 o** (utilisateur : 1 Kio, voire 512 o), séparé de `COPY_MAX` (4 Kio),
-    qui ne sert qu'à l'envoi. Un seuil haut fait une marche absurde : dans 64 Kio, 21 valeurs de
+    qui ne sert qu'à l'envoi des autres segments (Pub/Sub). Un seuil haut fait une marche absurde : dans 64 Kio, 21 valeurs de
     3 Kio recopiées, mais 2 600 de 5 Kio référencées (25 o chacune : descripteur et en-tête). À 512 o,
     le pire cas reste d'environ 125 valeurs pour 64 Kio, 2 000 pour 1 Mio.
   - Un descripteur de 16 o couvre deux tranches : « le tampon jusqu'à telle position, puis cette
