@@ -22,6 +22,7 @@ pub mod merge;
 pub mod persist;
 mod hash;
 pub mod scan;
+pub mod slices;
 mod sset;
 pub mod string;
 mod zset;
