@@ -1310,12 +1310,24 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 ### 17.7 Commandes sous `maxmemory` (bugs 31 à 34)
 
 - `MGET` et les autres lectures restent **atomiques** : tout est pris dans la même exécution.
-  **Une seule passe, taille comptée en construisant** (précisé le 2026-12-27) : petites valeurs
-  recopiées, grosses par référence (iovec) ; les deux comptent dans le budget de sortie.
-  - Le total dépasse la place libre : ce qui est construit est jeté tout de suite (rien n'est encore
-    parti), et on continue de compter sans rien garder.
-  - Il dépasse le budget entier : arrêt immédiat, erreur. Il y tiendrait : la commande attend et
-    recommence du début.
+  **Tampon de taille fixe, rempli par les deux bouts** (utilisateur, 2026-12-27, pas codé), en une
+  passe : octets recopiés (en-têtes, petites valeurs) depuis le début ; descripteurs depuis la fin,
+  en sens inverse (« ce morceau du tampon », puis « cette grosse valeur dans la base », etc.).
+  **Les deux bouts se touchent : réponse annulée**, erreur. Rien n'est encore parti.
+  - La mémoire neuve d'une réponse est donc bornée d'avance, et le tampon ne bouge jamais (les
+    pointeurs vers lui restent bons). Il est réservé avant d'exécuter (`reserve_out`, qui existe) :
+    pas de place → la commande attend, sans avoir rien construit.
+  - **Deux seuils séparés.** Une valeur référencée est déjà allouée et au registre : elle ne coûte au
+    tampon que son descripteur, pas sa taille. Son propre plafond, bien plus large, ne vise que le
+    client lent : tant qu'il n'a pas tout reçu, une valeur supprimée ou évincée entre-temps ne peut
+    pas être rendue. La même clé répétée 1 000 fois compte 1 000 fois dans la somme alors qu'elle
+    n'est tenue qu'une fois : autre raison de garder ce plafond large.
+  - Existe déjà : file de segments et envoi par iovec (`conn::SegQ`), une seule grosse valeur par
+    réponse (`push_tail`), à partir de 16 Kio sous `maxmemory`.
+  - À mesurer : taille du tampon, plafond des valeurs référencées, et seuil de recopie. À 16 Kio,
+    1 000 valeurs de 10 Kio font 10 Mio recopiés et donc un refus ; plus bas, elles passent, mais
+    beaucoup de petits iovecs coûtent plus cher au noyau qu'un tampon contigu.
+  - Sans `maxmemory` : pas de plafond, comme aujourd'hui. `HGETALL`, `ZRANGE`… partent déjà en flux.
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
   ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
   (`core::takes_no_room`) : TTL déjà posé, échéance passée, condition fausse, clé absente. Redis ne
