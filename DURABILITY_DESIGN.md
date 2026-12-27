@@ -1324,9 +1324,16 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
     n'est tenue qu'une fois : autre raison de garder ce plafond large.
   - Existe déjà : file de segments et envoi par iovec (`conn::SegQ`), une seule grosse valeur par
     réponse (`push_tail`), à partir de 16 Kio sous `maxmemory`.
-  - À mesurer : taille du tampon, plafond des valeurs référencées, et seuil de recopie. À 16 Kio,
-    1 000 valeurs de 10 Kio font 10 Mio recopiés et donc un refus ; plus bas, elles passent, mais
-    beaucoup de petits iovecs coûtent plus cher au noyau qu'un tampon contigu.
+  - **Les descripteurs sont une liste de tranches, pas forcément des iovecs** (utilisateur,
+    2026-12-27) : « prends de là, puis de là ». Qui recompose est un choix de l'envoi, tranche par
+    tranche : le noyau (iovec) pour les grosses, RadixOx pour les petites, recopiées par morceaux
+    dans un petit tampon d'envoi. `flatten_head` fait déjà ce tri (`COPY_MAX`, 4 Kio).
+  - Le seuil de référence ne dépend donc plus du coût des petits iovecs : il peut descendre près de
+    la taille d'un descripteur. 10 000 valeurs de 500 o : environ 220 Kio de tampon (descripteurs
+    de 16 o et en-têtes) au lieu de 5 Mio. Restent recopiées les valeurs rangées dans les nœuds,
+    qui n'ont pas de compteur de références.
+  - À mesurer : taille du tampon, plafond des valeurs référencées, seuil de référence (compteur à
+    monter puis à descendre, valeur relue à l'envoi, peut-être sortie du cache).
   - Sans `maxmemory` : pas de plafond, comme aujourd'hui. `HGETALL`, `ZRANGE`… partent déjà en flux.
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
   ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
