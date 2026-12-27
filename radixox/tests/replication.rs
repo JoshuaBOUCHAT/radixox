@@ -396,3 +396,70 @@ fn failover_patches_the_other_replica_and_fences_the_old_primary() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+/// Dump envoyé pendant que le primaire l'écrit, sous écritures : compressé en parallèle, brut,
+/// et sous `maxmemory` (fichiers en `O_DIRECT`). Le journal du primaire dit que l'envoi a
+/// commencé avant la fin de la save ; les deux serveurs finissent identiques.
+#[test]
+fn dump_is_sent_while_it_is_written() {
+    let variants: [(&str, &[(&str, &str)]); 3] = [
+        ("zstd", &[("RADIXOX_SAVE_PARALLEL", "yes")]),
+        ("brut", &[("RADIXOX_SAVE_ZSTD", "0")]),
+        ("direct", &[("RADIXOX_SAVE_PARALLEL", "yes"), ("RADIXOX_MAXMEMORY", "1gb")]),
+    ];
+    std::thread::scope(|s| {
+        for (name, env) in variants {
+            s.spawn(move || grow_variant(name, env));
+        }
+    });
+}
+
+fn grow_variant(name: &str, env: &[(&str, &str)]) {
+    const KEYS: u64 = 30_000;
+    const VALUE_WORDS: usize = 128;
+    let (pport, rport) = (common::free_port(), common::free_port());
+    let (pdir, rdir) = (test_dir(&format!("repl-grow-p-{name}")), test_dir(&format!("repl-grow-r-{name}")));
+    let _replica = start(rport, &rdir, &[]);
+    let log = pdir.join("stderr.log");
+    let mut cmd = Command::new(common::server_bin());
+    cmd.env("RADIXOX_PORT", pport.to_string()).env("RADIXOX_DIR", &pdir).env("RADIXOX_SAVE", "").envs(env.iter().copied());
+    let child = cmd.stdout(Stdio::null()).stderr(std::fs::File::create(&log).unwrap()).spawn_tied().expect("spawn radixox");
+    let _primary = Server(child);
+    while std::net::TcpStream::connect(("127.0.0.1", pport)).is_err() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut p = common::conn(pport);
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for from in (0..KEYS).step_by(1000) {
+        let mut pipe = redis::pipe();
+        for k in from..from + 1000 {
+            let v: Vec<u8> = (0..VALUE_WORDS)
+                .flat_map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x.to_le_bytes()
+                })
+                .collect();
+            pipe.cmd("SET").arg(format!("big:{k}")).arg(v).ignore();
+        }
+        pipe.query::<()>(&mut p).unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let w = {
+        let stop = stop.clone();
+        std::thread::spawn(move || writer(pport, 7, stop))
+    };
+    redis::cmd("REPLICATE").arg("127.0.0.1").arg(rport).query::<()>(&mut p).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    assert!(w.join().unwrap() > 0);
+    wait_caught_up(pport, rport, Duration::from_secs(30));
+    let at = unix_now();
+    assert_eq!(digest(pport, at), digest(rport, at), "{name}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(log.contains("envoi du dump pendant sa création"), "{name} :\n{log}");
+    assert_eq!(field(&info(&mut p), "sync_full").as_deref(), Some("1"), "{name} :\n{log}");
+    let _ = std::fs::remove_dir_all(&pdir);
+    let _ = std::fs::remove_dir_all(&rdir);
+}

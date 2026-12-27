@@ -1159,7 +1159,7 @@ Configuration, commandes supportées).
 
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
-Codé : §17.1, §17.2, §17.3, et §17.4 sauf l'envoi du dump pendant sa création. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
+Codé : §17.1 à §17.4. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
 lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Valeurs marquées « à mesurer » :
 points de départ.
 
@@ -1218,7 +1218,7 @@ pas de retour en arrière sur le même AOF.
 
 - BGSAVE **au retour** du réplica, seulement si le patch est impossible, un pour tous ceux qui
   attendent.
-- **Dump envoyé pendant sa création** : le thread de compression démarre pendant le parcours, lit
+- **Dump envoyé pendant sa création : fait le 2026-12-27** : le thread de compression démarre pendant le parcours, lit
   ce qui est déjà écrit et produit un fichier compressé unique, que chaque lien envoie à mesure qu'il
   grandit. Le disque découple : un réplica lent ne freine ni la save ni les autres. Taille
   inconnue au départ → marqueur de fin. Save en échec : le réplica jette tout.
@@ -1227,6 +1227,18 @@ pas de retour en arrière sur le même AOF.
     compression n'avance plus). Un seul thread.
   - Mémoire : un budget pour chaque (8 Mio au plus au lieu de 4), réservé dès 512 Mio de
     `maxmemory` ; en dessous, l'un après l'autre sauf réglage.
+  - Code : `merge::Parallel` (`RADIXOX_SAVE_PARALLEL` = `auto`, `yes`, `no` ; CPU : affinité,
+    `cpu.max` du cgroup, moins SQPOLL ; `RADIXOX_CPU_PIN` sans `RADIXOX_FILE_CPUS` = un seul CPU,
+    donc l'un après l'autre). « Plus léger » = niveau 1, sauf `RADIXOX_SAVE_ZSTD` posé.
+    `Merge::spawn_parallel` lit ce que `publish` annonce (le principal écrit sans trou), les
+    correctifs une fois finis (`close`).
+  - Envoi : `BgSave::growing` (fichier, octets définitifs), lu par `repl_pump` à chaque tour et par
+    `Timer::ReplFeed` (5 ms) quand rien d'autre ne réveille la boucle. Compression après le
+    parcours, ou dump brut (`RADIXOX_SAVE_ZSTD=0`) : le même envoi, dès qu'il y a des octets.
+  - Mesuré (415 Mo bruts, client à 290 k ops/s) : save 1,53 → 1,27 s, réplica en ligne en
+    2,0 → 1,7 s ; débit, p99 et p99.9 des clients inchangés. Bases plus grosses : pas mesuré.
+  - Reste : au tout premier dump, `INFO` de la cible (encore `role:primary`) n'affiche pas
+    `master_sync_received_bytes`.
 - **Les blocs partent en même temps : fait le 2026-12-27**, sur la même connexion ; le réplica les
   met dans un fichier, lit le réseau entre deux morceaux du dump (1 Mio), puis rejoue. Le master ne
   garde presque rien. Avec l'AOF, le dump devient la base et ce fichier son segment : rien n'est

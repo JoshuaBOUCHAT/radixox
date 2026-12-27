@@ -1021,6 +1021,9 @@ save suit la mémoire utilisée, comme la réserve du GC.
 - Mesure (binaire sans libc, 633k clés de 100 o, valeurs très compressibles) : 66,5 Mo
   bruts en 117 ms, fusion 23 ms → 0,9 Mo ; rechargement identique.
 
+- **Depuis le 2026-12-27**, avec zstd et au moins deux CPU, le thread démarre avec le parcours et a sa
+  propre arène (`merge::Parallel`, DURABILITY_DESIGN §17.4). Il lit alors les fichiers bruts tels que
+  la save les écrit : sans `O_DIRECT` posé par lui, cache rendu au fil de l'eau.
 - **Ajouté après mesure (même jour)** : sans zstd (`RADIXOX_SAVE_ZSTD=0`), le thread ne
   recopie plus la paire dans un troisième fichier : il **ajoute `.cow` au bout de
   `.main`** (`O_DIRECT`, repli `copy_file_range` / lecture + `pwrite`), et `.main` devient

@@ -17,6 +17,10 @@
 //! paire, fsync du dossier. La création des fichiers et le renommage final sont des suites
 //! [`FsTask`] exécutées hors de la boucle (DURABILITY_DESIGN.md §8.6).
 //!
+//! **En parallèle** ([`Parallel`]) : le thread de fusion démarre dès que les fichiers
+//! sont créés et compresse ce qui est déjà écrit ([`BgSave::tell_merge`]) ; mêmes phases, celle
+//! de la fusion n'est plus que l'attente de sa fin.
+//!
 //! **Mémoire** : une arène ([`Arena`]) dont la taille suit `maxmemory` ([`Plan`], 1 à
 //! 4 Mio en tout) : pendant le parcours, une pioche de tampons alignés de [`IO_BUF`]
 //! (écrits en `O_DIRECT` sans recopie), dont un quart toujours laissé aux correctifs ; à
@@ -44,7 +48,7 @@ use crate::error::{Error, Result};
 use crate::fs;
 
 use super::fs_task::FsTask;
-use super::merge::{Arena, IO_BUF, Merge, Plan};
+use super::merge::{Arena, IO_BUF, LIGHT_LEVEL, Merge, Parallel, Plan};
 use super::persist::Target;
 
 pub use super::merge::WRITES_IN_FLIGHT;
@@ -68,6 +72,8 @@ pub const DEFAULT_CPU_SHARE: f64 = 0.1;
 #[derive(Clone, Copy)]
 pub struct ZstdConf {
     level: i32,
+    /// Niveau demandé (`RADIXOX_SAVE_ZSTD`), pas celui par défaut.
+    forced: bool,
     /// Fenêtre imposée (log2), `RADIXOX_SAVE_ZSTD_WINDOW` ; sinon choisie d'après le budget.
     wlog: Option<u32>,
 }
@@ -91,7 +97,8 @@ pub fn zstd_conf() -> Option<ZstdConf> {
             None
         }
     });
-    Some(ZstdConf { level: level.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level()), wlog })
+    let forced = sys::env("RADIXOX_SAVE_ZSTD").is_some();
+    Some(ZstdConf { forced, level: level.clamp(zstd_safe::min_c_level(), zstd_safe::max_c_level()), wlog })
 }
 
 /// Part du thread accordée au BGSAVE sous charge (entre 0 et 1).
@@ -194,6 +201,8 @@ pub struct BgSave {
     /// Thread de fusion. Premier champ : rendu (attendu) avant les fichiers et l'arène
     /// qu'il utilise.
     merge: Option<Merge>,
+    /// Fusion lancée dès la création des fichiers.
+    parallel: bool,
     /// `<tmp>` (sortie de la fusion), `<tmp>.main`, `<tmp>.cow`, une fois créés.
     files: Option<[OwnedFd; 3]>,
     arena: Arena,
@@ -266,12 +275,15 @@ impl BgSave {
     /// Ouvre la barrière de save ; les fichiers temporaires de `target` sont créés
     /// hors de la boucle ([`take_fs`](Self::take_fs)).
     /// `maxmemory` (0 : sans limite) fixe la mémoire de la save ([`Plan`]).
-    pub fn start(art: &mut OxidArt, zstd: Option<ZstdConf>, target: Target, maxmemory: u64) -> Result<Self> {
+    /// `parallel` : compresser pendant le parcours, avec un second budget.
+    pub fn start(art: &mut OxidArt, zstd: Option<ZstdConf>, target: Target, maxmemory: u64, parallel: Parallel) -> Result<Self> {
         if art.save_busy() {
             return Err(Error::msg("Background save already in progress"));
         }
         let t0 = Instant::now();
-        let plan = Plan::new(maxmemory, zstd.map(|c| c.level), zstd.and_then(|c| c.wlog));
+        let parallel_on = zstd.is_some() && parallel.on(maxmemory);
+        let level = zstd.map(|c| if parallel_on && parallel.light() && !c.forced { LIGHT_LEVEL } else { c.level });
+        let plan = Plan::new(maxmemory, level, zstd.and_then(|c| c.wlog));
         let arena = Arena::new(plan).map_err(|e| Error::from(radixox_lib::sys::OsError(e.raw_os_error())))?;
         // pris par la fin : les premiers tampons de l'arène d'abord (seuls résidents si peu servent)
         let free = (0..plan.bufs).rev().map(|i| Buf { ptr: arena.buf(i), cap: IO_BUF, len: 0, start: 0 }).collect();
@@ -300,6 +312,7 @@ impl BgSave {
             target,
             files: None,
             merge: None,
+            parallel: parallel_on,
             arena,
             free,
             lent,
@@ -567,6 +580,15 @@ impl BgSave {
             return None;
         }
         self.files.as_ref()?;
+        // Sortie avant l'heure : la fusion en parallèle a échoué (disque plein…).
+        if self.parallel
+            && !matches!(self.phase, Phase::Sync(_) | Phase::Merge)
+            && let Some(m) = self.merge.as_ref().filter(|m| m.exited())
+        {
+            let e = m.result().err().map_or(rustix::io::Errno::IO.raw_os_error(), |e| e.raw_os_error());
+            self.err = Some(Error::from(radixox_lib::sys::OsError(e)));
+            return None;
+        }
         let writes = self.writing.iter().any(Option::is_some);
         match self.phase {
             Phase::Sync(_) | Phase::Merge if writes => return None,
@@ -619,6 +641,9 @@ impl BgSave {
         }
         if self.produced() && !writes && self.ready.is_empty() {
             self.raw_took = self.start.elapsed();
+            if let Some(m) = self.merge.as_mut().filter(|_| self.parallel) {
+                m.close(self.len);
+            }
             self.phase = Phase::Sync(Stream::Main);
             self.sync_in_flight = true;
             return Some(FileOp::Sync { fd: self.fd(1)? });
@@ -657,6 +682,34 @@ impl BgSave {
         self.writes += 1;
         self.write_max = self.write_max.max(w.at.elapsed());
         self.give(w.buf);
+        self.tell_merge();
+    }
+
+    /// Octets du principal écrits sans trou (les écritures en vol finissent dans le désordre).
+    fn main_written(&self) -> u64 {
+        let pending = self.writing.iter().flatten().filter(|w| w.s == Stream::Main).map(|w| w.off).min();
+        pending.unwrap_or(self.len[Stream::Main as usize])
+    }
+
+    /// Fusion en parallèle : elle peut lire jusque-là.
+    fn tell_merge(&mut self) {
+        let n = self.main_written();
+        if let Some(m) = self.merge.as_mut().filter(|_| self.parallel) {
+            m.publish(n);
+        }
+    }
+
+    /// Le dump à mesure qu'il s'écrit : son fichier et les octets qui ne changeront plus.
+    /// `None` : rien encore, ou fini (sous son nom définitif).
+    pub fn growing(&self) -> Option<(String, u64)> {
+        if self.files.is_none() || self.err.is_some() || matches!(self.phase, Phase::Finalize | Phase::Done) {
+            return None;
+        }
+        // sans zstd, le principal est le dump, complété à la fusion
+        Some(match self.arena.plan.zstd {
+            Some(_) => (fs::join(&self.target.dir, &self.target.tmp), self.merge.as_ref()?.written()),
+            None => (raw_paths(&self.target)[0].clone(), self.main_written()),
+        })
     }
 
     /// Correctifs en mémoire (tas, comptés dans les données) que le parcours passera à
@@ -736,6 +789,7 @@ impl BgSave {
         }
         match self.phase {
             Phase::Sync(Stream::Main) => self.phase = Phase::Sync(Stream::Cow),
+            Phase::Sync(Stream::Cow) if self.parallel => self.phase = Phase::Merge,
             Phase::Sync(Stream::Cow) => self.start_merge(),
             _ => {}
         }
@@ -812,7 +866,14 @@ impl BgSave {
             None => {
                 let mut take = |i| t.take_file(i);
                 if let (Some(out), Some(main), Some(cow)) = (take(0), take(1), take(2)) {
+                    let fds = [&main, &cow, &out].map(|f| f.as_raw_fd());
                     self.files = Some([out, main, cow]);
+                    if self.parallel {
+                        match Merge::spawn_parallel(self.arena.plan, [fds[0], fds[1]], fds[2]) {
+                            Ok(m) => self.merge = Some(m),
+                            Err(e) => self.err = Some(Error::from(radixox_lib::sys::OsError(e.raw_os_error()))),
+                        }
+                    }
                 }
             }
         }
@@ -833,8 +894,9 @@ impl BgSave {
             let p = self.arena.plan;
             let raw = self.len[0] + self.len[1];
             rx_eprintln!(
-                "[bgsave] {:.1} MB bruts ({:.1} MB de correctifs) en {:.2?} (parcours {:.2?}), {} écritures de {} Kio, CPU {:.2?} ; \
+                "[bgsave] {}{:.1} MB bruts ({:.1} MB de correctifs) en {:.2?} (parcours {:.2?}), {} écritures de {} Kio, CPU {:.2?} ; \
                  écriture max {:.2?}, écrivains garés max {:.2?} ({} fois > 10 ms) ; fusion {:.2?} → {:.1} MB ({}), arène {} Kio ; démarrage {:.2?}, tranche max {:.2?}, rename+fsync dossier {:.2?}",
+                if self.parallel { "en parallèle, " } else { "" },
                 raw as f64 / 1e6,
                 self.len[1] as f64 / 1e6,
                 self.raw_took,

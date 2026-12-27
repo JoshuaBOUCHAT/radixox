@@ -35,6 +35,7 @@ use crate::exec::aof::{AofOp, AofWriter, ReplId, new_replid};
 use crate::exec::journal::{self, Cursor, Stream};
 use crate::exec::bgsave::{BgSave, FileOp, cpu_share, zstd_conf};
 use crate::exec::fs_task::{FsTask, StepRef};
+use crate::exec::merge::Parallel;
 use crate::exec::persist::{Target, save_dir, save_sync_to, sync_level};
 use crate::exec::{Executed, execute_into, resp_ok};
 use crate::tsc;
@@ -115,6 +116,8 @@ pub struct Config {
     /// Mémoire gardée libre hors save pour les copies d'une save (`RADIXOX_SAVE_RESERVE`,
     /// `CONFIG SET save-reserve`) ; une save ne démarre que si elle est libre.
     pub save_reserve: u64,
+    /// Compression pendant le parcours (`RADIXOX_SAVE_PARALLEL`).
+    pub save_parallel: Parallel,
     /// Budgets d'entrée et de sortie dérivés de `maxmemory` (10 % chacun) : recalculés à
     /// chaque `CONFIG SET maxmemory`.
     pub io_budgets_auto: bool,
@@ -174,6 +177,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// Mémoire d'une save sous la limite `max`, gardée libre entre deux saves.
+    pub fn save_mem(&self, max: u64) -> u64 {
+        crate::exec::merge::save_mem_total(max, self.save_parallel.on(max))
+    }
+
     /// Pire cas noyau d'une connexion ouverte : socket, réception pleine, file d'envoi
     /// pleine plus un paquet GSO (MEMORY_ARCH.md §10.6).
     pub fn conn_cost(&self) -> u64 {
@@ -248,6 +256,7 @@ impl Default for Config {
             maxmemory: 0,
             maxmemory_policy: crate::exec::maxmem::Policy::NoEviction,
             save_reserve: 0,
+            save_parallel: Parallel::No,
             io_budgets_auto: false,
             prefetch: oxidart::PREFETCH_BATCH,
             amac: 16,
@@ -682,6 +691,8 @@ enum Timer {
     AutoSave,
     Aof,
     Repl,
+    /// Un dump envoyé pendant sa création a peut-être grandi.
+    ReplFeed,
     /// Échéance d'un `WAIT`.
     Wait,
     MemRelease,
@@ -1116,6 +1127,8 @@ pub struct Core {
     loading: Option<repl::LoadIn>,
     /// Numéro de la dernière synchronisation reçue.
     sync_seq: u32,
+    /// `Timer::ReplFeed` posé.
+    repl_feed_armed: bool,
     /// Époque de la réplication, augmentée à chaque promotion : une source plus ancienne
     /// est refusée (§17.3).
     epoch: repl::Epoch,
@@ -1219,6 +1232,7 @@ impl Core {
             upstream: None,
             loading: None,
             sync_seq: 0,
+            repl_feed_armed: false,
             epoch: repl::Epoch::default(),
             prev: None,
             waiters: Vec::new(),
@@ -1615,6 +1629,8 @@ impl Core {
                     }
                     self.timers.push(Reverse((self.now + AUTOSAVE_EVERY, Timer::AutoSave)));
                 }
+                // La fin du tour envoie la suite (`repl_pump`).
+                Timer::ReplFeed => self.repl_feed_armed = false,
                 Timer::Repl => {
                     self.repl_timer();
                     self.timers.push(Reverse((self.now + REPL_EVERY, Timer::Repl)));
@@ -1996,7 +2012,7 @@ impl Core {
             _ => self.dump_target(),
         };
         self.persist.bgsave_started(now);
-        match BgSave::start(&mut self.art, zstd_conf(), target.clone(), self.cfg.maxmemory) {
+        match BgSave::start(&mut self.art, zstd_conf(), target.clone(), self.cfg.maxmemory, self.cfg.save_parallel) {
             Ok(mut bg) => {
                 self.bgsave_seq += 1;
                 bg.id = self.bgsave_seq;
@@ -2939,7 +2955,7 @@ impl Core {
     /// pendant une save (elle est alors au registre) et tant qu'une save morte n'est pas
     /// libérée.
     fn save_mem_held(&self) -> u64 {
-        if self.bgsave.is_some() || !self.bgsave_dead.is_empty() { 0 } else { crate::exec::merge::save_mem(self.cfg.maxmemory) as u64 }
+        if self.bgsave.is_some() || !self.bgsave_dead.is_empty() { 0 } else { self.cfg.save_mem(self.cfg.maxmemory) }
     }
 
     /// La mémoire d'une save est libre, avec `reserve` octets pour ses copies (`BGSAVE
@@ -2989,7 +3005,7 @@ impl Core {
             self.recycle_credit(),
             radixox_lib::pool::recyclable_bytes(),
             self.cfg.save_reserve,
-            crate::exec::merge::save_mem(self.cfg.maxmemory),
+            self.cfg.save_mem(self.cfg.maxmemory),
             self.oom_rejected,
             self.evicted_keys,
             self.cfg.min_clients,
@@ -3069,7 +3085,7 @@ impl Core {
         let open = self.open_conns() as u64;
         let parts = io
             .saturating_add(self.cfg.save_reserve)
-            .saturating_add(crate::exec::merge::save_mem(max) as u64)
+            .saturating_add(self.cfg.save_mem(max))
             .saturating_add(cfg.conn_reserve(open, cfg.accept_room(open, 0)));
         if parts >= max {
             return Err(format!(

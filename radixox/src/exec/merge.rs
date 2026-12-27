@@ -7,6 +7,12 @@
 //! - sans zstd : `<tmp>.cow` ajouté au bout de `<tmp>.main` (`copy_file_range`), qui
 //!   devient le dump : le principal n'est pas réécrit.
 //!
+//! **En parallèle** ([`Parallel`], avec zstd) : le thread démarre dès que les fichiers existent, lit
+//! ce que le parcours a déjà écrit ([`Merge::publish`]) et attend la suite sur un futex. La save
+//! dure ce que dure le plus long des deux temps, au prix d'un second budget (deux arènes).
+//! Dans tous les cas, sa sortie est lisible au fur et à mesure ([`Merge::written`]) : la
+//! réplication l'envoie pendant qu'elle grandit (DURABILITY_DESIGN.md §17.4).
+//!
 //! Le thread est épinglé sur `RADIXOX_FILE_CPUS` s'il est donné (avec les workers io-wq des
 //! écritures : hors du cœur du serveur).
 //!
@@ -26,7 +32,7 @@
 use crate::prelude::*;
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use rustix::fd::{BorrowedFd, RawFd};
 use rustix::io::Errno;
@@ -93,6 +99,93 @@ fn zparams(level: i32, wlog: u32) -> ZParams {
     // SAFETY: fonction pure.
     let ws = unsafe { zs::ZSTD_estimateCStreamSize_usingCParams(p) }.next_multiple_of(GUARD);
     ZParams { level, wlog, hlog: p.hashLog, clog: p.chainLog, ws }
+}
+
+/// `RADIXOX_SAVE_PARALLEL` : compresser pendant le parcours plutôt qu'après.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parallel {
+    /// Selon les CPU et la mémoire ([`Parallel::on`]).
+    Auto { cpus: u32 },
+    Yes,
+    No,
+}
+
+/// Limite `maxmemory` à partir de laquelle le second budget est réservé d'office.
+pub const PARALLEL_MAXMEMORY_MIN: u64 = 512 << 20;
+/// CPU en dessous desquels la compression attend la fin du parcours.
+pub const PARALLEL_CPUS_MIN: u32 = 2;
+/// Niveau zstd quand la compression en parallèle n'a qu'un CPU à elle, partagé avec le reste
+/// de la machine (`RADIXOX_SAVE_ZSTD` posé : ce niveau).
+pub const LIGHT_LEVEL: i32 = 1;
+
+impl Parallel {
+    pub fn from_env(sqpoll: bool) -> Self {
+        let auto = || Self::Auto { cpus: cpus(sqpoll) };
+        match radixox_lib::sys::env("RADIXOX_SAVE_PARALLEL").map(str::trim) {
+            None | Some("" | "auto") => auto(),
+            Some("yes" | "1") => Self::Yes,
+            Some("no" | "0") => Self::No,
+            Some(v) => {
+                radixox_lib::rx_eprintln!("[bgsave] RADIXOX_SAVE_PARALLEL={v} invalide (auto, yes, no), automatique");
+                auto()
+            }
+        }
+    }
+
+    /// Compresser pendant le parcours, sous cette limite (0 : sans limite).
+    pub fn on(self, maxmemory: u64) -> bool {
+        // sans `clone(2)` direct, le « thread » tourne sur place : il attendrait sans fin
+        cfg!(target_arch = "x86_64")
+            && match self {
+                Self::Auto { cpus } => cpus >= PARALLEL_CPUS_MIN && (maxmemory == 0 || maxmemory >= PARALLEL_MAXMEMORY_MIN),
+                Self::Yes => true,
+                Self::No => false,
+            }
+    }
+
+    /// Niveau zstd par défaut allégé : la compression prend le seul CPU libre.
+    pub fn light(self) -> bool {
+        matches!(self, Self::Auto { cpus: PARALLEL_CPUS_MIN })
+    }
+}
+
+/// CPU utilisables par ce processus : affinité (y compris `RADIXOX_CPU_PIN`, dont le thread
+/// hérite, et `RADIXOX_FILE_CPUS`, où il va) et quota du cgroup v2 (`cpu.max`), le plus petit,
+/// moins celui du thread SQPOLL.
+fn cpus(sqpoll: bool) -> u32 {
+    let sqpoll = sqpoll as u32;
+    let mine = rustix::thread::sched_getaffinity(None).map_or(1, |s| s.count());
+    let given: u32 = file_cpus().iter().map(|w| w.count_ones()).sum();
+    // le thread métier, SQPOLL et les CPU donnés au thread
+    let mine = if given > 0 { 1 + sqpoll + given } else { mine };
+    quota().map_or(mine, |q| mine.min(q)).saturating_sub(sqpoll).max(1)
+}
+
+/// Quota de CPU entier du cgroup v2 de ce processus et de ses parents ; `None` sans quota.
+fn quota() -> Option<u32> {
+    let read = |p: &str| crate::fs::read(p).ok().and_then(|b| String::from_utf8(b).ok());
+    let own = read("/proc/self/cgroup")?;
+    let mut path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim_end_matches('/');
+    let mut min: Option<u32> = None;
+    loop {
+        if let Some(q) = read(&format!("/sys/fs/cgroup{path}/cpu.max")).and_then(|s| parse_quota(&s)) {
+            min = Some(min.map_or(q, |m| m.min(q)));
+        }
+        let Some(i) = path.rfind('/') else { return min };
+        path = &path[..i];
+    }
+}
+
+/// `cpu.max` : « max 100000 » ou « <quota> <période> » ; CPU entiers, au moins 1.
+fn parse_quota(s: &str) -> Option<u32> {
+    let (quota, period) = s.trim().split_once(' ')?;
+    let (quota, period): (u64, u64) = (quota.parse().ok()?, period.parse().ok()?);
+    Some(quota.checked_div(period)?.max(1) as u32)
+}
+
+/// Mémoire d'une save, compression en parallèle comprise (un second budget).
+pub fn save_mem_total(maxmemory: u64, parallel: bool) -> u64 {
+    save_mem(maxmemory) as u64 * if parallel { 2 } else { 1 }
 }
 
 /// Mémoire d'une save sous `maxmemory` (0 : sans limite) : `maxmemory` / [`SAVE_MEM_DIV`]
@@ -213,8 +306,18 @@ impl Drop for Arena {
 struct Job {
     tid: AtomicU32,
     cancel: AtomicBool,
-    /// Fichiers bruts et leur longueur logique, dans l'ordre du flux.
-    src: [(RawFd, u64); 2],
+    /// Fichiers bruts, dans l'ordre du flux.
+    src: [RawFd; 2],
+    /// Leurs octets lisibles depuis le début, et leur longueur logique ([`UNKNOWN`] tant que
+    /// la save les écrit).
+    avail: [AtomicU64; 2],
+    total: [AtomicU64; 2],
+    /// Change à chaque nouvelle de `avail`, `total` ou `cancel` : le thread y dort.
+    bell: AtomicU32,
+    /// Octets de la sortie déjà écrits, à leur valeur finale.
+    written: AtomicU64,
+    /// La save écrit encore les fichiers bruts : leurs drapeaux sont à elle.
+    parallel: bool,
     out: RawFd,
     zstd: Option<ZParams>,
     ws: (*mut u8, usize),
@@ -226,13 +329,47 @@ struct Job {
     /// `nice` du thread (`RADIXOX_SAVE_MERGE_NICE`, 0 : inchangé).
     nice: i32,
     /// Résultat : 0 ou errno.
-    err: i32,
-    out_len: u64,
+    err: AtomicI32,
+    out_len: AtomicU64,
+}
+
+/// Longueur d'un fichier brut encore en écriture.
+const UNKNOWN: u64 = u64::MAX;
+
+impl Job {
+    fn ring(&self) {
+        self.bell.fetch_add(1, Ordering::Release);
+        let _ = rustix::thread::futex::wake(&self.bell, rustix::thread::futex::Flags::PRIVATE, 1);
+    }
+
+    /// Octets de `src[i]` à lire à partir de `off`, [`Job::io`] au plus ; attend qu'il y en ait
+    /// autant, ou que la fin soit connue. 0 : fin du fichier.
+    fn wait_input(&self, i: usize, off: u64) -> Result<usize, Errno> {
+        use rustix::thread::futex;
+        loop {
+            let bell = self.bell.load(Ordering::Acquire);
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(Errno::CANCELED);
+            }
+            // `total` d'abord : connu, tout est lisible
+            let total = self.total[i].load(Ordering::Acquire);
+            let end = if total == UNKNOWN { self.avail[i].load(Ordering::Acquire) } else { total };
+            let n = (end - off).min(self.io as u64) as usize;
+            if total != UNKNOWN || n == self.io {
+                return Ok(n);
+            }
+            let _ = futex::wait(&self.bell, futex::Flags::PRIVATE, bell, None);
+        }
+    }
 }
 
 /// Fusion en cours : attendue (bloquant) au drop si elle tourne encore.
 pub struct Merge {
     job: Box<Job>,
+    /// Octets du principal annoncés au dernier réveil.
+    told: u64,
+    /// Son second budget, en parallèle (rendu après la sortie du thread).
+    _arena: Option<Arena>,
 }
 
 impl Merge {
@@ -241,10 +378,30 @@ impl Merge {
     /// dans `out` ; sans zstd (plan), les correctifs ajoutés au bout du principal (`out`
     /// ignoré). L'arène doit survivre à la fusion (la [`Merge`] est rendue avant elle).
     pub fn spawn(arena: &Arena, src: [(RawFd, u64); 2], out: RawFd) -> Result<Self, Errno> {
+        let lens = src.map(|(_, len)| len);
+        Self::launch(arena, src.map(|(fd, _)| fd), lens, out, false)
+    }
+
+    /// Lance le thread pendant que la save écrit encore `src` (avec zstd seulement), dans une
+    /// arène à lui : la suite par [`publish`](Self::publish) puis [`close`](Self::close).
+    pub fn spawn_parallel(plan: Plan, src: [RawFd; 2], out: RawFd) -> Result<Self, Errno> {
+        debug_assert!(plan.zstd.is_some());
+        let arena = Arena::new(plan)?;
+        let mut m = Self::launch(&arena, src, [UNKNOWN; 2], out, true)?;
+        m._arena = Some(arena);
+        Ok(m)
+    }
+
+    fn launch(arena: &Arena, src: [RawFd; 2], lens: [u64; 2], out: RawFd, parallel: bool) -> Result<Self, Errno> {
         let job = Box::new(Job {
             tid: AtomicU32::new(0),
             cancel: AtomicBool::new(false),
             src,
+            avail: lens.map(|n| AtomicU64::new(if n == UNKNOWN { 0 } else { n })),
+            total: lens.map(AtomicU64::new),
+            bell: AtomicU32::new(0),
+            written: AtomicU64::new(0),
+            parallel,
             out,
             zstd: arena.plan.zstd,
             ws: {
@@ -256,15 +413,38 @@ impl Merge {
             io: arena.plan.merge_io,
             cpus: file_cpus(),
             nice: merge_nice(),
-            err: 0,
-            out_len: 0,
+            err: AtomicI32::new(0),
+            out_len: AtomicU64::new(0),
         });
         let arg = (&*job as *const Job).cast_mut().cast::<u8>();
         // SAFETY: pile dans l'arène (garde dessous), alignée ; boîte et arène gardées jusqu'à
         // la sortie du thread (drop de `Merge` : attente) ; `merge_main` suit les règles de
         // `thread` (appels système et zstd statique seulement).
         unsafe { thread::spawn(arena.stack_top(), &job.tid, merge_main, arg)? };
-        Ok(Self { job })
+        Ok(Self { job, told: 0, _arena: None })
+    }
+
+    /// Le principal est écrit sans trou jusqu'à `len`.
+    pub fn publish(&mut self, len: u64) {
+        self.job.avail[0].store(len, Ordering::Release);
+        // un réveil par lecture du thread, pas par écriture de la save
+        if len - self.told >= self.job.io as u64 {
+            self.told = len;
+            self.job.ring();
+        }
+    }
+
+    /// Les deux fichiers sont écrits en entier.
+    pub fn close(&mut self, lens: [u64; 2]) {
+        for (t, len) in self.job.total.iter().zip(lens) {
+            t.store(len, Ordering::Release);
+        }
+        self.job.ring();
+    }
+
+    /// Octets de la sortie déjà écrits, qui ne changeront plus (avec zstd).
+    pub fn written(&self) -> u64 {
+        self.job.written.load(Ordering::Acquire)
     }
 
     /// Mot `tid` : à 0 quand le thread est sorti (attente par futex dans la boucle).
@@ -279,12 +459,16 @@ impl Merge {
     /// Demande l'arrêt au prochain morceau (abandon de la save).
     pub fn cancel(&self) {
         self.job.cancel.store(true, Ordering::Relaxed);
+        self.job.ring();
     }
 
     /// Résultat, le thread sorti : octets écrits dans `out`.
     pub fn result(&self) -> Result<u64, Errno> {
         debug_assert!(self.exited());
-        if self.job.err != 0 { Err(Errno::from_raw_os_error(self.job.err)) } else { Ok(self.job.out_len) }
+        match self.job.err.load(Ordering::Acquire) {
+            0 => Ok(self.job.out_len.load(Ordering::Acquire)),
+            e => Err(Errno::from_raw_os_error(e)),
+        }
     }
 }
 
@@ -316,7 +500,7 @@ fn file_cpus() -> [u64; 16] {
 extern "C" fn merge_main(arg: *mut u8) {
     // SAFETY: `Job` de `Merge::spawn`, vivant jusqu'à notre sortie ; le thread métier n'y
     // touche plus (sauf `cancel`, atomique) avant.
-    let job = unsafe { &mut *arg.cast::<Job>() };
+    let job = unsafe { &*arg.cast::<Job>() };
     if job.cpus.iter().any(|&w| w != 0) {
         // SAFETY: masque à nous, 128 octets ; pid 0 = ce thread. Échec sans conséquence.
         let _ = unsafe { sc::syscall!(SCHED_SETAFFINITY, 0, core::mem::size_of_val(&job.cpus), job.cpus.as_ptr()) };
@@ -328,8 +512,8 @@ extern "C" fn merge_main(arg: *mut u8) {
         let _ = unsafe { sc::syscall!(SETPRIORITY, PRIO_PROCESS, 0, job.nice as isize as usize) };
     }
     match run(job) {
-        Ok(n) => job.out_len = n,
-        Err(e) => job.err = e.raw_os_error(),
+        Ok(n) => job.out_len.store(n, Ordering::Release),
+        Err(e) => job.err.store(e.raw_os_error(), Ordering::Release),
     }
 }
 
@@ -469,7 +653,7 @@ impl<'a> Sink<'a> {
 
 /// Sans zstd : les correctifs au bout du principal, qui devient le dump.
 fn append(job: &Job, rbuf: &mut [u8], wbuf: &mut [u8]) -> Result<u64, Errno> {
-    let [(main, main_len), (cow, cow_len)] = job.src;
+    let ([main, cow], [main_len, cow_len]) = (job.src, job.total.each_ref().map(|t| t.load(Ordering::Acquire)));
     let mut sink = Sink::new(main, wbuf, main_len)?;
     if !sink.direct {
         // sans `O_DIRECT` : copie dans le noyau
@@ -510,14 +694,17 @@ fn append(job: &Job, rbuf: &mut [u8], wbuf: &mut [u8]) -> Result<u64, Errno> {
 fn compress(job: &Job, z: &ZParams, rbuf: &mut [u8], wbuf: &mut [u8]) -> Result<u64, Errno> {
     let cctx = zinit(z, job.ws)?;
     let mut sink = Sink::new(job.out, wbuf, 0)?;
-    for &(src, len) in &job.src {
+    for (i, &src) in job.src.iter().enumerate() {
         let mut off = 0u64;
-        while off < len {
-            if job.cancel.load(Ordering::Relaxed) {
-                return Err(Errno::CANCELED);
+        loop {
+            let n = job.wait_input(i, off)?;
+            if n == 0 {
+                break;
             }
-            let n = ((len - off) as usize).min(job.io);
             read_exact(src, rbuf, off, n)?;
+            if job.parallel {
+                let _ = rustix::fs::fadvise(fd(src), off, core::num::NonZeroU64::new(n as u64), rustix::fs::Advice::DontNeed);
+            }
             off += n as u64;
             let mut input = zs::ZSTD_inBuffer { src: rbuf.as_ptr().cast(), size: n, pos: 0 };
             while input.pos < n {
@@ -526,6 +713,7 @@ fn compress(job: &Job, z: &ZParams, rbuf: &mut [u8], wbuf: &mut [u8]) -> Result<
                 // SAFETY: contexte statique valide, tampons dans l'arène.
                 zcheck(unsafe { zs::ZSTD_compressStream2(cctx, &mut output, &mut input, zs::ZSTD_EndDirective::ZSTD_e_continue) })?;
                 sink.advance(output.pos)?;
+                job.written.store(sink.off, Ordering::Release);
             }
         }
     }
@@ -549,7 +737,8 @@ fn run(job: &Job) -> Result<u64, Errno> {
     let (rbuf, wbuf) = unsafe { (core::slice::from_raw_parts_mut(job.read, job.io), core::slice::from_raw_parts_mut(job.write, job.io)) };
     // La paire vient d'être écrite et `fsync` : son cache de pages (propre) part tout de
     // suite, et elle est relue en `O_DIRECT` si possible (lectures alignées, `read_exact`).
-    for (raw, _) in job.src {
+    // En parallèle, la save les écrit encore, à sa façon : lus tels quels.
+    for raw in job.src.into_iter().filter(|_| !job.parallel) {
         let _ = rustix::fs::fadvise(fd(raw), 0, None, rustix::fs::Advice::DontNeed);
         set_direct(raw, true);
     }
@@ -557,7 +746,7 @@ fn run(job: &Job) -> Result<u64, Errno> {
         Some(z) => compress(job, z, rbuf, wbuf)?,
         None => append(job, rbuf, wbuf)?,
     };
-    for raw in [job.out, job.src[0].0, job.src[1].0] {
+    for raw in [job.out, job.src[0], job.src[1]] {
         let _ = rustix::fs::fadvise(fd(raw), 0, None, rustix::fs::Advice::DontNeed);
     }
     Ok(n)
@@ -598,6 +787,65 @@ mod tests {
             assert!(p.zstd.unwrap().wlog <= WLOG_MAX, "{p:?}");
             assert!(p.merge_len() <= p.budget, "{p:?}");
         }
+    }
+
+    #[test]
+    fn parallel_follows_cpus_and_memory() {
+        const MIB: u64 = 1 << 20;
+        let auto = |cpus| Parallel::Auto { cpus };
+        assert!(!auto(1).on(0) && auto(2).on(0) && auto(8).on(0));
+        assert!(!auto(8).on(511 * MIB) && auto(8).on(512 * MIB));
+        assert!(Parallel::Yes.on(64 * MIB) && !Parallel::No.on(0));
+        assert!(auto(2).light() && !auto(3).light() && !Parallel::Yes.light());
+        assert_eq!(save_mem_total(0, true), 8 << 20);
+        for (s, want) in [("max 100000\n", None), ("150000 100000\n", Some(1)), ("200000 100000", Some(2)), ("50000 100000", Some(1)), ("", None), ("5 0", None)] {
+            assert_eq!(parse_quota(s), want, "{s:?}");
+        }
+        assert!(cpus(false) >= 1 && cpus(true) >= 1);
+    }
+
+    /// Le thread compresse pendant que les fichiers s'écrivent : ce qui est annoncé seulement,
+    /// et la sortie déjà lisible est le début de la sortie finale.
+    #[test]
+    fn parallel_merge_follows_the_writer() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (dir, mut files, want) = pair("par");
+        // contenu incompressible : la sortie avance avec l'entrée
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let want: Vec<u8> = want.iter().map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+        let (main, cow) = want.split_at(5_000_123);
+        files[0].set_len(0).unwrap();
+        files[1].set_len(0).unwrap();
+        let mut m = Merge::spawn_parallel(Plan::new(1 << 20, Some(3), None), [files[0].as_raw_fd(), files[1].as_raw_fd()], files[2].as_raw_fd()).unwrap();
+        let mut early = Vec::new();
+        let mut len = 0;
+        for piece in main.chunks(64 << 10) {
+            files[0].write_all(piece).unwrap();
+            len += piece.len() as u64;
+            m.publish(len);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            assert!(!m.exited());
+            let n = m.written() as usize;
+            if n > early.len() {
+                early = std::fs::read(dir.join("o")).unwrap()[..n].to_vec();
+            }
+        }
+        files[1].write_all(cow).unwrap();
+        m.close([main.len() as u64, cow.len() as u64]);
+        thread::join(m.tid());
+        let n = m.result().unwrap();
+        let out = std::fs::read(dir.join("o")).unwrap();
+        assert_eq!(out.len() as u64, n);
+        assert!(!early.is_empty() && out.starts_with(&early), "{} octets lus en route", early.len());
+        let mut got = vec![0u8; want.len() + 1];
+        let k = zstd_safe::decompress(&mut got[..], &out).unwrap();
+        assert_eq!(&got[..k], &want[..]);
+        // abandonné pendant qu'il attend la suite : il sort
+        let m = Merge::spawn_parallel(Plan::new(1 << 20, Some(3), None), [files[0].as_raw_fd(), files[1].as_raw_fd()], files[2].as_raw_fd()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

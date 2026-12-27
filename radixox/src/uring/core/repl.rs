@@ -45,6 +45,8 @@ const LOAD_CHUNK: u64 = 1 << 20;
 /// Dump en attente d'envoi au plus, par lien : la lecture du fichier suit
 /// l'envoi.
 const LOAD_WINDOW: usize = 4 << 20;
+/// Dump envoyé jusqu'au bout de ce que la save a écrit : attente avant de regarder la suite.
+const FEED_EVERY: Duration = Duration::from_millis(5);
 /// Nouvel essai après une coupure ou un refus.
 const RETRY: Duration = Duration::from_secs(1);
 /// Dump reçu par une cible, avant son chargement, et blocs reçus d'ici la fin de celui-ci
@@ -119,8 +121,9 @@ pub(in super::super) enum State {
     /// Synchronisation complète : attend un BGSAVE. Une fois lancé (`Link::base`), les blocs
     /// d'après sa coupure partent déjà.
     WaitSave,
-    /// Envoi du dump, de `off` à `len`.
-    Loading { file: OwnedFd, off: u64, len: u64 },
+    /// Envoi du dump, de `off` à `len` (`None` : la save l'écrit encore, il est lisible
+    /// jusqu'à [`BgSave::growing`](crate::exec::bgsave::BgSave::growing)).
+    Loading { file: OwnedFd, off: u64, len: Option<u64> },
     Online,
 }
 
@@ -730,18 +733,28 @@ impl Core {
         }
     }
 
-    /// Fin d'un BGSAVE : les cibles qui l'attendaient reçoivent son fichier.
+    /// Fin d'un BGSAVE : les cibles qui l'attendaient reçoivent son fichier, ou sa suite pour
+    /// celles à qui il part déjà.
     pub(super) fn repl_bgsave_done(&mut self, target: &Target, ok: bool) {
         let Some(src) = &mut self.src else { return };
         let path = fs::join(&target.dir, &target.name);
         let mut failed = Vec::new();
         for (i, l) in src.links.iter_mut().enumerate() {
-            if !(matches!(l.state, State::WaitSave) && l.base.is_some_and(|(seq, _)| seq == target.pos.seq)) {
+            let waiting = matches!(l.state, State::WaitSave | State::Loading { len: None, .. });
+            if !(waiting && l.base.is_some_and(|(seq, _)| seq == target.pos.seq)) {
                 continue;
             }
             if !ok {
                 // Le prochain `RXLOAD BEGIN` fera jeter à la cible ce qu'elle a déjà.
                 l.base = None;
+                l.state = State::WaitSave;
+                continue;
+            }
+            if let State::Loading { file, len, .. } = &mut l.state {
+                match fs::len(&*file) {
+                    Ok(n) => *len = Some(n),
+                    Err(e) => failed.push((i, format!("taille du dump : {}", OsError::from(e)))),
+                }
                 continue;
             }
             let file = fs::open_read(&path)
@@ -749,7 +762,7 @@ impl Core {
             match file {
                 Ok((file, len)) => {
                     rx_eprintln!("[repl] {}:{} : envoi du dump ({:.1} MB, bloc {})", l.host, l.port, len as f64 / 1e6, target.pos.seq);
-                    l.state = State::Loading { file, off: 0, len };
+                    l.state = State::Loading { file, off: 0, len: Some(len) };
                 }
                 Err(e) => failed.push((i, format!("{e}"))),
             }
@@ -826,13 +839,35 @@ impl Core {
     /// `RXLOAD END` : la cible est en ligne.
     pub(super) fn repl_pump(&mut self) {
         let Some(src) = &mut self.src else { return };
+        if !src.links.iter().any(|l| matches!(l.state, State::WaitSave | State::Loading { .. })) {
+            return;
+        }
+        // Le dump en cours d'écriture, et sa coupure.
+        let growing = self.bgsave.as_ref().and_then(|b| b.growing().map(|(path, n)| (b.target().pos.seq, path, n)));
         let mut failed = Vec::new();
+        let mut feed = false;
         for (i, l) in src.links.iter_mut().enumerate() {
+            if let (State::WaitSave, Some((base, _)), Some((seq, path, 1..))) = (&l.state, l.base, &growing)
+                && base == *seq
+            {
+                match fs::open_read(path) {
+                    Ok(file) => {
+                        rx_eprintln!("[repl] {}:{} : envoi du dump pendant sa création (bloc {base})", l.host, l.port);
+                        l.state = State::Loading { file, off: 0, len: None };
+                    }
+                    Err(e) => {
+                        failed.push((i, format!("{e}")));
+                        continue;
+                    }
+                }
+            }
             let State::Loading { file, off, len } = &mut l.state else { continue };
             let Some((slot, _)) = l.slot else { continue };
             let o = &mut self.outs[slot as usize];
-            while o.out.len() + o.sending.len() < LOAD_WINDOW && *off < *len {
-                let n = LOAD_CHUNK.min(*len - *off) as usize;
+            // Entre la fin de l'écriture et celle de la save, rien de plus.
+            let readable = len.unwrap_or_else(|| growing.as_ref().map_or(*off, |(_, _, n)| *n));
+            while o.out.len() + o.sending.len() < LOAD_WINDOW && *off < readable {
+                let n = LOAD_CHUNK.min(readable - *off) as usize;
                 o.out.extend_from_slice(b"*3\r\n$6\r\nRXLOAD\r\n$4\r\nDATA\r\n$");
                 o.out.extend_from_slice(n.to_string().as_bytes());
                 o.out.extend_from_slice(b"\r\n");
@@ -853,7 +888,10 @@ impl Core {
                 l.expect.push_back(Expect::Load);
                 *off += n as u64;
             }
-            if *off == *len {
+            feed |= len.is_none() && *off == readable;
+            if let Some(len) = *len
+                && *off == len
+            {
                 command(&mut o.out, &[b"RXLOAD", b"END", len.to_string().as_bytes()]);
                 let (base, base_offset) = l.base.expect("chargement sans base");
                 l.expect.push_back(Expect::LoadEnd { seq: base, end: base_offset });
@@ -866,6 +904,10 @@ impl Core {
         }
         for (i, why) in failed {
             self.link_drop(i, why);
+        }
+        if feed && !self.repl_feed_armed {
+            self.repl_feed_armed = true;
+            self.timers.push(Reverse((self.now + FEED_EVERY, Timer::ReplFeed)));
         }
     }
 

@@ -1143,6 +1143,11 @@ pub fn main() -> Result<()> {
         rx_println!("SQPOLL : thread noyau sur le CPU {cpu}, endormi après {idle} ms sans travail");
     }
     let mut cfg = Config::default();
+    // Après `pin_cpu` : le thread de compression hérite de l'affinité. Sans zstd, rien à faire
+    // pendant le parcours.
+    if crate::exec::bgsave::zstd_conf().is_some() {
+        cfg.save_parallel = crate::exec::merge::Parallel::from_env(sqpoll.is_some());
+    }
     if let Some(w) = env("RADIXOX_PREFETCH").and_then(|v| v.parse::<usize>().ok()) {
         cfg.prefetch = w.max(1);
     }
@@ -1210,7 +1215,7 @@ pub fn main() -> Result<()> {
             if !output_set {
                 cfg.output_budget = crate::uring::io_budget_for(max);
             }
-            let parts = cfg.input_budget as u64 + cfg.output_budget as u64 + cfg.save_reserve + crate::exec::merge::save_mem(max) as u64;
+            let parts = cfg.input_budget as u64 + cfg.output_budget as u64 + cfg.save_reserve + cfg.save_mem(max);
             if parts >= max {
                 return Err(Error::msg(format!(
                     "RADIXOX_MAXMEMORY ({max} o) : budgets d'entrée et de sortie et réserves de save ({parts} o) ne laissent rien aux données"

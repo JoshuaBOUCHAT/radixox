@@ -43,6 +43,9 @@ enum Sends {
     Half,
 }
 
+/// Pause d'un tour tant que le thread de fusion travaille.
+const MERGE_POLL: Duration = Duration::from_micros(50);
+
 struct Fake {
     core: Core,
     /// Tampons fournis au noyau, tête d'anneau en premier.
@@ -91,6 +94,8 @@ struct Fake {
     fs_held: Vec<Op>,
     /// La prochaine écriture d'un BGSAVE échoue (disque plein), une fois.
     save_fails: bool,
+    /// Durée de chaque écriture d'un BGSAVE (disque lent).
+    save_write_takes: Duration,
 }
 
 impl Fake {
@@ -126,6 +131,7 @@ impl Fake {
             fs_stalled: false,
             fs_held: Vec::new(),
             save_fails: false,
+            save_write_takes: Duration::ZERO,
         }
     }
 
@@ -209,14 +215,19 @@ impl Fake {
                     self.completions.push(Completion::File { res: -rustix::io::Errno::NOSPC.raw_os_error(), save, lane });
                 }
                 Op::FileWrite { fd, off, save, lane } => {
+                    std::thread::sleep(self.save_write_takes);
                     let buf = self.core.pending_file_write(save, lane);
                     let res = kpwrite(fd, buf, off);
                     self.completions.push(Completion::File { res: res as i32, save, lane });
                 }
-                // Sortie du thread de fusion : attendue sur place (futex du noyau).
+                // Sortie du thread de fusion : la boucle tourne en attendant.
                 Op::FutexWait { addr, save, .. } => {
                     // SAFETY: mot `tid` du thread de fusion, gardé par le BGSAVE jusqu'au CQE.
-                    crate::thread::join(unsafe { &*(addr as *const core::sync::atomic::AtomicU32) });
+                    if !crate::thread::exited(unsafe { &*(addr as *const core::sync::atomic::AtomicU32) }) {
+                        std::thread::sleep(MERGE_POLL);
+                        self.ops.push(op);
+                        continue;
+                    }
                     self.completions.push(Completion::File { res: 0, save, lane: crate::exec::bgsave::NOT_A_WRITE });
                 }
                 Op::FileSync { fd, save } => {

@@ -1,6 +1,7 @@
 //! Réplication : rattrapage d'un réplica en retard (DURABILITY_DESIGN.md §10.5).
 
 use super::*;
+use crate::exec::merge::Parallel;
 
 /// Le pair ne lit plus : les envois restent en vol.
 fn stall(f: &mut Fake, slot: Slot) {
@@ -412,7 +413,9 @@ fn random_failovers_converge() {
     for seed in from..=seeds {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let backlog = if seed % 4 == 0 { 600 } else { 64 << 20 };
-        let base = Config { repl_backlog: backlog, ..small() };
+        // une source sur deux compresse pendant le parcours
+        let save_parallel = if seed % 2 == 0 { Parallel::Yes } else { Parallel::No };
+        let base = Config { repl_backlog: backlog, save_parallel, ..small() };
         let (mut net, dir) = cluster("fo-rand", 3, base.clone());
         let with_aof = rng.below(2) == 0;
         if with_aof {
@@ -705,5 +708,119 @@ fn a_corrupt_dump_is_thrown_away() {
     let (closed, got) = push(&mut net, &good, 'b');
     assert_eq!((closed, got.as_str()), (false, ":-1\r\n+OK\r\n+OK\r\n+OK\r\n+OK\r\n"));
     assert_eq!(ask(&mut net, 1, "DBSIZE"), ask(&mut net, 0, "DBSIZE"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── Dump envoyé pendant sa création (§17.4) ─────────────────────────────────
+
+/// Clés et octets par valeur de [`fill_random`] : assez, incompressibles, pour que la fusion
+/// sorte plusieurs de ses tampons (512 Kio) avant la fin de la save.
+const RANDOM_KEYS: usize = 1_500;
+const RANDOM_LEN: usize = 4_000;
+
+fn fill_random(net: &mut Net, i: usize) {
+    let mut rng = Rng(0x5EED);
+    let c = net.n[i].connect();
+    for k in 0..RANDOM_KEYS {
+        let v: String = (0..RANDOM_LEN).map(|_| (b'!' + rng.below(90) as u8) as char).collect();
+        net.n[i].send(c, format!("*3\r\n$3\r\nSET\r\n${}\r\nhasard:{k}\r\n${RANDOM_LEN}\r\n{v}\r\n", format!("hasard:{k}").len()).as_bytes());
+    }
+    net.n[i].settle();
+    net.n[i].peers.get_mut(&c).unwrap().eof = true;
+    net.n[i].settle();
+    net.pump();
+}
+
+fn parallel_cluster(name: &str) -> (Net, Slot, std::path::PathBuf) {
+    let base = Config { save_parallel: Parallel::Yes, ..small() };
+    let (mut net, dir) = cluster(name, 2, base);
+    fill_random(&mut net, 0);
+    // la compression suit l'écriture de près
+    net.n[0].save_write_takes = Duration::from_millis(1);
+    let c = net.n[0].connect();
+    net.n[0].send(c, b"REPLICATE 127.0.0.1 7001\r\n");
+    (net, c, dir)
+}
+
+/// Avance jusqu'à ce que la cible ait reçu un morceau du dump, la save de la source en cours.
+fn until_fed(net: &mut Net, dir: &std::path::Path) {
+    let part = dir.join("n1").join("replica-sync.rxdb.tmp");
+    for _ in 0..1_000_000 {
+        if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
+            assert!(net.n[0].core.bgsave_running(), "dump reçu seulement une fois fini");
+            return;
+        }
+        net.step();
+    }
+    panic!("rien reçu");
+}
+
+/// Le réplica reçoit le dump pendant que la source l'écrit, avec les écritures d'après.
+#[test]
+fn the_dump_is_sent_while_it_is_written() {
+    let (mut net, c, dir) = parallel_cluster("fs-grow");
+    until_fed(&mut net, &dir);
+    for i in 0..50 {
+        net.n[0].send(c, format!("SET apres{i} 1\r\nDEL hasard:{i}\r\n").as_bytes());
+        net.step();
+    }
+    net.settle_all();
+    seconds(&mut net, 2);
+    assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()));
+    assert_eq!(ask(&mut net, 1, "DBSIZE"), ask(&mut net, 0, "DBSIZE"));
+    net.assert_same("dump suivi pendant sa création");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save en échec alors qu'une partie du dump est déjà chez la cible : elle la jette au
+/// `BEGIN` suivant, sur la même connexion.
+#[test]
+fn a_save_failing_after_the_first_pieces_restarts_the_sync() {
+    let (mut net, _, dir) = parallel_cluster("fs-grow-fail");
+    until_fed(&mut net, &dir);
+    net.n[0].save_fails = true;
+    net.settle_all();
+    assert!(!net.n[0].save_fails, "aucune écriture n'a échoué");
+    seconds(&mut net, 3);
+    assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()), "même connexion");
+    net.assert_same("second dump");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lien coupé au milieu : la save de la source va au bout, la cible repart d'un autre dump.
+#[test]
+fn a_cut_while_the_dump_grows_restarts_the_sync() {
+    let (mut net, _, dir) = parallel_cluster("fs-grow-cut");
+    until_fed(&mut net, &dir);
+    net.cut();
+    net.settle_all();
+    assert!(!net.n[0].core.bgsave_running());
+    assert!(dir.join("n0").join("dump.rxd").exists(), "la save n'a pas souffert de la coupure");
+    seconds(&mut net, 3);
+    assert_eq!(syncs(&mut net, 0), ("2".into(), "0".into()));
+    net.assert_same("après la coupure");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un réplica qui ne lit plus ne retient pas la save : elle finit, il reçoit la suite après.
+#[test]
+fn a_stalled_replica_does_not_hold_the_save() {
+    let (mut net, _, dir) = parallel_cluster("fs-grow-stall");
+    until_fed(&mut net, &dir);
+    let link = net.wires[0].link;
+    stall(&mut net.n[0], link);
+    for _ in 0..1_000_000 {
+        if !net.n[0].core.bgsave_running() {
+            break;
+        }
+        net.step();
+    }
+    assert!(!net.n[0].core.bgsave_running(), "save retenue par le réplica");
+    assert!(!net.n[1].core.sync_loading());
+    unstall(&mut net.n[0], link);
+    net.settle_all();
+    seconds(&mut net, 2);
+    assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()));
+    net.assert_same("réplica lent");
     let _ = std::fs::remove_dir_all(&dir);
 }
