@@ -1309,9 +1309,13 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 
 ### 17.7 Commandes sous `maxmemory` (bugs 31 à 34)
 
-- `MGET` et les autres lectures restent **atomiques**. Taille calculée avant d'écrire ; grosses
-  valeurs par référence, petites recopiées ; pas assez de tampon libre → attendre ; ne tiendra
-  jamais dans le budget de sortie → refuser. Une valeur référencée compte dans le budget.
+- `MGET` et les autres lectures restent **atomiques** : tout est pris dans la même exécution.
+  **Une seule passe, taille comptée en construisant** (précisé le 2026-12-27) : petites valeurs
+  recopiées, grosses par référence (iovec) ; les deux comptent dans le budget de sortie.
+  - Le total dépasse la place libre : ce qui est construit est jeté tout de suite (rien n'est encore
+    parti), et on continue de compter sans rien garder.
+  - Il dépasse le budget entier : arrêt immédiat, erreur. Il y tiendrait : la commande attend et
+    recommence du début.
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
   ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
   (`core::takes_no_room`) : TTL déjà posé, échéance passée, condition fausse, clé absente. Redis ne
