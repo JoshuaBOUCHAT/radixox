@@ -338,3 +338,61 @@ fn chain_of_three_converges() {
     let _ = std::fs::remove_dir_all(&mdir);
     let _ = std::fs::remove_dir_all(&rdir);
 }
+
+/// Bascule de bout en bout : primaire tué, un réplica promu, l'autre le suit sans dump ;
+/// l'ancien primaire relancé, toujours configuré, est refusé par les deux, puis repris comme
+/// réplica par le nouveau. Un réplica relancé (sans AOF) se souvient de l'époque.
+#[test]
+fn failover_patches_the_other_replica_and_fences_the_old_primary() {
+    let ports: Vec<u16> = (0..3).map(|_| common::free_port()).collect();
+    let dirs: Vec<PathBuf> = (0..3).map(|i| test_dir(&format!("repl-fo{i}"))).collect();
+    let (old, new, other) = (ports[0], ports[1], ports[2]);
+    let targets = format!("127.0.0.1:{new},127.0.0.1:{other}");
+    let env = [("RADIXOX_REPLICATE", targets.as_str())];
+    let _new = start(new, &dirs[1], &[]);
+    let replica = start(other, &dirs[2], &[]);
+    let primary = start(old, &dirs[0], &env);
+    load_keys(old, 20_000);
+    let until = |what: &str, ok: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !ok() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let get = |port: u16, name: &str| field(&info(&mut common::conn(port)), name);
+    until("synchronisés", &mut || {
+        let seq = get(old, "repl_seq");
+        [new, other].iter().all(|&p| get(p, "role").as_deref() == Some("replica") && get(p, "repl_seq") == seq)
+    });
+    drop(primary);
+    let mut n = common::conn(new);
+    redis::cmd("REPLICAOF").arg("NO").arg("ONE").query::<()>(&mut n).unwrap();
+    redis::cmd("SET").arg("promu").arg(1).query::<()>(&mut n).unwrap();
+    redis::cmd("REPLICATE").arg("127.0.0.1").arg(other).query::<()>(&mut n).unwrap();
+    wait_caught_up(new, other, Duration::from_secs(10));
+    assert_eq!(get(new, "sync_full").as_deref(), Some("0"), "sans dump");
+    assert_eq!(get(new, "sync_partial_ok").as_deref(), Some("1"));
+    let at = unix_now();
+    assert_eq!(digest(new, at), digest(other, at));
+    // l'ancien primaire revient ; le réplica aussi est relancé, à vide
+    drop(replica);
+    let _replica = start(other, &dirs[2], &[]);
+    let _old = start(old, &dirs[0], &env);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(get(old, "connected_replicas").as_deref(), Some("0"), "ancien primaire refusé");
+    let v: i64 = redis::cmd("GET").arg("promu").query(&mut n).unwrap();
+    assert_eq!(v, 1);
+    redis::cmd("REPLICATE").arg("127.0.0.1").arg(old).query::<()>(&mut n).unwrap();
+    until("ancien primaire repris", &mut || {
+        let seq = get(new, "repl_seq");
+        [old, other].iter().all(|&p| get(p, "role").as_deref() == Some("replica") && get(p, "repl_seq") == seq)
+    });
+    let at = unix_now();
+    for p in [old, other] {
+        assert_eq!(digest(p, at), digest(new, at));
+    }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

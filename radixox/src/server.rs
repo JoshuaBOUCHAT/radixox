@@ -1271,6 +1271,7 @@ pub fn main() -> Result<()> {
     }
     if let Some(mb) = env("RADIXOX_REPL_BACKLOG_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.repl_backlog = mb << 20;
+        cfg.repl_backlog_auto = false;
     }
     if let Some(mb) = env("RADIXOX_REPL_MAX_LAG_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.repl_max_lag = mb.max(1) << 20;
@@ -1282,6 +1283,7 @@ pub fn main() -> Result<()> {
     let (rcvbuf, sndbuf, backlog) = (cfg.sock_rcvbuf, cfg.sock_sndbuf, cfg.backlog);
     let mut core = Core::new(cfg, art);
     core.check_maxmemory().map_err(|e| Error::msg(format!("maxmemory : {e}")))?;
+    core.load_epoch()?;
     if let Some((stream, writer)) = aof {
         core.set_aof(stream, writer);
     }

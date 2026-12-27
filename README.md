@@ -579,6 +579,9 @@ disconnection it resumes from the backlog (`RADIXOX_REPL_BACKLOG_MB`, 64 MB). Ot
 gets a full sync from a snapshot cut at an exact point of the stream. A replica can have
 its own AOF and can feed further replicas. `WAIT n timeout` works as in Valkey. Failover is
 manual: `REPLICAOF NO ONE` on the chosen replica, then `REPLICATE` from it.
+The other replicas then follow it without a full resync, unless they are ahead of it. Each
+promotion raises an epoch, kept in `RADIXOX_DIR/repl-epoch`: replicas refuse the old primary if
+it comes back.
 
 ## Configuration
 
@@ -601,7 +604,7 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_AOF_LOAD_TRUNCATED` | `yes` | damaged AOF at startup: `yes` accepts a tail the disk never confirmed (power cut) and refuses proven corruption, `no` refuses both, `force` accepts both. Blocks before the damage are kept; the rest is copied to `*.damaged-*` first |
 | `RADIXOX_AUTO_AOF_REWRITE_PERCENTAGE` / `_MIN_SIZE` | `100` / `64mb` | log rewrite trigger |
 | `RADIXOX_REPLICATE` / `RADIXOX_REPLICATE_AUTH` | unset | replicas to push to |
-| `RADIXOX_REPL_BACKLOG_MB` | `64` | backlog for partial resyncs |
+| `RADIXOX_REPL_BACKLOG_MB` | `64` | backlog for partial resyncs (unset, on a server without replicas: at most 1/64 of `maxmemory`) |
 | `RADIXOX_SEND_ASYNC` | off | sends on kernel io-wq workers: more throughput without pipelining when cores are free |
 | `RADIXOX_IOWQ_WORKERS` / `RADIXOX_IOWQ_CPUS` | `1` / unset | how many io-wq workers, and on which CPUs |
 | `RADIXOX_FILE_CPUS` | unset | dump and AOF writes on io-wq workers pinned there |

@@ -157,6 +157,9 @@ pub struct Config {
     /// Blocs gardés pour la reprise partielle des réplicas
     /// (`RADIXOX_REPL_BACKLOG_MB`, DURABILITY_DESIGN.md §10.5).
     pub repl_backlog: u64,
+    /// Taille non posée : un serveur sans réplica à servir (réplica, promu) garde au plus
+    /// 1/64 de `maxmemory`.
+    pub repl_backlog_auto: bool,
     /// Retard d'un réplica (octets à lui envoyer) au-delà duquel il est
     /// déconnecté (`RADIXOX_REPL_MAX_LAG_MB`) : file des blocs pendant une
     /// synchronisation complète.
@@ -264,6 +267,7 @@ impl Default for Config {
             aof_rewrite_percentage: 100,
             aof_rewrite_min_size: 64 << 20,
             repl_backlog: 64 << 20,
+            repl_backlog_auto: true,
             repl_max_lag: 256 << 20,
             repl_online_lag: 6 << 20,
             dir: None,
@@ -719,7 +723,7 @@ enum After {
     Replicate { host: String, port: u16, auth: Option<Vec<u8>> },
     ReplicateStop { host: String, port: u16 },
     ReplicaOfNoOne,
-    RxHello(Vec<u8>),
+    RxHello { replid: Vec<u8>, epoch: u64, now: u64, prev: Option<(Vec<u8>, u64)> },
     RxLoadBegin(u64),
     RxLoadData(Vec<u8>),
     RxLoadEnd,
@@ -1106,9 +1110,11 @@ pub struct Core {
     upstream: Option<repl::Upstream>,
     /// Synchronisation complète en cours de réception.
     loading: Option<repl::LoadIn>,
-    /// Promu par `REPLICAOF NO ONE` : refuse de redevenir réplica (une
-    /// ancienne source encore vivante l'écraserait).
-    promoted: bool,
+    /// Époque de la réplication, augmentée à chaque promotion : une source plus ancienne
+    /// est refusée (§17.3).
+    epoch: repl::Epoch,
+    /// Promu : l'histoire que la nôtre prolonge, commune jusqu'à ce `seq`.
+    prev: Option<repl::Prev>,
     /// Connexions en `WAIT`.
     waiters: Vec<repl::Waiter>,
     /// Commandes bloquantes en attente, par clé (§14.3).
@@ -1206,7 +1212,8 @@ impl Core {
             follow: None,
             upstream: None,
             loading: None,
-            promoted: false,
+            epoch: repl::Epoch::default(),
+            prev: None,
             waiters: Vec::new(),
             blocked: block::Blocked::default(),
             shutdown: None,
@@ -2761,7 +2768,7 @@ impl Core {
     fn system_budget(&self) -> u64 {
         let aof = if self.aof.is_some() { 2 * self.cfg.aof_max_pending } else { 0 };
         let repl = self.src.as_ref().map_or(0, |src| {
-            self.cfg.repl_backlog + src.links.len() as u64 * self.cfg.repl_online_lag
+            self.backlog_max(src) + src.links.len() as u64 * self.cfg.repl_online_lag
         });
         aof + repl
     }
@@ -3720,7 +3727,7 @@ impl Core {
             After::Replicate { .. }
             | After::ReplicateStop { .. }
             | After::ReplicaOfNoOne
-            | After::RxHello(_)
+            | After::RxHello { .. }
             | After::RxLoadBegin(_)
             | After::RxLoadData(_)
             | After::RxLoadEnd
@@ -5021,7 +5028,12 @@ fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
             );
             After::Continue
         }
-        Cmd::RxHello(id) => After::RxHello(id.to_vec()),
+        Cmd::RxHello(h) => After::RxHello {
+            replid: h.replid.to_vec(),
+            epoch: h.epoch,
+            now: h.now,
+            prev: h.prev.map(|(id, seq)| (id.to_vec(), seq)),
+        },
         Cmd::RxLoad(radixox_lib::cmd::RxLoad::Begin(len)) => After::RxLoadBegin(len),
         Cmd::RxLoad(radixox_lib::cmd::RxLoad::Data(d)) => After::RxLoadData(d.to_vec()),
         Cmd::RxLoad(radixox_lib::cmd::RxLoad::End) => After::RxLoadEnd,

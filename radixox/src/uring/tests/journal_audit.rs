@@ -670,7 +670,7 @@ fn blocks_of_the_source_prove_nothing_about_this_disk() {
     }
     // La promotion pose la marque.
     let end = b.s.cursor().offset;
-    b.w.end_follow(end);
+    b.w.set_follow(None, end);
     b.drive(0);
     assert_eq!(Manifest::read(p(&b.dir)).unwrap().unwrap().local_from, end);
     let _ = std::fs::remove_dir_all(&b.dir);

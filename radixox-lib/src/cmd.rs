@@ -140,6 +140,19 @@ pub enum Replicate<'a> {
     Stop { host: &'a [u8], port: u16 },
 }
 
+/// Poignée de main d'une source de réplication (DURABILITY_DESIGN.md §17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxHello<'a> {
+    /// Son histoire.
+    pub replid: &'a [u8],
+    /// Son époque : nombre de promotions connues.
+    pub epoch: u64,
+    /// Son horloge (ms) : ses prochains blocs ne seront pas datés d'avant.
+    pub now: u64,
+    /// L'histoire dont elle est la suite, commune jusqu'à ce `seq` compris.
+    pub prev: Option<(&'a [u8], u64)>,
+}
+
 /// `RXLOAD` : synchronisation complète, le dump en morceaux.
 #[derive(Debug)]
 pub enum RxLoad<'a> {
@@ -229,8 +242,8 @@ pub enum Cmd<'a> {
     /// REPLICAOF NO ONE (`None`) ; REPLICAOF host port est refusé (la
     /// réplication est poussée par le primaire).
     ReplicaOf(Option<(&'a [u8], &'a [u8])>),
-    /// RXHELLO replid
-    RxHello(&'a [u8]),
+    /// RXHELLO replid [epoch now [ancien-replid seq]]
+    RxHello(RxHello<'a>),
     /// RXLOAD BEGIN len | RXLOAD DATA octets | RXLOAD END
     RxLoad(RxLoad<'a>),
     /// RXBLOCK bloc
@@ -1960,7 +1973,18 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
             [host, port] => Cmd::ReplicaOf(Some((host, port))),
             _ => return Err(CmdError::Arity),
         },
-        b"rxhello" => { exact!(1); Cmd::RxHello(args[0]) }
+        b"rxhello" => {
+            let (epoch, now) = match *args {
+                [_] => (0, 0),
+                [_, epoch, now] | [_, epoch, now, _, _] => (uint(epoch)?, uint(now)?),
+                _ => return Err(CmdError::Arity),
+            };
+            let prev = match *args {
+                [_, _, _, id, seq] => Some((id, uint(seq)?)),
+                _ => None,
+            };
+            Cmd::RxHello(RxHello { replid: args[0], epoch, now, prev })
+        }
         b"rxload" => match *args {
             [sub, len] if sub.eq_ignore_ascii_case(b"begin") => Cmd::RxLoad(RxLoad::Begin(uint(len)?)),
             [sub, data] if sub.eq_ignore_ascii_case(b"data") => Cmd::RxLoad(RxLoad::Data(data)),

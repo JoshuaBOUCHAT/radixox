@@ -763,7 +763,7 @@ Côté **cible** (réservées à la réplication ; refusées hors connexion auth
 
 | Commande | Réponse | Effet |
 |---|---|---|
-| `RXHELLO <replid>` | `:<seq>` si la cible suit cette histoire (dernier `seq` appliqué), sinon `:-1` | rien |
+| `RXHELLO <replid> <époque> <horloge> [<ancien replid> <seq>]` | `:<seq>` si la cible suit cette histoire ou son début (dernier `seq` appliqué), sinon `:-1` | la connexion devient la source ; adopte la nouvelle histoire (§17.3) |
 | `RXLOAD <dump>` | `+OK` ou erreur | vide la base, charge le dump (bulk string, flux du dump v2), vérifie CRC et condensé, adopte `replid`/`seq`/`offset`, entre en mode suivi |
 | `RXBLOCK <bloc>` | `:<seq>` (acquittement, voir 10.6) | valide le bloc (§6.1, continuité `seq`), `art.set_now(now)`, applique la charge, entre en mode suivi si besoin |
 | `REPLICAOF NO ONE` | `+OK` | promotion |
@@ -827,9 +827,8 @@ tampon propre à l'envoi) puis le tampon partagé du bloc, puis `\r\n`.
 ### 10.8 Basculement
 
 Opérateur ou orchestrateur, sur le réplica choisi : `REPLICAOF NO ONE`, puis `REPLICATE` vers
-les autres. Les autres réplicas répondent `:-1` à `RXHELLO` (nouveau `replid`) : synchronisation
-complète. (Reprise partielle après basculement = « second identifiant » du PSYNC2 de Redis : le
-nouveau primaire accepterait l'ancien `replid` jusqu'au `seq` de sa promotion : décidé, §17.3.)
+les autres. Ils prennent la nouvelle histoire par une reprise partielle s'ils ne sont pas en
+avance sur le promu, sinon par une synchronisation complète (§17.3).
 
 ### 10.9 Fait (étape 7)
 
@@ -877,9 +876,8 @@ l'écrivain de l'AOF et la réplication), `journal::apply_into`.
   son flux qu'un réplica a déjà reçue ; avec le même `replid`, de nouveaux blocs aux mêmes
   `seq` passeraient pour la suite. Prix : synchronisation complète après tout redémarrage du
   primaire (comme Valkey sans `repl-diskless`).
-- **Un promu refuse de redevenir réplica** (`-ERR this server was promoted…`) jusqu'à son
-  redémarrage : sinon l'ancien primaire, encore configuré, l'écraserait à sa prochaine
-  reconnexion.
+- **Un promu refuse de redevenir réplica**, sauf d'une époque plus récente (§17.3) : sinon
+  l'ancien primaire, encore configuré, l'écraserait à sa prochaine reconnexion.
 - Réplica avec AOF et chaînage : refusés dans un premier temps, faits ensuite (paragraphe
   suivant).
 - **Copies** : les blocs sont recopiés dans la sortie de chaque lien, le dump est lu par
@@ -1159,7 +1157,7 @@ Configuration, commandes supportées).
 
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
-Rien n'est codé ici sauf §17.1. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
+Codé : §17.1, §17.2, §17.3. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
 lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Valeurs marquées « à mesurer » :
 points de départ.
 
@@ -1187,17 +1185,32 @@ pas de retour en arrière sur le même AOF.
 - **Drapeaux ignorables** distincts des obligatoires : aujourd'hui tout bit inconnu refuse le bloc,
   donc tout ajout casse la compatibilité.
 
-### 17.3 Promotion (bug 22)
+### 17.3 Promotion (bug 22) : fait le 2026-12-27
 
-- Pas de commandes inverses. Le promu garde l'ancien `replid` et le `seq` de sa promotion :
-  réplica de cette histoire à un `seq` inférieur ou égal, et blocs manquants encore dans le
-  backlog → **patch** ; en avance, autre histoire, ou trop en retard → **rechargement complet**. Ses liens
-  sont coupés à la promotion et reviennent par la poignée de main. Le réplica adopte la nouvelle
-  histoire (manifeste compris) avant d'appliquer un nouveau bloc.
-- Un réplica garde donc un **backlog** : 64 Mio au plus, 1/64 de `maxmemory` si c'est moins.
-- **Numéro d'époque**, augmenté à chaque promotion : un réplica refuse une source plus ancienne
-  (ancien master qui revient).
+- Pas de commandes inverses. Le promu garde l'ancien `replid` et le `seq` de sa promotion
+  (`Core::prev`) : réplica de cette histoire à un `seq` inférieur ou égal, et blocs manquants encore
+  dans le backlog → **patch** ; en avance, autre histoire, ou trop en retard → **rechargement
+  complet**. Ses liens sont coupés à la promotion et reviennent par la poignée de main.
+- **Poignée de main** : `RXHELLO <replid> <époque> <horloge ms> [<ancien replid> <seq>]`. Le réplica
+  adopte la nouvelle histoire dans sa réponse, avant tout bloc ; avec l'AOF, les blocs suivants
+  attendent le manifeste (`AofWriter::set_follow`). Ses propres cibles sont coupées et l'adoptent à
+  leur tour : il leur redit l'histoire précédente (`Follow::prev`).
+- **Horloge** (absent de la décision, trouvé en codant) : un `RXTICK` de l'ancien primaire a pu faire
+  expirer une clé sur le réplica alors que le promu, dont l'horloge retarde, peut encore la prolonger.
+  Horloge du réplica en avance sur celle annoncée → rechargement complet.
+- Tout réplica garde un **backlog** : 64 Mio au plus, 1/64 de `maxmemory` si c'est moins, tant qu'il
+  n'a pas de cible (`RADIXOX_REPL_BACKLOG_MB` posé : cette valeur). Un réplica sans AOF tient donc
+  aussi le flux, et un promu continue de journaliser ses écritures.
+- **Époque**, augmentée à chaque promotion, dans `RADIXOX_DIR/repl-epoch` (`<n> primary|replica`,
+  écrit avant le manifeste ; absent = 0), et `repl_epoch` dans `INFO`. Une source plus ancienne est
+  refusée ; une plus récente prend la place d'une source encore branchée ; un promu ne suit qu'une
+  époque plus récente, même après redémarrage (avant : il suffisait de le relancer).
+- Un primaire repris par un autre recharge toujours tout, même à jour (pas de patch d'un primaire).
+- Fichier d'époque perdu sur le bon primaire : ses réplicas le refusent. Supprimer le leur et les
+  relancer.
 - Promotion **manuelle**, du réplica au plus grand `seq`. L'automatique (3 votants) : plus tard.
+- Tests : `uring/tests/failover.rs` (dont `random_failovers_converge` : 465 graines vertes),
+  `tests/replication.rs` `failover_patches_the_other_replica_and_fences_the_old_primary`.
 
 ### 17.4 Synchronisation complète
 

@@ -142,3 +142,367 @@ fn an_interrupted_dump_does_not_refuse_the_next_blocks() {
     net.assert_same("après la reprise");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── Promotion (§17.3) ───────────────────────────────────────────────────────
+
+fn ask(net: &mut Net, i: usize, cmd: &str) -> String {
+    let c = net.n[i].connect();
+    let r = Net::cmd(&mut net.n[i], c, format!("{cmd}\r\n").as_bytes());
+    net.n[i].peers.get_mut(&c).unwrap().eof = true;
+    net.n[i].settle();
+    // Les fils voient les connexions fermées avant que leur slot resserve.
+    net.pump();
+    r
+}
+
+fn info(net: &mut Net, i: usize, name: &str) -> String {
+    let all = ask(net, i, "INFO");
+    info_field(&all, name).unwrap_or_else(|| panic!("{name} absent :\n{all}"))
+}
+
+fn seconds(net: &mut Net, n: usize) {
+    for _ in 0..n {
+        net.second();
+        net.settle_all();
+    }
+}
+
+fn replicate(net: &mut Net, from: usize, to: usize) {
+    assert_eq!(ask(net, from, &format!("REPLICATE 127.0.0.1 {}", 7000 + to)), "+OK\r\n");
+    net.settle_all();
+}
+
+fn stop(net: &mut Net, from: usize, to: usize) {
+    assert_eq!(ask(net, from, &format!("REPLICATE STOP 127.0.0.1 {}", 7000 + to)), "+OK\r\n");
+    net.settle();
+}
+
+/// `n` nœuds à la même heure, `a` posée sur le nœud 0.
+fn cluster(name: &str, n: usize, cfg: Config) -> (Net, std::path::PathBuf) {
+    let dir = test_dir(name);
+    let mut net = Net::with_dirs(cfg, n, &dir);
+    for f in &mut net.n {
+        f.wall = Some(1_000);
+    }
+    ask(&mut net, 0, "SET a 1");
+    (net, dir)
+}
+
+fn small() -> Config {
+    Config { max_conn: 16, reserved: 1, ..Config::default() }
+}
+
+/// Configuration du nœud `i` d'un [`cluster`], pour le relancer.
+fn node_cfg(base: &Config, dir: &std::path::Path, i: usize) -> Config {
+    Config { dir: Some(p(&dir.join(format!("n{i}"))).into()), ..base.clone() }
+}
+
+/// États des nœuds `ids` égaux à celui du premier.
+fn assert_equal(net: &mut Net, ids: &[usize], what: &str) {
+    let now = ids.iter().map(|&i| net.n[i].core.art.now).max().unwrap();
+    let states: Vec<_> = ids
+        .iter()
+        .map(|&i| {
+            net.n[i].core.art.set_now(now);
+            state(&mut net.n[i].core.art)
+        })
+        .collect();
+    for (k, s) in states.iter().enumerate() {
+        assert_eq!(s, &states[0], "{what}, nœud {}", ids[k]);
+    }
+}
+
+/// Réplica du milieu d'une chaîne promu (bug 22) : sa cible passe à la nouvelle histoire sans
+/// dump, et l'ancienne source ne peut plus lui faire prendre ses blocs pour la suite.
+#[test]
+fn target_of_a_promoted_middle_replica_changes_history() {
+    let (mut net, dir) = cluster("fo-chain", 3, small());
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 1, 2);
+    seconds(&mut net, 2);
+    net.assert_same("chaîne");
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    ask(&mut net, 1, "SET a promu");
+    ask(&mut net, 0, "SET b source");
+    seconds(&mut net, 3);
+    assert_equal(&mut net, &[1, 2], "après la promotion");
+    assert_eq!(syncs(&mut net, 1), ("1".into(), "1".into()), "repris sans dump");
+    assert_eq!(info(&mut net, 2, "master_replid"), info(&mut net, 1, "replid"));
+    // l'ancienne source essaie de reprendre la cible
+    stop(&mut net, 1, 2);
+    stop(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    seconds(&mut net, 3);
+    assert_eq!(info(&mut net, 0, "connected_replicas"), "0");
+    assert_equal(&mut net, &[1, 2], "ancienne source refusée");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un primaire, deux réplicas : l'un est promu, l'autre le suit par un simple patch, même si
+/// l'ancien primaire vit encore et le pousse.
+#[test]
+fn sibling_replica_is_patched_after_a_promotion() {
+    let (mut net, dir) = cluster("fo-star", 3, small());
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    // le nœud 2 reste en arrière du nœud 1
+    stop(&mut net, 0, 2);
+    for i in 0..5 {
+        ask(&mut net, 0, &format!("SET k{i} {i}"));
+    }
+    seconds(&mut net, 1);
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    ask(&mut net, 1, "SET z 1");
+    replicate(&mut net, 1, 2);
+    seconds(&mut net, 2);
+    assert_equal(&mut net, &[1, 2], "patch");
+    assert_eq!(syncs(&mut net, 1), ("0".into(), "1".into()));
+    assert_eq!((info(&mut net, 1, "repl_epoch"), info(&mut net, 2, "repl_epoch")), ("1".into(), "1".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// L'ancien primaire tient encore le réplica : la source d'une époque plus récente le prend.
+#[test]
+fn newer_epoch_takes_over_a_live_link() {
+    let (mut net, dir) = cluster("fo-takeover", 3, small());
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    seconds(&mut net, 1);
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    replicate(&mut net, 1, 2);
+    ask(&mut net, 1, "SET z 1");
+    ask(&mut net, 0, "SET old 1");
+    seconds(&mut net, 3);
+    assert_equal(&mut net, &[1, 2], "repris au primaire vivant");
+    assert_eq!(info(&mut net, 0, "connected_replicas"), "0");
+    assert_eq!(syncs(&mut net, 1), ("0".into(), "1".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Réplica en avance sur le promu : ses blocs de trop n'existent plus, il recharge tout.
+#[test]
+fn replica_ahead_of_the_promoted_one_reloads() {
+    let (mut net, dir) = cluster("fo-ahead", 3, small());
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    stop(&mut net, 0, 1);
+    ask(&mut net, 0, "SET trop 1");
+    net.settle();
+    stop(&mut net, 0, 2);
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    ask(&mut net, 1, "SET z 1");
+    ask(&mut net, 1, "SET y 1");
+    replicate(&mut net, 1, 2);
+    seconds(&mut net, 2);
+    assert_eq!(syncs(&mut net, 1), ("1".into(), "0".into()));
+    assert_equal(&mut net, &[1, 2], "rechargé");
+    assert_eq!(ask(&mut net, 2, "GET trop"), "$-1\r\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Un `RXTICK` de l'ancien primaire a fait expirer une clé sur un réplica ; le promu, dont
+/// l'horloge retarde, la prolonge. Un patch la perdrait : rechargement.
+#[test]
+fn replica_whose_clock_is_ahead_reloads() {
+    let (mut net, dir) = cluster("fo-clock", 3, small());
+    ask(&mut net, 0, "SET k v PX 5000");
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    stop(&mut net, 0, 1);
+    net.n[0].wall = Some(1_009);
+    net.settle();
+    net.n[0].step();
+    seconds(&mut net, 2);
+    assert!(net.n[2].core.art.now >= 1_009_000, "l'heure est passée au réplica");
+    assert_eq!(ask(&mut net, 2, "GET k"), "$-1\r\n");
+    stop(&mut net, 0, 2);
+    net.n[1].wall = Some(1_002);
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    ask(&mut net, 1, "PERSIST k");
+    replicate(&mut net, 1, 2);
+    seconds(&mut net, 2);
+    assert_eq!(ask(&mut net, 2, "GET k"), "$1\r\nv\r\n");
+    assert_eq!(syncs(&mut net, 1), ("1".into(), "0".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// L'époque survit au redémarrage, avec le rôle : l'ancien primaire reste refusé, un promu
+/// relancé reste primaire, un réplica relancé accepte toujours son primaire.
+#[test]
+fn epoch_survives_a_restart() {
+    let base = small();
+    let (mut net, dir) = cluster("fo-epoch", 3, base.clone());
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    replicate(&mut net, 1, 2);
+    seconds(&mut net, 2);
+    // réplica et promu relancés à vide, comme sans AOF ni dump
+    net.cut();
+    for i in [1, 2] {
+        let mut f = Fake::new(node_cfg(&base, &dir, i));
+        f.core.load_epoch().unwrap();
+        f.wall = Some(1_000);
+        net.n[i] = f;
+    }
+    seconds(&mut net, 3);
+    assert_eq!(info(&mut net, 0, "connected_replicas"), "0", "ancien primaire refusé");
+    assert_eq!(info(&mut net, 1, "role"), "master");
+    assert_eq!(info(&mut net, 2, "role"), "master");
+    ask(&mut net, 1, "SET neuf 1");
+    replicate(&mut net, 1, 2);
+    seconds(&mut net, 2);
+    assert_equal(&mut net, &[1, 2], "réplica relancé");
+    // une époque illisible n'est pas prise pour zéro
+    std::fs::write(dir.join("n1").join("repl-epoch"), "??").unwrap();
+    assert!(Fake::new(node_cfg(&base, &dir, 1)).core.load_epoch().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Réplica avec AOF qui change d'histoire : aucun bloc de la nouvelle n'est écrit sous
+/// l'ancienne marque, même promu avant que le manifeste soit passé.
+#[test]
+fn no_block_is_written_under_the_wrong_history() {
+    use crate::exec::aof::{self, Damaged, Manifest};
+    let base = small();
+    let (mut net, dir) = cluster("fo-aof", 3, base.clone());
+    let aof_dir = dir.join("aof2");
+    let cfg = node_cfg(&base, &dir, 2);
+    net.n[2] = fake_with_aof(&aof_dir, cfg);
+    replicate(&mut net, 0, 1);
+    replicate(&mut net, 0, 2);
+    stop(&mut net, 0, 2);
+    ask(&mut net, 1, "REPLICAOF NO ONE");
+    let old = Manifest::read(p(&aof_dir)).unwrap().unwrap().follow.unwrap();
+    let common: u64 = info(&mut net, 2, "repl_seq").parse().unwrap();
+    let on_disk = |aof_dir: &std::path::Path| {
+        let mut art = OxidArt::new();
+        let r = aof::recover(&mut art, p(aof_dir), Damaged::Unsynced).unwrap().unwrap();
+        (r.manifest.follow, r.cursor.seq, state(&mut art))
+    };
+    // manifestes lents ; le segment, lui, s'écrit
+    net.n[2].fs_stalled = true;
+    replicate(&mut net, 1, 2);
+    ask(&mut net, 1, "SET z 1");
+    net.settle();
+    assert_eq!(ask(&mut net, 2, "GET z"), "$1\r\n1\r\n", "servi en mémoire");
+    let (follow, seq, _) = on_disk(&aof_dir);
+    assert_eq!((follow, seq), (Some(old), common));
+    // promu à son tour, l'ancienne marque toujours sur disque
+    ask(&mut net, 2, "REPLICAOF NO ONE");
+    ask(&mut net, 2, "SET local 1");
+    net.settle();
+    assert_eq!(on_disk(&aof_dir).1, common, "rien sous l'ancienne marque");
+    net.n[2].fs_stalled = false;
+    net.settle_all();
+    let (follow, _, got) = on_disk(&aof_dir);
+    assert_eq!(follow, None);
+    assert_eq!(got, state(&mut net.n[2].core.art));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pannes au hasard, trois nœuds avec ou sans AOF : trafic, coupures, promotion d'un réplica
+/// (à jour ou non), l'ancien primaire encore vivant et poussant, réplicas relancés sur leurs
+/// fichiers, puis l'ancien primaire repris par le nouveau. Tous finissent identiques.
+#[test]
+fn random_failovers_converge() {
+    let seeds: u64 = std::env::var("URING_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+    let from: u64 = std::env::var("URING_SEED_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (mut full, mut partial) = (0u64, 0u64);
+    for seed in from..=seeds {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let backlog = if seed % 4 == 0 { 600 } else { 64 << 20 };
+        let base = Config { repl_backlog: backlog, ..small() };
+        let (mut net, dir) = cluster("fo-rand", 3, base.clone());
+        let with_aof = rng.below(2) == 0;
+        if with_aof {
+            for i in 1..3 {
+                let cfg = node_cfg(&base, &dir, i);
+                net.n[i] = fake_with_aof(&dir.join(format!("aof{i}")), cfg);
+            }
+        }
+        let mut primary = 0;
+        for i in 1..3 {
+            replicate(&mut net, 0, i);
+        }
+        for round in 0..4 {
+            traffic(&mut net, &mut rng, primary, 15);
+            // un réplica relancé sur ses fichiers
+            if with_aof && rng.below(2) == 0 {
+                let i = (primary + 1 + rng.below(2) as usize) % 3;
+                if i != 0 && info(&mut net, i, "role") == "replica" {
+                    net.settle_all();
+                    let wires: Vec<_> = net.wires.iter().filter(|w| w.from == i).map(|w| w.to).collect();
+                    assert!(wires.is_empty());
+                    net.cut_to(Some(i));
+                    let cfg = node_cfg(&base, &dir, i);
+                    let mut f = fake_recover(&dir.join(format!("aof{i}")), cfg);
+                    f.core.load_epoch().unwrap();
+                    net.n[i] = f;
+                }
+            }
+            if rng.below(2) == 0 {
+                net.cut();
+            }
+            for _ in 0..rng.below(4) {
+                net.step();
+            }
+            // promotion ; l'ancien primaire ne le sait pas et continue
+            let next = (primary + 1 + rng.below(2) as usize) % 3;
+            if info(&mut net, next, "role") != "replica" {
+                seconds(&mut net, 2);
+            }
+            ask(&mut net, next, "REPLICAOF NO ONE");
+            traffic(&mut net, &mut rng, primary, 3);
+            traffic(&mut net, &mut rng, next, 3);
+            for i in (0..3).filter(|&i| i != next) {
+                replicate(&mut net, next, i);
+            }
+            traffic(&mut net, &mut rng, next, 6);
+            seconds(&mut net, 4);
+            for i in (0..3).filter(|&i| i != primary) {
+                stop(&mut net, primary, i);
+            }
+            seconds(&mut net, 2);
+            primary = next;
+            assert_eq!(info(&mut net, primary, "connected_replicas"), "2", "graine {seed}, tour {round}");
+            assert_eq!(info(&mut net, primary, "repl_epoch"), (round + 1).to_string(), "graine {seed}");
+            assert_equal(&mut net, &[primary, (primary + 1) % 3, (primary + 2) % 3], &format!("graine {seed}, tour {round}"));
+        }
+        for i in 0..3 {
+            let all = ask(&mut net, i, "INFO");
+            full += info_field(&all, "sync_full").map_or(0, |v| v.parse::<u64>().unwrap());
+            partial += info_field(&all, "sync_partial_ok").map_or(0, |v| v.parse::<u64>().unwrap());
+        }
+        drop(net);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    eprintln!("synchronisations : {full} complètes, {partial} partielles");
+    assert!(full > 0 && partial > 0, "les deux chemins sont pris : {full}, {partial}");
+}
+
+/// Écritures au hasard sur le nœud `at`, temps qui passe, coupures.
+fn traffic(net: &mut Net, rng: &mut Rng, at: usize, rounds: usize) {
+    let c = net.n[at].connect();
+    for _ in 0..rounds {
+        for _ in 0..rng.below(8) {
+            net.n[at].send(c, &resp(&random_write(rng, true)));
+        }
+        for _ in 0..1 + rng.below(3) {
+            net.step();
+        }
+        // horloges un peu différentes
+        let step = rng.below(3);
+        for f in &mut net.n {
+            f.wall = Some(f.wall.unwrap_or(1_000) + step + rng.below(2));
+        }
+        match rng.below(12) {
+            0 => net.cut(),
+            1 | 2 => net.second(),
+            _ => {}
+        }
+    }
+    net.settle();
+    net.n[at].peers.get_mut(&c).unwrap().eof = true;
+    net.settle();
+}

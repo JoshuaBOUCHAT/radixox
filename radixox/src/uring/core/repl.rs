@@ -42,6 +42,55 @@ const LOAD_WINDOW: usize = 4 << 20;
 const RETRY: Duration = Duration::from_secs(1);
 /// Dump reçu par une cible, avant son chargement (dans `RADIXOX_DIR`).
 const LOAD_TMP: &str = "replica-sync.rxdb.tmp";
+/// Époque de la réplication (dans `RADIXOX_DIR`), absente tant qu'elle vaut 0.
+const EPOCH_FILE: &str = "repl-epoch";
+/// Sans réplica à servir, le backlog prend au plus cette part de `maxmemory`.
+const IDLE_BACKLOG_SHARE: u64 = 64;
+
+// ── Histoires et époques (§17.3) ────────────────────────────────────────────
+
+/// Histoire que la nôtre prolonge : les mêmes blocs jusqu'à `seq` compris.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) struct Prev {
+    pub replid: ReplId,
+    pub seq: u64,
+}
+
+/// Nombre de promotions connues, et si la dernière est la nôtre. Gardé sur disque : un
+/// ancien primaire qui revient, ou un réplica relancé, ne doit pas l'oublier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in super::super) struct Epoch {
+    pub n: u64,
+    /// Ce serveur est le primaire de l'époque `n` : il ne suit personne de cette époque.
+    pub primary: bool,
+}
+
+impl Epoch {
+    fn parse(text: &str) -> Option<Self> {
+        let (n, role) = text.trim().split_once(' ')?;
+        let primary = match role {
+            "primary" => true,
+            "replica" => false,
+            _ => return None,
+        };
+        Some(Self { n: n.parse().ok()?, primary })
+    }
+
+    fn render(self) -> String {
+        format!("{} {}\n", self.n, if self.primary { "primary" } else { "replica" })
+    }
+
+    fn write(self, dir: &str) -> crate::Result<()> {
+        let path = fs::join(dir, EPOCH_FILE);
+        let tmp = format!("{path}.tmp");
+        let f = fs::create(&tmp)?;
+        fs::write_all(&f, self.render().as_bytes())?;
+        rustix::fs::fdatasync(&f)?;
+        drop(f);
+        rustix::fs::rename(&tmp, &path)?;
+        fs::sync_dir(dir)
+    }
+}
 
 // ── Source ──────────────────────────────────────────────────────────────────
 
@@ -180,6 +229,8 @@ impl Source {
 pub(in super::super) struct Follow {
     pub replid: ReplId,
     pub cur: Cursor,
+    /// Ce que la source a dit de l'histoire précédente : redit à nos cibles.
+    pub prev: Option<Prev>,
 }
 
 /// La connexion de la source qui nous pousse.
@@ -187,8 +238,10 @@ pub(in super::super) struct Follow {
 pub(in super::super) struct Upstream {
     pub slot: Slot,
     pub epoch: u32,
-    /// L'histoire annoncée par son `RXHELLO` (adoptée au `RXLOAD END`).
+    /// L'histoire et l'époque annoncées par son `RXHELLO` (adoptées au `RXLOAD END`).
     replid: ReplId,
+    src_epoch: u64,
+    prev: Option<Prev>,
 }
 
 /// Connexion en `WAIT` : réveillée quand `replicas` cibles ont acquitté
@@ -395,7 +448,9 @@ impl Core {
         let i = i.unwrap();
         self.arm_recv(slot);
         // Réplica qui chaîne : l'histoire suivie, retransmise telle quelle (§10.7).
-        let replid = hex(self.follow.as_ref().map_or(&self.replid, |f| &f.replid));
+        let (replid, prev) = self.follow.as_ref().map_or((self.replid, self.prev), |f| (f.replid, f.prev));
+        let clock = self.journal.as_ref().map_or(0, |j| j.cursor().now).max(self.art.now);
+        let epoch = self.epoch.n;
         let Core { src, outs, dirty, .. } = self;
         let l = &mut src.as_mut().unwrap().links[i];
         let o = &mut outs[s];
@@ -403,7 +458,13 @@ impl Core {
             command(&mut o.out, &[b"AUTH", pass]);
             l.expect.push_back(Expect::Auth);
         }
-        command(&mut o.out, &[b"RXHELLO", replid.as_bytes()]);
+        let (id, epoch, clock) = (hex(&replid), epoch.to_string(), clock.to_string());
+        let prev = prev.map(|p| (hex(&p.replid), p.seq.to_string()));
+        let mut args: Vec<&[u8]> = vec![b"RXHELLO", id.as_bytes(), epoch.as_bytes(), clock.as_bytes()];
+        if let Some((id, seq)) = &prev {
+            args.extend([id.as_bytes(), seq.as_bytes()]);
+        }
+        command(&mut o.out, &args);
         l.expect.push_back(Expect::Hello);
         l.state = State::Hello;
         mark_dirty(o, dirty, slot);
@@ -636,6 +697,13 @@ impl Core {
         self.repl_start_sync();
     }
 
+    /// Taille du backlog : `repl_backlog`, moins sous `maxmemory` pour un serveur qui n'a
+    /// personne à servir (il ne sert qu'après une promotion).
+    pub(super) fn backlog_max(&self, src: &Source) -> u64 {
+        let idle = src.links.is_empty() && self.cfg.repl_backlog_auto && self.cfg.maxmemory > 0;
+        if idle { self.cfg.repl_backlog.min(self.cfg.maxmemory / IDLE_BACKLOG_SHARE) } else { self.cfg.repl_backlog }
+    }
+
     /// Fin de tour : les blocs fermés vont au backlog et aux cibles (en ligne :
     /// envoyés ; en synchronisation : en file après leur base).
     pub(super) fn repl_absorb(&mut self) {
@@ -644,7 +712,8 @@ impl Core {
             return;
         }
         let blocks = core::mem::take(tap);
-        let (backlog_max, max_lag) = (self.cfg.repl_backlog, self.cfg.repl_max_lag);
+        let max_lag = self.cfg.repl_max_lag;
+        let backlog_max = self.src.as_ref().map_or(0, |src| self.backlog_max(src));
         let biggest = blocks.iter().map(|b| b.len() as u64).max().unwrap_or(0);
         let online_lag = self.cfg.repl_online_lag + biggest;
         let Core { src, outs, dirty, .. } = self;
@@ -867,27 +936,37 @@ impl Core {
                 self.promote();
                 reply(self, resp_ok());
             }
-            After::RxHello(id) => {
-                let id = core::str::from_utf8(&id).ok().and_then(unhex).ok_or_else(|| refuse("ERR invalid replication id"))?;
-                if self.promoted {
-                    return Err(refuse(
-                        "ERR this server was promoted (REPLICAOF NO ONE): restart it to make it a replica again",
-                    ));
+            After::RxHello { replid, epoch, now, prev } => {
+                let parse = |id: &[u8]| {
+                    core::str::from_utf8(id).ok().and_then(unhex).ok_or_else(|| refuse("ERR invalid replication id"))
+                };
+                let id = parse(&replid)?;
+                let prev = prev.map(|(id, seq)| parse(&id).map(|replid| Prev { replid, seq })).transpose()?;
+                // Ancien primaire qui revient : un autre a été promu depuis.
+                if epoch < self.epoch.n {
+                    return Err(refuse(format!(
+                        "ERR stale replication source: its epoch is {epoch}, this server is at {}",
+                        self.epoch.n
+                    )));
                 }
-                let epoch = self.outs[s].epoch;
+                if epoch == self.epoch.n && self.epoch.primary {
+                    return Err(refuse(format!(
+                        "ERR this server was promoted: it is the primary of epoch {epoch}, only a later one can take it over"
+                    )));
+                }
                 if let Some(up) = self.upstream_live()
                     && up.slot != slot
                 {
-                    return Err(refuse(format!("ERR already following {}", hex(&up.replid))));
+                    if epoch == self.epoch.n {
+                        return Err(refuse(format!("ERR already following {}", hex(&up.replid))));
+                    }
+                    self.drain(up.slot);
                 }
-                self.upstream = Some(Upstream { slot, epoch, replid: id });
+                self.upstream = Some(Upstream { slot, epoch: self.outs[s].epoch, replid: id, src_epoch: epoch, prev });
                 // Dump d'une connexion précédente, coupé en route : la source recommence, ou
                 // reprend dans son backlog (un dump resté ouvert refuserait ses blocs).
                 self.drop_loading();
-                let seq = match &self.follow {
-                    Some(f) if f.replid == id => f.cur.seq as i64,
-                    _ => -1,
-                };
+                let seq = self.adopt_source(id, epoch, now, prev).map_or(-1, |seq| seq as i64);
                 reply(self, Frame::Integer(seq));
             }
             After::RxLoadBegin(len) => {
@@ -914,7 +993,7 @@ impl Core {
                     let _ = rustix::fs::unlink(&l.path);
                     return Err(fatal(format!("ERR RXLOAD: {} bytes received, {} announced", l.got, l.len)));
                 }
-                self.load_sync(l, up.replid)?;
+                self.load_sync(l, up)?;
                 reply(self, resp_ok());
             }
             After::RxBlock(b) => {
@@ -938,6 +1017,7 @@ impl Core {
                     // L'état n'est plus celui de la source : la prochaine
                     // connexion repartira d'un dump.
                     f.replid = [0; 20];
+                    f.prev = None;
                     rx_eprintln!("[repl] bloc {} inapplicable : {} ; synchronisation complète à la reconnexion", blk.seq, e.0);
                     return Err(fatal(format!("ERR block {}: {}", blk.seq, e.0)));
                 }
@@ -983,9 +1063,11 @@ impl Core {
     /// vérifiés), le serveur suit l'histoire de la source à sa coupure.
     /// Synchrone : le serveur ne répond à personne pendant le chargement
     /// (comme le chargement d'un RDB par un réplica Valkey).
-    fn load_sync(&mut self, l: LoadIn, replid: ReplId) -> Result<(), ReplError> {
+    fn load_sync(&mut self, l: LoadIn, up: Upstream) -> Result<(), ReplError> {
         let start = Instant::now();
+        let replid = up.replid;
         drop(l.file);
+        self.set_epoch(Epoch { n: up.src_epoch, primary: false });
         self.abort_bgsave();
         self.flush_tree();
         // Toutes les clés du dump : celles qui expirent sont absentes pour les
@@ -999,10 +1081,8 @@ impl Core {
         if let Some(src) = &mut self.src {
             src.backlog.clear();
             src.backlog_bytes = 0;
-            for i in 0..src.links.len() {
-                self.link_drop(i, "la source de ce serveur a changé d'histoire".into());
-            }
         }
+        self.links_drop("la source de ce serveur a changé d'histoire");
         let res = res.and_then(|stats| {
             let cur = Cursor { seq: stats.pos.seq, offset: stats.pos.offset, now: stats.t0 };
             // Avec l'AOF, le dump reçu devient la base, suivie d'un segment vide.
@@ -1015,15 +1095,15 @@ impl Core {
         match res {
             Ok((stats, cur)) => {
                 self.art.set_now(stats.t0);
-                self.follow = Some(Follow { replid, cur });
-                // Flux : pour l'AOF (blocs reçus écrits tels quels) et les réplicas chaînés.
-                self.journal = (self.aof.is_some() || self.src.is_some()).then(|| {
-                    let mut j = Stream::new(cur);
-                    j.follow = true;
-                    j.keep = self.aof.is_some();
-                    j.tap = self.src.is_some().then(Vec::new);
-                    j
-                });
+                self.follow = Some(Follow { replid, cur, prev: up.prev });
+                // Flux : pour l'AOF (blocs reçus écrits tels quels), les réplicas chaînés et
+                // le backlog, qui sert aux autres réplicas après une promotion.
+                let mut j = Stream::new(cur);
+                j.follow = true;
+                j.keep = self.aof.is_some();
+                j.tap = Some(Vec::new());
+                self.journal = Some(j);
+                self.ensure_source();
                 rx_eprintln!(
                     "[repl] synchronisé avec {} : {} clés en {:.2?}, bloc {}",
                     hex(&replid),
@@ -1036,7 +1116,7 @@ impl Core {
             Err(why) => {
                 // Contenu indéterminé : vidé ; en lecture seule jusqu'au prochain dump.
                 self.flush_tree();
-                self.follow = Some(Follow { replid: [0; 20], cur: Cursor::default() });
+                self.follow = Some(Follow { replid: [0; 20], cur: Cursor::default(), prev: None });
                 rx_eprintln!("[repl] chargement du dump de synchronisation : {why}");
                 Err(fatal(format!("ERR RXLOAD: {why}")))
             }
@@ -1056,13 +1136,79 @@ impl Core {
         while job.step(&mut self.art, usize::MAX) == Step::More {}
     }
 
+    /// Réponse à `RXHELLO` : le dernier bloc appliqué de l'histoire `id`, ou `None` si nous
+    /// n'en suivons pas une partie. Une source qui prolonge l'histoire que nous suivons
+    /// (promotion) : la sienne est adoptée ici, avant tout bloc, si nous n'avons rien
+    /// au-delà du point commun (§17.3).
+    fn adopt_source(&mut self, id: ReplId, epoch: u64, now: u64, prev: Option<Prev>) -> Option<u64> {
+        let f = self.follow.as_mut()?;
+        if f.replid != id {
+            // Un `RXTICK` de l'ancienne source a pu nous faire expirer des clés à une heure
+            // que la nouvelle n'a pas atteinte : elle peut encore les prolonger.
+            let same_past = prev.is_some_and(|p| p.replid == f.replid && f.cur.seq <= p.seq) && self.art.now <= now;
+            if !same_past {
+                return None;
+            }
+        }
+        let (seq, offset) = (f.cur.seq, f.cur.offset);
+        let changed = f.replid != id;
+        f.replid = id;
+        f.prev = prev;
+        self.set_epoch(Epoch { n: epoch, primary: false });
+        if changed {
+            if let Some(w) = &mut self.aof {
+                w.set_follow(Some(id), offset);
+            }
+            self.aof_pump();
+            rx_eprintln!("[repl] suit la nouvelle histoire {} (époque {epoch}), après le bloc {seq}", hex(&id));
+            // Nos cibles refont la poignée de main : elles l'adoptent à leur tour.
+            self.links_drop("la source de ce serveur a changé d'histoire");
+        }
+        Some(seq)
+    }
+
+    /// Coupe toutes les cibles : elles reviennent par la poignée de main.
+    fn links_drop(&mut self, why: &str) {
+        for i in 0..self.src.as_ref().map_or(0, |src| src.links.len()) {
+            self.link_drop(i, why.into());
+        }
+    }
+
+    /// Époque lue au démarrage.
+    pub fn load_epoch(&mut self) -> crate::Result<()> {
+        let path = fs::join(&self.dir(), EPOCH_FILE);
+        match fs::read(&path) {
+            Ok(b) => {
+                let e = core::str::from_utf8(&b).ok().and_then(Epoch::parse);
+                self.epoch = e.ok_or_else(|| crate::Error::msg(format!("{path} : illisible")))?;
+                Ok(())
+            }
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Change d'époque, sur disque d'abord (rare : une promotion). Un disque en panne
+    /// n'empêche pas une promotion : l'époque ne tient alors que jusqu'au redémarrage.
+    fn set_epoch(&mut self, e: Epoch) {
+        if self.epoch == e {
+            return;
+        }
+        if let Err(err) = e.write(&self.dir()) {
+            rx_eprintln!("[repl] époque {} NON ENREGISTRÉE ({EPOCH_FILE}) : {err} ; oubliée au redémarrage", e.n);
+        }
+        self.epoch = e;
+    }
+
     /// `REPLICAOF NO ONE` : sortie du mode suivi, nouvelle histoire qui
     /// continue la numérotation, horloge locale (§10.1, §10.8).
     fn promote(&mut self) {
         let Some(f) = self.follow.take() else { return };
+        self.set_epoch(Epoch { n: self.epoch.n + 1, primary: true });
+        // Contenu incomplet (dump illisible, bloc inapplicable) : suite de rien.
+        self.prev = (f.replid != [0; 20]).then_some(Prev { replid: f.replid, seq: f.cur.seq });
         self.resume = Cursor { now: f.cur.now.max(self.art.now), ..f.cur };
         self.replid = new_replid();
-        self.promoted = true;
         // Le flux continue la numérotation, avec les écritures locales.
         if let Some(j) = &mut self.journal {
             j.follow = false;
@@ -1070,7 +1216,7 @@ impl Core {
         }
         // Manifeste démarqué hors de la boucle ; d'ici là, rien de local n'est écrit.
         if let Some(w) = &mut self.aof {
-            w.end_follow(f.cur.offset);
+            w.set_follow(None, f.cur.offset);
         }
         self.aof_pump();
         self.drop_loading();
@@ -1078,6 +1224,7 @@ impl Core {
             self.drain(up.slot);
         }
         self.upstream = None;
+        self.links_drop("ce serveur a été promu");
         rx_eprintln!("[repl] promu (REPLICAOF NO ONE) : nouvelle histoire {}, après le bloc {}", hex(&self.replid), f.cur.seq);
     }
 
@@ -1128,7 +1275,8 @@ impl Core {
         j.follow = true;
         let cur = j.cursor();
         self.art.set_now(cur.now);
-        self.follow = Some(Follow { replid, cur });
+        self.follow = Some(Follow { replid, cur, prev: None });
+        self.ensure_source();
         rx_eprintln!("[repl] réplica de {} (manifeste de l'AOF), après le bloc {}", hex(&replid), cur.seq);
     }
 
@@ -1163,6 +1311,7 @@ impl Core {
                 cur
             }
         };
+        let _ = write!(out, "repl_epoch:{}\r\n", self.epoch.n);
         let links = self.src.as_ref().map_or(&[][..], |s| &s.links[..]);
         let online = links.iter().filter(|l| matches!(l.state, State::Online)).count();
         let _ = write!(out, "connected_replicas:{online}\r\n");

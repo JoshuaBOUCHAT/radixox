@@ -671,7 +671,7 @@ enum FsWork {
     /// Manifeste qui cite la nouvelle base.
     Publish { manifest: Manifest, pos: JournalPos },
     /// Manifeste marqué (ou démarqué) `follow`.
-    Follow { manifest: Manifest },
+    Follow { manifest: Manifest, from: u64 },
 }
 
 /// Écrivain du segment courant : machine à états sans I/O, comme le BGSAVE.
@@ -720,10 +720,11 @@ pub struct AofWriter {
     uncited: Option<String>,
     /// Suite de fichiers en vol (§8.6).
     in_fs: Option<FsWork>,
-    /// Marque `follow` du manifeste à écrire.
-    follow_pending: Option<Option<ReplId>>,
-    /// Promotion : rien n'est écrit au-delà de cet offset tant que le manifeste porte
-    /// l'ancien rôle (un redémarrage prendrait les blocs locaux pour ceux de la source).
+    /// Marque `follow` du manifeste à écrire, et l'offset du flux où elle prend effet.
+    follow_pending: Option<(Option<ReplId>, u64)>,
+    /// Promotion, ou nouvelle histoire suivie : rien n'est écrit au-delà de cet offset tant
+    /// que le manifeste porte l'ancienne marque (un redémarrage prendrait ces blocs pour
+    /// ceux de l'ancienne source).
     follow_hold: Option<u64>,
     /// Fichiers que le manifeste ne cite plus : à supprimer hors de la boucle.
     trash: Vec<String>,
@@ -795,11 +796,12 @@ impl AofWriter {
         })
     }
 
-    /// Promotion : démarque le manifeste `follow`, hors de la boucle. Les blocs d'après
-    /// `from` (fin de l'histoire suivie) attendent qu'il soit sur disque.
-    pub fn end_follow(&mut self, from: u64) {
-        self.follow_pending = Some(None);
-        self.follow_hold = Some(from);
+    /// Nouvelle marque `follow` du manifeste (`None` : promotion), écrite hors de la boucle.
+    /// Les blocs d'après `from` (fin de l'histoire précédente) attendent qu'elle soit sur
+    /// disque ; ceux d'une marque encore en attente aussi.
+    pub fn set_follow(&mut self, follow: Option<ReplId>, from: u64) {
+        self.follow_pending = Some((follow, from));
+        self.follow_hold = Some(self.follow_hold.map_or(from, |h| h.min(from)));
     }
 
     /// Une opération est en vol (le noyau lit `writing` ou le fichier).
@@ -818,12 +820,14 @@ impl AofWriter {
         let mut t = FsTask::new();
         // Le rôle d'abord : une rotation ou une base demandée depuis la promotion attend des
         // blocs qu'il retient.
-        let work = if let Some(follow) = self.follow_pending {
+        let work = if let Some((follow, from)) = self.follow_pending {
             if !self.retry_due(now) {
                 return None;
             }
             self.follow_pending = None;
-            FsWork::Follow { manifest: Manifest { follow, local_from: self.follow_hold.unwrap_or(0), ..self.manifest.clone() } }
+            // Réplica : rien n'est encore local.
+            let local_from = if follow.is_none() { from } else { 0 };
+            FsWork::Follow { manifest: Manifest { follow, local_from, ..self.manifest.clone() }, from }
         } else if let Some(rot) = &self.rotation {
             if !rot.synced || !self.retry_due(now) {
                 return None;
@@ -862,7 +866,7 @@ impl AofWriter {
         };
         let manifest = match &work {
             FsWork::Rotate { manifest, .. } => manifest.as_ref(),
-            FsWork::Publish { manifest, .. } | FsWork::Follow { manifest } => Some(manifest),
+            FsWork::Publish { manifest, .. } | FsWork::Follow { manifest, .. } => Some(manifest),
         };
         if let Some(manifest) = manifest {
             self.tmp_seq += 1;
@@ -928,15 +932,16 @@ impl AofWriter {
                 }
                 rx_eprintln!("[aof] réécriture publiée : {base} (seq {}), {} segment(s)", pos.seq, self.manifest.incrs.len());
             }
-            FsWork::Follow { manifest } => match err {
+            FsWork::Follow { manifest, from } => match err {
                 None => {
                     self.manifest = manifest;
-                    self.follow_hold = None;
+                    // Une marque demandée entre-temps retient encore ses blocs.
+                    self.follow_hold = self.follow_pending.map(|(_, from)| from);
                     self.files_ok();
                 }
                 Some(e) => {
-                    self.follow_pending = Some(manifest.follow);
-                    self.fail_write(format!("manifeste (promotion) : {e}"), now);
+                    self.follow_pending.get_or_insert((manifest.follow, from));
+                    self.fail_write(format!("manifeste (rôle) : {e}"), now);
                 }
             },
         }
