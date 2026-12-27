@@ -1160,7 +1160,7 @@ Configuration, commandes supportées).
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
 Codé : §17.1 à §17.4, et §17.6 sauf le réplica plein quand même. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
-lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Valeurs marquées « à mesurer » :
+lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). L'élection (17.9) passe avant 17.5. Valeurs marquées « à mesurer » :
 points de départ.
 
 ### 17.1 Disque lent (bug 26) : fait, §7.6
@@ -1210,7 +1210,7 @@ pas de retour en arrière sur le même AOF.
 - Un primaire repris par un autre recharge toujours tout, même à jour (pas de patch d'un primaire).
 - Fichier d'époque perdu sur le bon primaire : ses réplicas le refusent. Supprimer le leur et les
   relancer.
-- Promotion **manuelle**, du réplica au plus grand `seq`. L'automatique (3 votants) : plus tard.
+- Promotion **manuelle**, du réplica au plus grand `seq`. L'automatique : §17.9.
 - Tests : `uring/tests/failover.rs` (dont `random_failovers_converge` : 465 graines vertes),
   `tests/replication.rs` `failover_patches_the_other_replica_and_fences_the_old_primary`.
 
@@ -1262,7 +1262,8 @@ pas de retour en arrière sur le même AOF.
 
 ### 17.5 `FLSYNC <commande>` : garantie par commande
 
-- Réponse seulement quand le master **et** au moins un réplica (réglable) ont fsyncé. Les deux
+- Réponse seulement quand le master **et** au moins un réplica (réglable) ont fsyncé ; avec
+  l'élection (§17.9), une majorité des serveurs, master compris. Les deux
   fsync partent en même temps ; plusieurs `FLSYNC` partagent le leur.
 - Pas assez de réplicas avec AOF : refusé **avant** d'exécuter. Délai (5 s, réglable) dépassé :
   erreur « non confirmé », l'écriture a pu être appliquée, rien n'est annulé.
@@ -1319,3 +1320,34 @@ budget : une infraction de 56 Mio relevée une fois (`maxmemory_cap_violations`)
 4. Une seule synchronisation complète à la fois, avec un délai croissant entre deux essais.
 5. Piste : `apply_into` rejoue les commandes une à une, sans les descentes entrelacées (AMAC) du
    master ; à mesurer, le réplica peut être plus lent que lui à matériel égal.
+
+### 17.9 Mort du master : élection sur plainte d'un client (2026-12-27, pas codé)
+
+But : `FLSYNC` prouve qu'une copie existe, pas que le serveur choisi ensuite l'a. Pas de consensus
+sur les données : aucune écriture ordinaire n'attend un vote. Il ne sert qu'à choisir un master.
+
+- **Liste des serveurs** : le master l'envoie à ses réplicas sur les liens existants (adresses,
+  numéro de version) ; chacun la garde sur disque. Aujourd'hui ils ne se connaissent pas.
+- **Déclencheur : la plainte d'un client**, jamais le silence seul. Des réplicas qui ne voient plus le
+  master alors qu'aucun client ne se plaint sont peut-être eux-mêmes coupés : rien ne bouge.
+  Plainte = une écriture reçue par un réplica, ou une demande explicite.
+- **Vérification** : la plainte n'est pas crue sur parole. Le réplica essaie de joindre le master,
+  puis demande aux autres s'ils le joignent.
+  - Un seul le joint encore → pas d'élection.
+  - Un réplica qui ne répond pas dans le délai est ignoré : il ne bloque pas l'élection, mais ne
+    compte pas comme une voix.
+- **Vote** : majorité de tous les serveurs de la liste, master mort compris (2 sur 3, 3 sur 5). Une voix
+  par époque, écrite sur disque avant de répondre ; refusée à un candidat moins avancé (époque, puis
+  `seq` appliqué). Qui a voté n'acquitte plus rien à l'ancien master.
+- **Ensuite** : l'élu fsync ce qu'il a, devient master (§17.3) et reprend les autres comme réplicas.
+- **Moins de 3 serveurs** : promotion manuelle, une coupure réseau ressemble à un master mort.
+- **Master isolé** : il continue par défaut, ses `FLSYNC` échouent. Clients des deux côtés d'une
+  coupure : deux masters un moment, les écritures ordinaires de l'ancien sont perdues, jamais un
+  `FLSYNC` confirmé. Option pour l'arrêter. `FLSYNC GET` interroge les réplicas, même sans rien en
+  attente : sinon il rendrait une valeur périmée.
+- **Clients** : pas de redirection. Un proxy qui n'envoie qu'au serveur `master` selon `ROLE` doit,
+  quand il n'en voit plus, envoyer vers les réplicas : sans cela, aucune plainte n'arrive. Exemple
+  HAProxy à mettre dans le README. Commandes Sentinel : plus tard, peut-être.
+- **Ouvert** : 3 serveurs, master **et** un réplica morts. Une voix sur 3, donc pas d'élection : le
+  survivant ne sait pas s'il est seul coupé, et l'absent a peut-être un `FLSYNC` qu'il n'a pas.
+- Ordre : liste, plainte et vérification, vote, puis `FLSYNC` (§17.5).
