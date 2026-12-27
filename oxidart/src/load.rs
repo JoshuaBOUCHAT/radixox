@@ -57,7 +57,7 @@ use crate::save::{DumpError, JournalPos, format};
 use crate::small::{self, SMALL_MAX};
 use crate::value::{Cont, RawVal, Tag, ValUnion, alloc_list, alloc_zset, valart};
 use crate::zset::{ZSet, encode_score};
-use crate::{OxidArt, Value};
+use crate::{OxidArt, Value, Walk};
 
 const TRUNC: DumpError = DumpError("dump tronqué");
 
@@ -154,6 +154,23 @@ impl<R: Source> Source for Prefixed<R> {
     }
 }
 
+/// Corps d'un dump : brut, ou décompressé au fil de la lecture.
+enum Body<R> {
+    Raw(Prefixed<R>),
+    #[cfg(feature = "zstd")]
+    Zstd(crate::compress::ZstdReader<Prefixed<R>>),
+}
+
+impl<R: Source> Source for Body<R> {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, LoadError> {
+        match self {
+            Self::Raw(r) => r.read_some(buf),
+            #[cfg(feature = "zstd")]
+            Self::Zstd(r) => r.read_some(buf),
+        }
+    }
+}
+
 /// Premiers octets d'une frame zstd (magic 0xFD2FB528, little-endian).
 pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
@@ -190,6 +207,8 @@ pub(crate) struct DumpReader<R> {
     footer: Footer,
     /// crc des octets déjà sortis de la fenêtre (mode `Footer::Crc`).
     crc: crc32fast::Hasher,
+    /// Nombre d'octets déjà sortis de la fenêtre.
+    gone: u64,
     pub(crate) t0: u64,
     pub(crate) seed: u64,
     /// Position du flux de commandes (v2 ; défaut en v1).
@@ -220,6 +239,7 @@ impl<R: Source> DumpReader<R> {
             eof: false,
             footer,
             crc: crc32fast::Hasher::new(),
+            gone: 0,
             t0: 0,
             seed: 0,
             jpos: JournalPos::default(),
@@ -259,6 +279,7 @@ impl<R: Source> DumpReader<R> {
             self.crc.update(&self.buf[..self.pos]);
         }
         self.buf.copy_within(self.pos..self.end, 0);
+        self.gone += self.pos as u64;
         self.end -= self.pos;
         self.pos = 0;
         while self.end < n {
@@ -392,6 +413,7 @@ impl<R: Source> DumpReader<R> {
         if self.footer == Footer::Crc {
             self.crc.update(&self.buf[..self.pos]);
             self.buf.copy_within(self.pos..self.end, 0);
+            self.gone += self.pos as u64;
             self.end -= self.pos;
             self.pos = 0;
             let crc = self.crc.clone().finalize();
@@ -419,6 +441,11 @@ impl<R: Source> DumpReader<R> {
             }
         }
         Ok(())
+    }
+
+    /// Octets du flux brut déjà consommés.
+    fn consumed(&self) -> u64 {
+        self.gone + self.pos as u64
     }
 
     /// Clé de l'enregistrement courant.
@@ -737,17 +764,48 @@ struct Open {
 /// Entrée construite, en attente de son nœud parent.
 type Built = (u8, Entry);
 
-impl OxidArt {
-    /// Charge un fichier de dump (flux + pied) depuis n'importe quelle
-    /// [`Source`], par fragments : seule une fenêtre de lecture est en
-    /// mémoire, et le crc du pied est vérifié à la fin. Voir
-    /// [`load_dump`](Self::load_dump) pour le reste.
-    ///
-    /// Le fichier peut être brut ou compressé (une frame zstd, reconnue à son
-    /// magic) : il est alors décompressé au fil de la lecture.
-    /// Sans la feature `zstd`, un fichier compressé est refusé (dump invalide).
-    pub fn load_file<R: Source>(&mut self, mut src: R) -> Result<LoadStats, LoadError> {
-        self.check_empty()?;
+/// Octets de budget que coûte un nœud à la vérification du condensé.
+const DIGEST_NODE_COST: u64 = 256;
+
+/// Où en est un [`Loader`].
+enum Phase {
+    /// Section principale : l'arbre se construit, détaché de la racine.
+    Main,
+    /// Correctifs (v5) : l'arbre est accroché, les clés sont insérées une par une.
+    Patches,
+    /// Condensé de l'arbre construit.
+    Digest(Walk, Digest),
+    Over,
+}
+
+/// Chargement d'un dump par tranches ([`step`](Self::step)). Entre deux tranches, rien ne
+/// doit modifier, déplacer ou évincer les clés de l'arbre : les nœuds en construction ne sont
+/// tenus que d'ici.
+pub struct Loader<R> {
+    rd: DumpReader<Body<R>>,
+    phase: Phase,
+    now: u64,
+    stats: LoadStats,
+    /// Termes des clés sautées (expirées depuis la save), pour le condensé.
+    skipped: Skipped,
+    /// v9 : List à trous (clé, trous) et morceaux des blocs vidés, assemblés à la fin.
+    holed: Vec<(Vec<u8>, Vec<ListHole>)>,
+    list_parts: BTreeMap<u32, VecDeque<SharedByte>>,
+    /// Morceaux arrivés avant l'enregistrement de leur conteneur (pile des grosses valeurs).
+    early: BTreeMap<Vec<u8>, Vec<(u8, Value)>>,
+    kept: Vec<u8>,
+    stack: Vec<Open>,
+    childs: Vec<Built>,
+    /// lcp avec la dernière clé gardée = min des lcp lus depuis.
+    lcp: usize,
+}
+
+impl<R: Source> Loader<R> {
+    /// Fichier de dump (flux + pied), brut ou compressé (une frame zstd, reconnue à son
+    /// magic). Sans la feature `zstd`, un fichier compressé est refusé (dump invalide).
+    /// `art` doit être vide ; les clés expirées à `art.now` seront sautées.
+    pub fn open(art: &OxidArt, mut src: R) -> Result<Self, LoadError> {
+        art.check_empty()?;
         let mut head = [0u8; 4];
         let mut got = 0;
         while got < head.len() {
@@ -759,11 +817,272 @@ impl OxidArt {
         let src = Prefixed { head, pos: 0, len: got, src };
         if got == head.len() && head == ZSTD_MAGIC {
             #[cfg(feature = "zstd")]
-            return self.load_from(DumpReader::new(crate::compress::ZstdReader::new(src), Footer::Crc)?);
+            return Self::new(art, Body::Zstd(crate::compress::ZstdReader::new(src)), Footer::Crc);
             #[cfg(not(feature = "zstd"))]
             return Err(DumpError("dump compressé (zstd), oxidart construit sans la feature zstd").into());
         }
-        self.load_from(DumpReader::new(src, Footer::Crc)?)
+        Self::new(art, Body::Raw(src), Footer::Crc)
+    }
+
+    fn new(art: &OxidArt, src: Body<R>, footer: Footer) -> Result<Self, LoadError> {
+        Ok(Self {
+            rd: DumpReader::new(src, footer)?,
+            phase: Phase::Main,
+            now: art.now,
+            stats: LoadStats::default(),
+            skipped: Skipped::default(),
+            holed: Vec::new(),
+            list_parts: BTreeMap::new(),
+            early: BTreeMap::new(),
+            kept: Vec::new(),
+            stack: vec![Open { end: 0, val: None, childs_start: 0 }],
+            childs: Vec::new(),
+            lcp: usize::MAX,
+        })
+    }
+
+    /// Une tranche d'environ `budget` octets du flux brut (un enregistrement n'est pas
+    /// coupé) ; le bilan une fois tout chargé et vérifié. En cas d'erreur, le contenu de
+    /// l'arbre est indéterminé, mais entier : le vider rend tout.
+    pub fn step(&mut self, art: &mut OxidArt, budget: u64) -> Result<Option<LoadStats>, LoadError> {
+        let res = self.advance(art, budget);
+        if res.is_err() && matches!(self.phase, Phase::Main) {
+            self.attach_root(art);
+            self.phase = Phase::Over;
+        }
+        res
+    }
+
+    fn advance(&mut self, art: &mut OxidArt, budget: u64) -> Result<Option<LoadStats>, LoadError> {
+        let stop = self.rd.consumed().saturating_add(budget);
+        match &mut self.phase {
+            Phase::Main => {
+                while self.rd.consumed() < stop {
+                    let Some(head) = self.rd.next_head()? else {
+                        self.attach_root(art);
+                        self.phase = Phase::Patches;
+                        break;
+                    };
+                    self.main_record(art, head)?;
+                }
+                Ok(None)
+            }
+            Phase::Patches => {
+                while self.rd.consumed() < stop {
+                    let Some(head) = self.rd.next_head()? else {
+                        self.fill_lists(art)?;
+                        self.stats.t0 = self.rd.t0;
+                        self.stats.pos = self.rd.jpos;
+                        // Condensé (DURABILITY_DESIGN.md §6.4) : parcours de l'arbre construit,
+                        // un autre code que le DFS de la save qui l'a calculé.
+                        self.phase = Phase::Digest(Walk::new(crate::KEYS, 0), Digest::default());
+                        break;
+                    };
+                    self.patch_record(art, head)?;
+                }
+                Ok(None)
+            }
+            Phase::Digest(walk, got) => {
+                if let Some(want) = self.rd.footer_digest {
+                    let nodes = (budget / DIGEST_NODE_COST).max(1);
+                    if art.digest_step(walk, &mut self.kept, got, 0, nodes) {
+                        return Ok(None);
+                    }
+                    let mut got = core::mem::take(got);
+                    got.merge(core::mem::take(&mut self.skipped).finish());
+                    if got.value() != want {
+                        return Err(DumpError("condensé du contenu invalide : l'arbre rechargé diffère de l'arbre sauvé").into());
+                    }
+                    self.stats.digest_checked = true;
+                }
+                self.phase = Phase::Over;
+                Ok(Some(self.stats))
+            }
+            Phase::Over => unreachable!("chargement déjà fini"),
+        }
+    }
+
+    /// Échéance d'un enregistrement ; `Err(exp)` : expirée, la clé est à sauter.
+    fn deadline(&self, head: &Head) -> Result<Option<u64>, u64> {
+        match head.ttl.map(|ttl| self.rd.t0.saturating_add(ttl)) {
+            Some(exp) if exp < self.now => Err(exp),
+            exp => Ok(exp),
+        }
+    }
+
+    fn main_record(&mut self, art: &mut OxidArt, head: Head) -> Result<(), LoadError> {
+        self.lcp = self.lcp.min(head.lcp);
+        let exp = match self.deadline(&head) {
+            Ok(exp) => exp,
+            Err(exp) => {
+                let v = self.rd.value(head.ty)?;
+                self.skipped.record(self.rd.key(), exp, &v, &self.rd.holes);
+                self.rd.holes.clear(); // pas à la clé gardée suivante
+                self.stats.expired += 1;
+                return Ok(());
+            }
+        };
+        let val = self.rd.raw_value(head.ty)?;
+        if !self.rd.holes.is_empty() {
+            self.holed.push((self.rd.key().to_vec(), core::mem::take(&mut self.rd.holes)));
+        }
+        let l = self.lcp.min(self.kept.len());
+        self.lcp = usize::MAX;
+
+        art.load_close(&mut self.stack, &mut self.childs, &self.kept, l);
+        self.kept.truncate(l);
+        self.kept.extend_from_slice(&self.rd.key()[l..]);
+
+        let top = self.stack.last_mut().expect("racine toujours ouverte");
+        if top.end == self.kept.len() {
+            // Racine (clé vide) ou nœud de branchement : impossible pour
+            // un autre nœud en ordre DFS (un préfixe précède ses suites).
+            if top.val.is_some() {
+                return Err(DumpError("clé en double").into());
+            }
+            top.val = Some((val, exp));
+        } else {
+            self.stack.push(Open { end: self.kept.len(), val: Some((val, exp)), childs_start: self.childs.len() });
+        }
+        self.stats.keys += 1;
+        Ok(())
+    }
+
+    /// Fin de la section principale : la racine existe déjà, on y pose sa valeur et ses
+    /// entrées.
+    fn attach_root(&mut self, art: &mut OxidArt) {
+        art.load_close(&mut self.stack, &mut self.childs, &self.kept, 0);
+        let root = self.stack.pop().expect("racine");
+        debug_assert!(self.stack.is_empty() && root.childs_start == 0);
+        let root_idx = crate::KEYS;
+        if let Some((val, exp)) = root.val {
+            let (tag, val) = val.into_parts();
+            let node = art.node_mut(root_idx);
+            node.tag = tag;
+            node.val = val;
+            if let Some(exp) = exp {
+                node.exp_and_radix.set_exp(exp);
+            }
+        }
+        let kids: Vec<(u8, u32)> = self
+            .childs
+            .iter()
+            .filter_map(|(r, e)| match e {
+                Entry::Child(c) => Some((*r, *c)),
+                Entry::Leaf(_) => None,
+            })
+            .collect();
+        let node = art.node_mut(root_idx);
+        for (radix, entry) in self.childs.drain(..) {
+            node.insert(radix, entry);
+        }
+        for (radix, child) in kids {
+            art.set_parent(child, root_idx, radix);
+        }
+        if art.node(root_idx).has_any_ttl() {
+            art.map.tag(root_idx);
+        }
+        art.hint_containers(root_idx);
+        art.key_count += self.stats.keys as usize;
+        (self.stack, self.childs, self.kept) = Default::default();
+    }
+
+    /// v5 : correctif (clé réglée pendant la save), inséré seul ; aucun n'existe déjà
+    /// (sections disjointes).
+    fn patch_record(&mut self, art: &mut OxidArt, head: Head) -> Result<(), LoadError> {
+        let exp = match self.deadline(&head) {
+            Ok(exp) => exp,
+            Err(exp) => {
+                let v = self.rd.value(head.ty)?;
+                if is_part(head.ty) {
+                    self.skipped.part(self.rd.key(), exp, &v);
+                } else {
+                    self.skipped.record(self.rd.key(), exp, &v, &self.rd.holes);
+                    self.rd.holes.clear(); // pas à la clé gardée suivante
+                    self.stats.expired += 1;
+                }
+                return Ok(());
+            }
+        };
+        if head.ty == format::T_LIST_PART {
+            // v9 : valeurs d'un bloc de List vidé, pour son trou
+            let Value::List(vals) = self.rd.value(head.ty)? else { unreachable!("morceau de List") };
+            if self.list_parts.insert(self.rd.part_block, vals).is_some() {
+                return Err(DumpError("morceau de List en double").into());
+            }
+            return Ok(());
+        }
+        if is_part(head.ty) {
+            // v6 : entrées T0 d'un conteneur. Sa clé est d'habitude déjà chargée ; un
+            // conteneur écrit par la pile des grosses valeurs peut venir après ses
+            // morceaux : gardés jusqu'à son enregistrement.
+            let v = self.rd.value(head.ty)?;
+            if art.part_ready(self.rd.key(), head.ty) {
+                art.apply_part(self.rd.key(), v)?;
+            } else {
+                self.early.entry(self.rd.key().to_vec()).or_default().push((head.ty, v));
+            }
+            return Ok(());
+        }
+        let val = self.rd.raw_value(head.ty)?;
+        if !self.rd.holes.is_empty() {
+            self.holed.push((self.rd.key().to_vec(), core::mem::take(&mut self.rd.holes)));
+        }
+        if !art.set_raw(self.rd.key(), val, exp, Some(false)) {
+            return Err(DumpError("clé en double").into());
+        }
+        self.stats.keys += 1;
+        if !self.early.is_empty()
+            && let Some(parts) = self.early.remove(self.rd.key())
+        {
+            let key = self.rd.key().to_vec();
+            for (ty, v) in parts {
+                if !art.part_ready(&key, ty) {
+                    return Err(DumpError("morceau d'un autre type").into());
+                }
+                art.apply_part(&key, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// v9 : trous remplis dans l'ordre T0 (les morceaux restants sont ceux de List
+    /// expirées, à T0 ou depuis).
+    fn fill_lists(&mut self, art: &mut OxidArt) -> Result<(), LoadError> {
+        if !self.early.is_empty() {
+            return Err(DumpError("morceau de conteneur sans sa clé").into());
+        }
+        for (key, holes) in core::mem::take(&mut self.holed) {
+            let idx = art.get_ref(&key).and_then(|v| v.list_idx().ok()).expect("List à trous chargée");
+            let l = crate::value::list_mut(idx);
+            let mut vals = VecDeque::with_capacity(l.len() as usize);
+            while let Some(v) = l.pop_front() {
+                vals.push_back(v);
+            }
+            for v in fill_holes(vals, &holes, &mut self.list_parts)? {
+                l.push_back(v);
+            }
+        }
+        self.list_parts = BTreeMap::new();
+        Ok(())
+    }
+
+    fn run(mut self, art: &mut OxidArt) -> Result<LoadStats, LoadError> {
+        loop {
+            if let Some(stats) = self.step(art, u64::MAX)? {
+                return Ok(stats);
+            }
+        }
+    }
+}
+
+impl OxidArt {
+    /// Charge un fichier de dump (flux + pied) depuis n'importe quelle
+    /// [`Source`], par fragments : seule une fenêtre de lecture est en
+    /// mémoire, et le crc du pied est vérifié à la fin ([`Loader::open`]). Voir
+    /// [`load_dump`](Self::load_dump) pour le reste.
+    pub fn load_file<R: Source>(&mut self, src: R) -> Result<LoadStats, LoadError> {
+        Loader::open(self, src)?.run(self)
     }
 
     /// Charge un dump (flux brut, sans pied) dans un arbre vide, en un seul
@@ -773,7 +1092,8 @@ impl OxidArt {
     /// En cas d'erreur, le contenu de l'arbre est indéterminé : le jeter.
     pub fn load_dump(&mut self, buf: &[u8]) -> Result<LoadStats, LoadError> {
         self.check_empty()?;
-        self.load_from(DumpReader::new(buf, Footer::None)?)
+        let src = Body::Raw(Prefixed { head: [0; 4], pos: 0, len: 0, src: buf });
+        Loader::new(self, src, Footer::None)?.run(self)
     }
 
     fn check_empty(&self) -> Result<(), DumpError> {
@@ -783,189 +1103,6 @@ impl OxidArt {
             return Err(DumpError("arbre non vide"));
         }
         Ok(())
-    }
-
-    fn load_from<R: Source>(&mut self, mut rd: DumpReader<R>) -> Result<LoadStats, LoadError> {
-        let now = self.now;
-        let mut stats = LoadStats::default();
-        // Termes des clés sautées (expirées depuis la save), pour le condensé.
-        let mut skipped = Skipped::default();
-        // v9 : List à trous (clé, trous) et morceaux des blocs vidés, assemblés à la fin
-        let mut holed: Vec<(Vec<u8>, Vec<ListHole>)> = Vec::new();
-        let mut list_parts: BTreeMap<u32, VecDeque<SharedByte>> = BTreeMap::new();
-        // morceaux arrivés avant l'enregistrement de leur conteneur (pile des grosses valeurs)
-        let mut early: BTreeMap<Vec<u8>, Vec<(u8, Value)>> = BTreeMap::new();
-
-        let mut kept: Vec<u8> = Vec::new();
-        let mut stack = vec![Open { end: 0, val: None, childs_start: 0 }];
-        let mut childs: Vec<Built> = Vec::new();
-        // lcp avec la dernière clé gardée = min des lcp lus depuis.
-        let mut lcp = usize::MAX;
-
-        while let Some(head) = rd.next_head()? {
-            lcp = lcp.min(head.lcp);
-            let exp = match head.ttl {
-                Some(ttl) => {
-                    let exp = rd.t0.saturating_add(ttl);
-                    if exp < now {
-                        let v = rd.value(head.ty)?;
-                        skipped.record(rd.key(), exp, &v, &rd.holes);
-                        rd.holes.clear(); // pas à la clé gardée suivante
-                        stats.expired += 1;
-                        continue;
-                    }
-                    Some(exp)
-                }
-                None => None,
-            };
-            let val = rd.raw_value(head.ty)?;
-            if !rd.holes.is_empty() {
-                holed.push((rd.key().to_vec(), core::mem::take(&mut rd.holes)));
-            }
-            let l = lcp.min(kept.len());
-            lcp = usize::MAX;
-
-            self.load_close(&mut stack, &mut childs, &kept, l);
-            kept.truncate(l);
-            kept.extend_from_slice(&rd.key()[l..]);
-
-            let top = stack.last_mut().expect("racine toujours ouverte");
-            if top.end == kept.len() {
-                // Racine (clé vide) ou nœud de branchement : impossible pour
-                // un autre nœud en ordre DFS (un préfixe précède ses suites).
-                if top.val.is_some() {
-                    return Err(DumpError("clé en double").into());
-                }
-                top.val = Some((val, exp));
-            } else {
-                stack.push(Open { end: kept.len(), val: Some((val, exp)), childs_start: childs.len() });
-            }
-            stats.keys += 1;
-        }
-        self.load_close(&mut stack, &mut childs, &kept, 0);
-
-        // La racine existe déjà : on y pose sa valeur et ses entrées.
-        let root = stack.pop().expect("racine");
-        debug_assert!(stack.is_empty() && root.childs_start == 0);
-        let root_idx = crate::KEYS;
-        if let Some((val, exp)) = root.val {
-            let (tag, val) = val.into_parts();
-            let node = self.node_mut(root_idx);
-            node.tag = tag;
-            node.val = val;
-            if let Some(exp) = exp {
-                node.exp_and_radix.set_exp(exp);
-            }
-        }
-        let kids: Vec<(u8, u32)> = childs
-            .iter()
-            .filter_map(|(r, e)| match e {
-                Entry::Child(c) => Some((*r, *c)),
-                Entry::Leaf(_) => None,
-            })
-            .collect();
-        let node = self.node_mut(root_idx);
-        for (radix, entry) in childs.drain(..) {
-            node.insert(radix, entry);
-        }
-        for (radix, child) in kids {
-            self.set_parent(child, root_idx, radix);
-        }
-        if self.node(root_idx).has_any_ttl() {
-            self.map.tag(root_idx);
-        }
-        self.hint_containers(root_idx);
-        self.key_count += stats.keys as usize;
-        // v5 : correctifs (clés réglées pendant la save), insérés un par un ; aucun
-        // n'existe déjà (sections disjointes)
-        while let Some(head) = rd.next_head()? {
-            let exp = match head.ttl {
-                Some(ttl) => {
-                    let exp = rd.t0.saturating_add(ttl);
-                    if exp < now {
-                        let v = rd.value(head.ty)?;
-                        if is_part(head.ty) {
-                            skipped.part(rd.key(), exp, &v);
-                        } else {
-                            skipped.record(rd.key(), exp, &v, &rd.holes);
-                            rd.holes.clear(); // pas à la clé gardée suivante
-                            stats.expired += 1;
-                        }
-                        continue;
-                    }
-                    Some(exp)
-                }
-                None => None,
-            };
-            if head.ty == format::T_LIST_PART {
-                // v9 : valeurs d'un bloc de List vidé, pour son trou
-                let Value::List(vals) = rd.value(head.ty)? else { unreachable!("morceau de List") };
-                if list_parts.insert(rd.part_block, vals).is_some() {
-                    return Err(DumpError("morceau de List en double").into());
-                }
-                continue;
-            }
-            if is_part(head.ty) {
-                // v6 : entrées T0 d'un conteneur. Sa clé est d'habitude déjà chargée ; un
-                // conteneur écrit par la pile des grosses valeurs peut venir après ses
-                // morceaux : gardés jusqu'à son enregistrement.
-                let v = rd.value(head.ty)?;
-                if self.part_ready(rd.key(), head.ty) {
-                    self.apply_part(rd.key(), v)?;
-                } else {
-                    early.entry(rd.key().to_vec()).or_default().push((head.ty, v));
-                }
-                continue;
-            }
-            let val = rd.raw_value(head.ty)?;
-            if !rd.holes.is_empty() {
-                holed.push((rd.key().to_vec(), core::mem::take(&mut rd.holes)));
-            }
-            if !self.set_raw(rd.key(), val, exp, Some(false)) {
-                return Err(DumpError("clé en double").into());
-            }
-            stats.keys += 1;
-            if !early.is_empty()
-                && let Some(parts) = early.remove(rd.key())
-            {
-                let key = rd.key().to_vec();
-                for (ty, v) in parts {
-                    if !self.part_ready(&key, ty) {
-                        return Err(DumpError("morceau d'un autre type").into());
-                    }
-                    self.apply_part(&key, v)?;
-                }
-            }
-        }
-        if !early.is_empty() {
-            return Err(DumpError("morceau de conteneur sans sa clé").into());
-        }
-        // v9 : trous remplis dans l'ordre T0 (les morceaux restants sont ceux de List
-        // expirées, à T0 ou depuis)
-        for (key, holes) in holed {
-            let idx = self.get_ref(&key).and_then(|v| v.list_idx().ok()).expect("List à trous chargée");
-            let l = crate::value::list_mut(idx);
-            let mut vals = VecDeque::with_capacity(l.len() as usize);
-            while let Some(v) = l.pop_front() {
-                vals.push_back(v);
-            }
-            for v in fill_holes(vals, &holes, &mut list_parts)? {
-                l.push_back(v);
-            }
-        }
-        stats.t0 = rd.t0;
-        stats.pos = rd.jpos;
-        // Condensé (DURABILITY_DESIGN.md §6.4) : parcours de l'arbre construit,
-        // un autre code que le DFS de la save qui l'a calculé.
-        if let Some(want) = rd.footer_digest {
-            let mut got = self.content_digest(0);
-            got.merge(skipped.finish());
-            if got.value() != want {
-                return Err(DumpError("condensé du contenu invalide : l'arbre rechargé diffère de l'arbre sauvé").into());
-            }
-            stats.digest_checked = true;
-        }
-        Ok(stats)
     }
 
     /// Morceau d'un Hash/Set (correctifs v6) : ses entrées vont dans le conteneur de la

@@ -307,13 +307,18 @@ impl OxidArt {
     /// O(n) : reload et tests seulement.
     pub fn content_digest(&self, at: u64) -> Digest {
         let mut d = Digest::default();
-        let mut path = Vec::new();
-        self.walk(crate::KEYS, &mut path, |k: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>| {
+        self.digest_step(&mut crate::Walk::new(crate::KEYS, 0), &mut Vec::new(), &mut d, at, u64::MAX);
+        d
+    }
+
+    /// Une tranche de `nodes` nœuds de [`content_digest`](Self::content_digest), ajoutée à
+    /// `d` ; vrai s'il en reste (`walk` et `path` : les mêmes d'une tranche à l'autre).
+    pub(crate) fn digest_step(&self, walk: &mut crate::Walk, path: &mut Vec<u8>, d: &mut Digest, at: u64, nodes: u64) -> bool {
+        walk.step(self, path, nodes, |k: &[u8], tag: Tag, val: &ValUnion, exp: Option<u64>| {
             if !expired(exp, at) {
                 // SAFETY: valeur réelle, tag cohérent (parcours de l'arbre).
-                unsafe { raw_terms(&mut d, k, exp, tag, val) };
+                unsafe { raw_terms(d, k, exp, tag, val) };
             }
-        });
-        d
+        })
     }
 }

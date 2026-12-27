@@ -134,7 +134,7 @@ use crate::compact_path::CompactPath;
 use crate::node::{Entry, EntryRef, Leaf, Node};
 use crate::save::OxidSave;
 
-pub use crate::load::{LoadError, LoadStats, Source};
+pub use crate::load::{LoadError, LoadStats, Loader, Source};
 pub use crate::save::{Dump, DumpEntry, DumpError, JournalPos, SaveCursor, check_footer, parse_dump};
 pub use crate::value::Value;
 use crate::value::{
@@ -212,6 +212,55 @@ pub struct OxidArt {
     /// Curseur de l'éviction `maxmemory` (bitmap d'occupation ou tagué selon la politique).
     mem_cursor: u32,
     _live: gc::LiveTree,
+}
+
+/// Parcours DFS d'un sous-arbre, par tranches : l'arbre ne doit pas changer entre deux.
+pub(crate) struct Walk {
+    /// (nœud, longueur de la clé du parent, radix vers le nœud)
+    stack: Vec<(u32, u32, u8)>,
+    first: bool,
+}
+
+impl Walk {
+    /// `len` : longueur de la clé complète de `start`, déjà dans le `path` de `step`.
+    pub(crate) fn new(start: u32, len: usize) -> Self {
+        Self { stack: vec![(start, len as u32, 0)], first: true }
+    }
+
+    /// `nodes` nœuds au plus (`path` : le même à chaque appel) ; vrai s'il en reste.
+    pub(crate) fn step<F>(&mut self, art: &OxidArt, path: &mut Vec<u8>, mut nodes: u64, mut f: F) -> bool
+    where
+        F: FnMut(&[u8], Tag, &ValUnion, Option<u64>),
+    {
+        while nodes > 0 {
+            let Some((idx, depth, radix)) = self.stack.pop() else { return false };
+            nodes -= 1;
+            path.truncate(depth as usize);
+            let node = art.node(idx);
+            if !core::mem::take(&mut self.first) {
+                path.push(radix);
+                path.extend_from_slice(&node.prefix);
+            }
+            if node.has_val() {
+                f(path, node.tag, &node.val, node.exp_and_radix.exp());
+            }
+            let base = path.len();
+            for (r, e) in node.iter() {
+                match e {
+                    EntryRef::Child(c) => self.stack.push((c, base as u32, r)),
+                    EntryRef::Leaf { tag, val, ttl, sfx } => {
+                        path.push(r);
+                        if let Some(sfx) = sfx {
+                            path.extend_from_slice(sfx);
+                        }
+                        f(path, tag, val, ttl);
+                        path.truncate(base);
+                    }
+                }
+            }
+        }
+        !self.stack.is_empty()
+    }
 }
 
 /// Un arbre détruit pendant une save (tests ; jamais en production) la termine : les slabs
@@ -1390,38 +1439,11 @@ impl OxidArt {
     /// Parcours DFS du sous-arbre de `start` (dont la clé complète est dans
     /// `path`) : `f(clé, tag, valeur, échéance)` pour chaque valeur, expirées
     /// comprises.
-    pub(crate) fn walk<F>(&self, start: u32, path: &mut Vec<u8>, mut f: F)
+    pub(crate) fn walk<F>(&self, start: u32, path: &mut Vec<u8>, f: F)
     where
         F: FnMut(&[u8], Tag, &ValUnion, Option<u64>),
     {
-        // (nœud, longueur de la clé du parent, radix vers le nœud)
-        let mut stack: Vec<(u32, u32, u8)> = vec![(start, path.len() as u32, 0)];
-        let mut first = true;
-        while let Some((idx, depth, radix)) = stack.pop() {
-            path.truncate(depth as usize);
-            let node = self.node(idx);
-            if !core::mem::take(&mut first) {
-                path.push(radix);
-                path.extend_from_slice(&node.prefix);
-            }
-            if node.has_val() {
-                f(path, node.tag, &node.val, node.exp_and_radix.exp());
-            }
-            let base = path.len();
-            for (r, e) in node.iter() {
-                match e {
-                    EntryRef::Child(c) => stack.push((c, base as u32, r)),
-                    EntryRef::Leaf { tag, val, ttl, sfx } => {
-                        path.push(r);
-                        if let Some(sfx) = sfx {
-                            path.extend_from_slice(sfx);
-                        }
-                        f(path, tag, val, ttl);
-                        path.truncate(base);
-                    }
-                }
-            }
-        }
+        Walk::new(start, path.len()).step(self, path, u64::MAX, f);
     }
 
     /// Returns all live key-value pairs whose key starts with `prefix`

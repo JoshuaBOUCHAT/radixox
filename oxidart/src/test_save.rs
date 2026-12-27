@@ -568,6 +568,57 @@ fn reload_file_rejects_truncation_corruption_and_trailing_bytes() {
     assert!(load(&extra).is_err());
 }
 
+/// Chargement par tranches ([`Loader`](crate::Loader)) : même arbre quelle que soit la
+/// tranche, correctifs et condensé compris.
+#[test]
+fn reload_in_slices_builds_the_same_tree() {
+    let mut rng = Rng(0x51_1CE5);
+    let mut art = OxidArt::new();
+    art.set_now(1_000);
+    for _ in 0..3_000 {
+        random_op(&mut art, &mut rng);
+    }
+    let file = file_of(&mut art);
+    let expect = expected(&art);
+    for budget in [1, 100, 10_000, u64::MAX] {
+        let mut back = OxidArt::new();
+        back.set_now(art.now);
+        let mut loader = crate::Loader::open(&back, &file[..]).unwrap();
+        let mut slices = 0;
+        let stats = loop {
+            slices += 1;
+            if let Some(stats) = loader.step(&mut back, budget).unwrap() {
+                break stats;
+            }
+        };
+        assert!(stats.digest_checked);
+        assert_eq!(stats.keys as usize, expect.len(), "tranche {budget}");
+        assert_eq!(back.len(), expect.len());
+        assert_eq!(expected(&back), expect, "tranche {budget}");
+        assert!(budget > 100 || slices as u64 > file.len() as u64 / 1_000, "tranche {budget} : {slices}");
+    }
+}
+
+/// Dump coupé en pleine section principale : les nœuds déjà construits sont accrochés à
+/// l'arbre, le vider les rend tous.
+#[test]
+fn a_broken_reload_leaks_no_node() {
+    let mut art = OxidArt::new();
+    for i in 0..5_000 {
+        art.set(sb(&format!("dossier:{}:k{i}", i % 7)), Value::String(sb(&format!("valeur-{i}"))));
+    }
+    let file = file_of(&mut art);
+    for part in [3, 5, 7, 9] {
+        let mut back = OxidArt::new();
+        assert!(back.load_file(&file[..file.len() * part / 10]).is_err());
+        assert!(back.len() > 1_000, "{} clés", back.len());
+        let mut d = crate::Detached::default();
+        back.detach_all(&mut d);
+        while !back.free_detached(&mut d, 1_000) {}
+        assert_eq!(back.node_count(), OxidArt::new().node_count(), "coupé à {part}/10");
+    }
+}
+
 /// Fichier compressé en tranches minimales (un bloc par appel), relu par
 /// fragments : même état. Le format est une frame zstd standard qui redonne
 /// exactement le fichier brut.
