@@ -574,22 +574,6 @@ pub(crate) struct NodeValRef<'a> {
 }
 
 impl<'a> NodeValRef<'a> {
-    /// Racine valart du Hash.
-    pub fn hash_root(self) -> Result<u32, RedisType> {
-        match self.tag {
-            Tag::Hash => Ok(unsafe { self.val.idx }),
-            _ => Err(self.tag.redis_type()),
-        }
-    }
-
-    /// Racine valart du Set.
-    pub fn set_root(self) -> Result<u32, RedisType> {
-        match self.tag {
-            Tag::Set => Ok(unsafe { self.val.idx }),
-            _ => Err(self.tag.redis_type()),
-        }
-    }
-
     /// Idx de l'en-tête de la List dans son slab.
     pub fn list_idx(self) -> Result<u32, RedisType> {
         match self.tag {

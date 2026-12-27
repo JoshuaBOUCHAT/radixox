@@ -61,6 +61,7 @@ fn trash() -> NonNull<u8> {
 
 /// Classe de taille (schéma de mimalloc) : 8 o par 8 o jusqu'à 64, puis 4 classes par
 /// doublement (80, 96, 112, 128, 160, …).
+#[cfg(test)]
 pub(crate) fn alloc_class(size: usize) -> usize {
     if size <= 64 {
         return size.div_ceil(8) * 8;
@@ -1400,6 +1401,7 @@ impl Node {
 
     // ── petites formes ──
 
+    #[cfg(test)]
     fn sizes(&self, out: &mut [u8; SMALL_MAX + 1]) -> usize {
         let n = self.count as usize;
         for (e, s) in out.iter_mut().enumerate().take(n) {

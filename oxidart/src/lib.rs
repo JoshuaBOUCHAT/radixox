@@ -73,7 +73,6 @@ pub mod census;
 pub mod digest;
 pub mod gc;
 pub mod error;
-pub mod new_node;
 
 pub mod hcommand;
 pub mod kcommand;

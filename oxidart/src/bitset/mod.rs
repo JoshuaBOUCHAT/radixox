@@ -359,7 +359,8 @@ impl Bitset {
         self.old.is_some()
     }
 
-    /// Forme courante (tests, `OBJECT ENCODING`) : `true` en classique.
+    /// Forme courante : `true` en classique.
+    #[cfg(test)]
     pub(crate) fn is_classic(&self) -> bool {
         matches!(self.cur, Form::Classic(_))
     }

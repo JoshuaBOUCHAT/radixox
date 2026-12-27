@@ -172,7 +172,7 @@ pub fn save_sync_to(art: &mut OxidArt, level: Option<i32>, to: &Target) -> Resul
             };
         let mut cur = art.save_start_at(&mut buf, &to.pos);
         let walk_start = Instant::now();
-        let mut walk = Duration::ZERO;
+        let walk;
         loop {
             let done = art.save_step(&mut cur, &mut buf, SYNC_STEP_BUDGET);
             if done {

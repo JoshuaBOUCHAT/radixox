@@ -418,7 +418,6 @@ pub fn hint_field<'c>(cmd: &'c Cmd<'_>) -> Option<(&'c [u8], oxidart::ZProbe)> {
 /// (`OxidArt::begin_window`).
 #[inline(always)]
 pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[oxidart::Hint], out: &mut Vec<u8>) {
-    use radixox_lib::shared_frame::extend_encode;
     let h = hints[0];
     let frame = match cmd {
         Cmd::Get(key) => cmd_get_hinted(art, key, h),

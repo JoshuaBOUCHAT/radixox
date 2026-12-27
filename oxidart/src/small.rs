@@ -17,7 +17,6 @@
 
 #[allow(unused_imports)]
 use crate::prelude::*;
-use core::mem::ManuallyDrop;
 use core::ptr;
 
 use radixox_lib::pool;
@@ -27,8 +26,6 @@ use radixox_lib::shared_byte::SharedByte;
 pub(crate) const SMALL_MAX: usize = 8;
 const HEADER: usize = 8;
 
-/// Entrée d'un petit Hash : (champ, valeur).
-pub(crate) type Pair = [SharedByte; 2];
 /// Entrée d'un petit Set.
 pub(crate) type Member = [SharedByte; 1];
 
@@ -192,13 +189,6 @@ pub(crate) unsafe fn free<const W: usize>(p: *mut u8) {
 /// `p` est un bloc vivant.
 pub(crate) unsafe fn deep_clone<const W: usize>(p: *const u8) -> *mut u8 {
     unsafe { from_entries::<W>(entries::<W>(p).iter().cloned()) }
-}
-
-/// `SharedByte` lue sans refcount dans une entrée (copie bit à bit, à ne pas
-/// dropper).
-#[inline]
-pub(crate) unsafe fn peek(sb: &SharedByte) -> ManuallyDrop<SharedByte> {
-    unsafe { ManuallyDrop::new(ptr::read(sb)) }
 }
 
 #[cfg(test)]

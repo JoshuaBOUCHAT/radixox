@@ -1619,7 +1619,7 @@ impl Core {
     /// entrée dans le tas : dès que les mortes dépassent les vivantes, elles sont retirées
     /// (O(1) amorti). Sinon un worker en `BLPOP q 3600` servi 10 000 fois par seconde
     /// gardait 36 millions d'entrées.
-    pub(super) fn push_wait_timer(&mut self, at: Instant, timer: Timer) {
+    fn push_wait_timer(&mut self, at: Instant, timer: Timer) {
         const MIN: usize = 64;
         if self.wait_timers >= MIN + 2 * (self.blocked.len() + self.waiters.len()) {
             let (blocked, waiters) = (&self.blocked, &self.waiters);
