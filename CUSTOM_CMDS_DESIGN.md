@@ -705,9 +705,9 @@ Ouvert : rien de bloquant pour l'étape 1 (§9).
 ## 12. Ajouts du 2026-12-26 (commandes ACID)
 
 - **`cx.once(id)`** : l'identifiant et la réponse sont enregistrés avec les effets ; un second essai
-  rend la première réponse. Sans ça, un client sans réponse (coupure, `FLSYNC` non confirmé) qui
+  rend la première réponse. Sans ça, un client sans réponse (coupure, `WAITAOF` non confirmé) qui
   réessaie peut exécuter deux fois.
-- **`Flags::DURABLE`** : la commande est toujours en `FLSYNC` (DURABILITY_DESIGN §17.5), sans que
+- **`Flags::DURABLE`** : la réponse attend toujours la garantie de `WAITAOF` (DURABILITY_DESIGN §17.5), sans que
   le client ait à le demander.
 - **`cx.publish(canal, message)`** : envoyé après le commit, et après la confirmation si `DURABLE`.
 - **`maxmemory`** : §3.5 date d'avant la limite stricte. Une écriture de `Ctx` qui ne tient pas rend

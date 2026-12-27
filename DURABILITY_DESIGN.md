@@ -1112,7 +1112,7 @@ Configuration, commandes supportées).
 
 - Reprise partielle après basculement (second identifiant, §10.8), et après un redémarrage
   propre du primaire (§10.9 : `replid` neuf à chaque démarrage).
-- `min-replicas-to-write` (remplacé par `FLSYNC`, garantie par commande, §17.5) : la conception (§10.6) en fait une réplication synchrone (réponses
+- `min-replicas-to-write` (`WAITAOF` couvre la garantie par commande, §17.5) : la conception (§10.6) en fait une réplication synchrone (réponses
   retenues jusqu'à `n` acquittements, le marquage du §7.5) ; dans Valkey, c'est un refus des
   écritures (`-NOREPLICAS`) quand moins de `n` réplicas sont à jour. Même nom, sémantiques
   différentes : à trancher avant de l'écrire. Les deux se combinent (refus si moins de `n`
@@ -1160,7 +1160,7 @@ Configuration, commandes supportées).
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
 Codé : §17.1 à §17.4, et §17.6 sauf le réplica plein quand même. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
-lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). L'élection (17.9) passe avant 17.5. Valeurs marquées « à mesurer » :
+lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Sentinel (17.9) passe avant 17.5. Valeurs marquées « à mesurer » :
 points de départ.
 
 ### 17.1 Disque lent (bug 26) : fait, §7.6
@@ -1168,7 +1168,7 @@ points de départ.
 ### 17.2 Format des blocs, version 2 (bug 21) : un seul changement pour tout
 
 **Fait le 2026-12-26** : format (§6.1), reprise (§9). arbre et dump
-en millisecondes (dump v10). Reste : le drapeau de `FLSYNC`, qui prendra un bit ignorable. Les anciens
+en millisecondes (dump v10). Reste : le drapeau de `WAITAOF`, qui prendra un bit ignorable. Les anciens
 AOF et dumps ne sont **pas** relus (choix de l'utilisateur, bêta) : refusés avec un message, jamais modifiés.
 Montée de version : les réplicas d'abord (un ancien réplica refuse les blocs d'un master récent) ;
 pas de retour en arrière sur le même AOF.
@@ -1183,7 +1183,7 @@ pas de retour en arrière sur le même AOF.
 - **Heure en millisecondes** : `now` des blocs, échéances de l'arbre et du dump. Aucune RAM : une
   feuille a 64 bits, la valeur propre d'un nœud 56 (2,3 millions d'années). Dans le dump,
   1 à 2 octets de plus par TTL. `PX` / `PEXPIRE` ne sont plus arrondis.
-- **Demande de fsync** (drapeau, pour `FLSYNC`) : le réplica fsync ce bloc tout de suite.
+- **Demande de fsync** (drapeau, pour `WAITAOF`) : le réplica fsync ce bloc tout de suite.
 - **Drapeaux ignorables** distincts des obligatoires : aujourd'hui tout bit inconnu refuse le bloc,
   donc tout ajout casse la compatibilité.
 
@@ -1210,7 +1210,7 @@ pas de retour en arrière sur le même AOF.
 - Un primaire repris par un autre recharge toujours tout, même à jour (pas de patch d'un primaire).
 - Fichier d'époque perdu sur le bon primaire : ses réplicas le refusent. Supprimer le leur et les
   relancer.
-- Promotion **manuelle**, du réplica au plus grand `seq`. L'automatique : §17.9.
+- Promotion **manuelle**, du réplica au plus grand `seq`. L'automatique : Sentinel, §17.9.
 - Tests : `uring/tests/failover.rs` (dont `random_failovers_converge` : 465 graines vertes),
   `tests/replication.rs` `failover_patches_the_other_replica_and_fences_the_old_primary`.
 
@@ -1260,15 +1260,26 @@ pas de retour en arrière sur le même AOF.
   qu'une fois le réplica rattrapé (`Link::catching_up`). Corrigé avec : un dump coupé en route
   faisait refuser les blocs de la reprise partielle suivante. Tests : `uring/tests/failover.rs`.
 
-### 17.5 `FLSYNC <commande>` : garantie par commande
+### 17.5 `WAITAOF` : garantie par commande (remplace `FLSYNC`, 2026-12-27, pas codé)
 
-- Réponse seulement quand le master **et** au moins un réplica (réglable) ont fsyncé ; avec
-  l'élection (§17.9), une majorité des serveurs, master compris. Les deux
-  fsync partent en même temps ; plusieurs `FLSYNC` partagent le leur.
-- Pas assez de réplicas avec AOF : refusé **avant** d'exécuter. Délai (5 s, réglable) dépassé :
-  erreur « non confirmé », l'écriture a pu être appliquée, rien n'est annulé.
-- `FLSYNC GET k` : la réponse attend que tout ce qui précède soit confirmé.
-- Redis : `WAITAOF`, envoyé après coup. Remplace un mode synchrone global.
+Pas de commande à nous : celle de Redis, même syntaxe et même réponse, avec des garanties en plus
+que le client n'a pas besoin de connaître. `WAITAOF <local 0|1> <réplicas> <délai ms>` →
+`[<local>, <réplicas>]`, nombres de serveurs qui ont fsyncé. Envoyée dans le même pipeline que
+l'écriture : pas d'aller-retour de plus.
+
+- **Comme Redis** : délai dépassé → les nombres atteints, pas une erreur, et rien n'est annulé (au
+  client de comparer) ; délai 0 = sans limite ; local à 1 sans AOF → erreur ; refusée sur un réplica.
+- **En plus** :
+  - fsync demandé tout de suite sur le master et les réplicas (drapeau de bloc, §17.2), même en
+    `everysec` ; les deux partent en même temps, partagés par les `WAITAOF` en attente ;
+  - elle couvre tout le flux au moment où elle est reçue, pas les seules écritures de ce client :
+    `GET k` puis `WAITAOF` prouve que la valeur lue est durable.
+- Il faut un acquittement « fsyncé » distinct de « appliqué » : celui de `WAIT` ne vaut fsync que si
+  le réplica est en `always` (§10.9).
+- Ce que `FLSYNC` faisait de plus et qu'on perd : refuser **avant** d'exécuter quand il manque des
+  réplicas. Équivalent standard : `min-replicas-to-write` (§16), si le besoin vient.
+- Limite, comme Redis : une bascule vers un réplica en retard peut perdre une écriture confirmée.
+  Attendre tous les réplicas l'évite, mais un seul en panne fait alors expirer le délai.
 
 ### 17.6 `maxmemory` et réplicas
 
@@ -1287,7 +1298,7 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
   - Backlog non réglé : au plus 1/16 de `maxmemory` avec des réplicas (64 Mio dès 1 Gio). Avant, ses
     64 Mio mangeaient toute une limite de 64 Mio : `-OOM` à la première écriture.
 - Réplica plein quand même : il cesse d'appliquer, compacte, et garde les blocs sur disque.
-  Toujours plein : hors service (ni `FLSYNC`, ni promotion), avec une alerte.
+  Toujours plein : hors service (ni `WAITAOF`, ni promotion), avec une alerte.
 - **Fait** : une commande en échec à l'application → resynchronisation (aussi dans les blocs reçus avec
   un dump). À la relecture d'un AOF au démarrage : signalée dans le journal du serveur, pas bloquante.
 - **Fait** : réplica à `maxmemory` plus petit que celui du master : refusé à la poignée de main, sauf
@@ -1321,7 +1332,17 @@ budget : une infraction de 56 Mio relevée une fois (`maxmemory_cap_violations`)
 5. Piste : `apply_into` rejoue les commandes une à une, sans les descentes entrelacées (AMAC) du
    master ; à mesurer, le réplica peut être plus lent que lui à matériel égal.
 
-### 17.9 Mort du master : élection sur plainte d'un client (2026-12-27, pas codé)
+### 17.9 Mort du master : Sentinel ; élection intégrée reportée (2026-12-27)
+
+**Décidé** : la bascule automatique est laissée à Sentinel. À faire : `ROLE`, `REPLICAOF <host>
+<port>` (le réplica demande au master de se connecter à lui), les champs d'`INFO` que Sentinel lit
+(`run_id`, liste des réplicas, adresse du master, avancement), puis un test avec le vrai
+`valkey-sentinel` : master tué, bascule, retour de l'ancien. À vérifier : `CLIENT KILL`,
+`CONFIG REWRITE` et `MULTI`, absents aujourd'hui.
+
+**Reporté**, sauf demande de vrais utilisateurs : l'élection entre RadixOx décrite ci-dessous (trop
+risquée sans retours de terrain). `FLSYNC` s'y lit `WAITAOF`.
+
 
 But : `FLSYNC` prouve qu'une copie existe, pas que le serveur choisi ensuite l'a. Pas de consensus
 sur les données : aucune écriture ordinaire n'attend un vote. Il ne sert qu'à choisir un master.
