@@ -32,7 +32,7 @@ use super::super::bufs::BufPool;
 use super::super::conn::{ConnIn, ConnOut, RxBuf, Slots};
 use super::{
     After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round, repl,
-    journal_finish, misconf, produced_key, run_cmd, stops_window, write_cost, growth_cost,
+    journal_finish, misconf, produced_key, run_cmd, stops_window, takes_no_room, write_cost, growth_cost,
 };
 #[cfg(radixox_gc_debug)]
 use super::GC_DEBUG_RAW;
@@ -926,6 +926,10 @@ impl Exec<'_> {
             (radixox_lib::pages::charged() + mem.admitted + cost - cover).saturating_sub(mem.limit + mem.reusable)
         };
         let mut cover = node_cover(self.art);
+        if need(mem, cover) > 0 && takes_no_room(self.art, cmd) {
+            mem.wait_done(self.outs[slot as usize].mem_wait_since.take());
+            return Admit::Yes;
+        }
         if need(mem, cover) > 0 {
             // admission sur le registre brut (garantie stricte, MEMORY_ARCH.md §10.6) : les
             // blocs libres du pool, résidents, sont d'abord rendus au système

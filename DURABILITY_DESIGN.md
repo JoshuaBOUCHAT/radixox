@@ -1159,8 +1159,9 @@ Configuration, commandes supportées).
 
 ## 17. Décisions du 2026-12-26 (utilisateur), suite de l'audit
 
-Codé : §17.1 à §17.4, et §17.6 sauf le réplica plein quand même. Ordre : 17.1, 17.2, 17.3 avec 17.4, 17.5, puis les grosses
-lectures (17.7), puis les commandes Rust (CUSTOM_CMDS_DESIGN §12). Sentinel (17.9) passe avant 17.5. Valeurs marquées « à mesurer » :
+Codé : §17.1 à §17.4, et §17.6 sauf le réplica plein quand même. Ordre revu le 2026-12-27, l'usage le
+plus courant d'abord : 17.7 (mémoire), les commandes Rust (CUSTOM_CMDS_DESIGN §9 et §12, l'argument
+propre à RadixOx), `MULTI`/`EXEC`, Sentinel (17.9), 17.8. `WAITAOF` (17.5) : sur demande. Valeurs marquées « à mesurer » :
 points de départ.
 
 ### 17.1 Disque lent (bug 26) : fait, §7.6
@@ -1311,7 +1312,12 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 - `MGET` et les autres lectures restent **atomiques**. Taille calculée avant d'écrire ; grosses
   valeurs par référence, petites recopiées ; pas assez de tampon libre → attendre ; ne tiendra
   jamais dans le budget de sortie → refuser. Une valeur référencée compte dans le budget.
-- `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas.
+- `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
+  ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
+  (`core::takes_no_room`) : TTL déjà posé, échéance passée, condition fausse, clé absente. Redis ne
+  refuse ni l'un ni l'autre. Tests : `tests/maxmemory.rs`, `*_stays_under_the_limit`,
+  `*_evicts_under_the_limit`, `expire_that_takes_no_room_is_never_refused`.
+- Reste : les lectures (bugs 31 et 34).
 
 ### 17.8 Master plus rapide que ses réplicas : **validé le 2026-12-26**
 

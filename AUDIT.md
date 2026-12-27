@@ -51,8 +51,8 @@
 | # | Gravité | Bug (pic mesuré) | Origine | Correctif |
 |---|---|---|---|---|
 | 31 | haute | Une seule lecture dépasse la limite : MGET 512 Mio pour 128 ; pour 64 : MGET 240, HMGET 242, SRANDMEMBER négatif 412, GETRANGE à 12 clients 112 | src/exec/mod.rs:459, 843, hash.rs:164, sset.rs:99, string.rs:257 : réponse construite d'un bloc, hors admission | **ouvert**, décision 4 |
-| 32 | haute | Écritures mal estimées, pour 64 Mio : BITOP 1 013, SETRANGE 386, RENAME 202, SUBSCRIBE 183, APPEND 104, SETBIT 99 ; ZUNIONSTORE | src/uring/core.rs:4782 `write_cost` : ne regarde que la frame ; cmd.rs:2150 `may_grow` ; window.rs:866 | **intégré** ee9e456, **sauf RENAME** (décision 4) |
-| 33 | moyenne | EXPIRE sur 2 M de petites clés : 74 Mio pour 64 | lib/cmd.rs:2150 : EXPIRE absent de `may_grow` | **ouvert**, décision 4 |
+| 32 | haute | Écritures mal estimées, pour 64 Mio : BITOP 1 013, SETRANGE 386, RENAME 202, SUBSCRIBE 183, APPEND 104, SETBIT 99 ; ZUNIONSTORE | src/uring/core.rs:4782 `write_cost` : ne regarde que la frame ; cmd.rs:2150 `may_grow` ; window.rs:866 | **intégré** ee9e456 ; RENAME le 2026-12-27 (DURABILITY_DESIGN §17.7) |
+| 33 | moyenne | EXPIRE sur 2 M de petites clés : 74 Mio pour 64 | lib/cmd.rs:2150 : EXPIRE absent de `may_grow` | **corrigé** le 2026-12-27 (DURABILITY_DESIGN §17.7) |
 | 34 | faible | HSCAN à COUNT énorme : 1,3 Mio au-delà du registre | réponse construite d'un bloc | **ouvert**, avec 31 |
 | 35 | moyenne | Bitset clairsemé 4 fois trop gros (33,7 Mio au lieu de 8,7) | lib/large.rs:807 `CLASSES` : pas de classe de 1 024 o | **intégré** 9a5a46f |
 
@@ -113,7 +113,7 @@ L'instant exact du fsync n'a pas été visé : les paniques tombaient au hasard 
 |---|---|---|
 | Le dump est l'état à T0 et se recharge | **faux** (9 à 12, 25) | aucun écart trouvé, pas prouvé |
 | Aucun pointeur ou idx périmé | **faux** (1, 11) | arbre pas fini |
-| La RAM ne dépasse jamais maxmemory | **faux** (31 à 34) | encore faux : lectures, EXPIRE et RENAME vers un nom plus long |
+| La RAM ne dépasse jamais maxmemory | **faux** (31 à 34) | encore faux : les lectures (31, 34) |
 | Rejeu AOF et réplica = maître | **faux** (13 à 15) | tenu en test, sauf 22 |
 | `always` ne perd rien d'accusé | tenu sur disque sain | reste 21 |
 | AMAC = exécution une par une | **faux** (1, 15) | pas fini : une divergence à éclaircir |

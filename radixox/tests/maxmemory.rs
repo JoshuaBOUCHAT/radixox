@@ -893,6 +893,132 @@ fn a_small_frame_cannot_allocate_past_the_limit() {
     }
 }
 
+/// Commandes en RESP, préparées d'avance (un client `redis` en debug n'atteint pas le débit
+/// voulu), envoyées à la suite ; réponses lues et jetées, puis `PING` pour attendre la fin.
+fn blast(port: u16, count: usize, mut args: impl FnMut(usize) -> Vec<String>) {
+    use std::io::{Read, Write};
+    const LOT: usize = 1000;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut r = s.try_clone().unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut buf, mut end) = (vec![0u8; 1 << 16], Vec::new());
+        while !end.ends_with(b"+PONG\r\n") {
+            let n = r.read(&mut buf).unwrap();
+            assert!(n > 0, "connexion fermée");
+            end.extend_from_slice(&buf[..n]);
+            let cut = end.len().saturating_sub(7);
+            end.drain(..cut);
+        }
+    });
+    for lot in 0..count.div_ceil(LOT) {
+        let mut out = Vec::new();
+        for i in lot * LOT..((lot + 1) * LOT).min(count) {
+            let a = args(i);
+            out.extend_from_slice(format!("*{}\r\n", a.len()).as_bytes());
+            for x in a {
+                out.extend_from_slice(format!("${}\r\n{x}\r\n", x.len()).as_bytes());
+            }
+        }
+        s.write_all(&out).unwrap();
+    }
+    s.write_all(b"PING\r\n").unwrap();
+    reader.join().unwrap();
+}
+
+/// 2 M de petites clés sous `maxmemory 64mb`, puis `count` commandes : jamais au-delà.
+fn full_then(name: &str, policy: &str, count: usize, args: impl FnMut(usize) -> Vec<String>) {
+    let port = common::free_port();
+    let dir = test_dir(name);
+    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_MAXMEMORY_POLICY", policy)]);
+    blast(port, ALL_KEYS, |i| vec!["SET".into(), format!("k{i}"), "v".into()]);
+    blast(port, count, args);
+    let m = info(&mut common::conn(port));
+    assert_eq!(num(&m, "maxmemory_cap_violations"), 0, "dépassement de {} o", m["maxmemory_cap_over_max"]);
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mio", server.peak_anon());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// `EXPIRE` sur des clés sans TTL et `RENAME` vers des noms plus longs prennent de la place :
+// ils passent par l'admission (bugs 32 et 33 : 74 et 202 Mio pour 64).
+
+const ALL_KEYS: usize = 2_000_000;
+/// Renommages vers des noms de 4 Kio : 160 Mio de noms pour 64.
+const RENAMES: usize = 40_000;
+
+fn expire_args(i: usize) -> Vec<String> {
+    vec!["EXPIRE".into(), format!("k{i}"), "1000".into()]
+}
+
+fn rename_args(i: usize) -> Vec<String> {
+    vec!["RENAME".into(), format!("k{i}"), format!("{i}{}", "n".repeat(4096))]
+}
+
+#[test]
+fn expire_stays_under_the_limit() {
+    full_then("expire", "noeviction", ALL_KEYS, expire_args);
+}
+
+#[test]
+fn expire_with_options_stays_under_the_limit() {
+    full_then("expire_nx", "noeviction", ALL_KEYS, |i| vec!["PEXPIRE".into(), format!("k{i}"), "1000000".into(), "NX".into()]);
+}
+
+#[test]
+fn getex_stays_under_the_limit() {
+    full_then("getex", "noeviction", ALL_KEYS, |i| vec!["GETEX".into(), format!("k{i}"), "EX".into(), "1000".into()]);
+}
+
+#[test]
+fn rename_stays_under_the_limit() {
+    full_then("rename", "noeviction", RENAMES, rename_args);
+}
+
+#[test]
+fn expire_evicts_under_the_limit() {
+    full_then("expire_evict", "allkeys-random", ALL_KEYS, expire_args);
+}
+
+#[test]
+fn rename_evicts_under_the_limit() {
+    full_then("rename_evict", "allkeys-random", RENAMES, rename_args);
+}
+
+/// Base pleine : ce qui ne prend pas de place n'est jamais refusé (TTL déjà posé, échéance
+/// passée, condition fausse, clé absente).
+#[test]
+fn expire_that_takes_no_room_is_never_refused() {
+    let port = common::free_port();
+    let dir = test_dir("expire_free");
+    let _server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = common::conn(port);
+    for k in ["ttl", "gone", "gone2", "plain", "same"] {
+        let _: () = redis::cmd("SET").arg(k).arg("v").query(&mut c).unwrap();
+    }
+    let _: i64 = redis::cmd("EXPIRE").arg("ttl").arg(1000).query(&mut c).unwrap();
+    let big = vec![b'x'; 1000];
+    fill(&mut c, 100, |p, i| {
+        p.cmd("SET").arg(format!("f{i}")).arg(&big);
+    });
+    fill(&mut c, 20, |p, i| {
+        p.cmd("SET").arg(format!("s{i}")).arg("v");
+    });
+    let mut ask = |args: &[&str]| redis::cmd(args[0]).arg(&args[1..]).query::<redis::Value>(&mut c);
+    assert!(ask(&["EXPIRE", "plain", "1000"]).is_err_and(|e| e.to_string().contains("OOM")), "la base n'est pas pleine");
+    assert!(ask(&["RENAME", "plain", "other"]).is_err_and(|e| e.to_string().contains("OOM")));
+    let int = |n| Ok(redis::Value::Int(n));
+    assert_eq!(ask(&["EXPIRE", "ttl", "2000"]), int(1));
+    assert_eq!(ask(&["GETEX", "ttl", "EX", "3000"]).unwrap(), redis::Value::BulkString(b"v".to_vec()));
+    assert_eq!(ask(&["EXPIRE", "gone", "-1"]), int(1));
+    assert_eq!(ask(&["EXPIREAT", "gone2", "1"]), int(1));
+    assert_eq!(ask(&["EXPIRE", "plain", "1000", "XX"]), int(0));
+    assert_eq!(ask(&["EXPIRE", "absent", "1000"]), int(0));
+    assert_eq!(ask(&["RENAME", "same", "same"]).unwrap(), redis::Value::Okay);
+    assert!(ask(&["RENAME", "absent", "other"]).is_err_and(|e| e.to_string().contains("no such key")));
+    assert_eq!(ask(&["TTL", "plain"]), int(-1), "rien d'exécuté après -OOM");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Ce qu'une connexion fait garder au serveur (abonnements) passe aussi par l'admission ; un
 /// petit nombre reste toujours permis, comme une attente `BLPOP` sur une base pleine.
 #[test]

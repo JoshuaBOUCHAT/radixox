@@ -549,8 +549,9 @@ default 5 s wait.
 `KEYS`, `UNLINK prefix*`, `FLUSHDB` and large deletions run in slices between other
 commands, so no command blocks the server. Inline commands (telnet, `nc`) work.
 
-Replies match Redis 7 / Valkey, error messages included. Known differences: TTLs have
-a one-second resolution (`PTTL`, `PEXPIRE` are rounded to the second); `INCRBYFLOAT` and
+Replies match Redis 7 / Valkey, error messages included. Known differences: on a server full
+under `maxmemory`, `RENAME` and setting a TTL on a key that has none can answer `-OOM`, because
+they take memory (changing a TTL, or one already past, never does); `INCRBYFLOAT` and
 `HINCRBYFLOAT` add in exact decimal where Redis uses an 80-bit `long double`, so
 `10.6 + -5000` gives `-4989.4` where Redis shows `-4989.39999999999999991`;
 `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` refuse a negative count below -2²⁴

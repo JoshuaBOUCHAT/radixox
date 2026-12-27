@@ -2226,7 +2226,8 @@ impl<'a> Cmd<'a> {
     /// 0 pour une lecture. Majorant : une écriture sans effet compte aussi.
     /// FLUSHDB compte 1 ici, l'appelant ajoute la taille de la base.
     /// L'écriture peut faire grossir la mémoire (le `denyoom` de Redis) : refusée en
-    /// `-OOM` au-delà de `maxmemory`. Les suppressions, pops et TTL passent toujours.
+    /// `-OOM` au-delà de `maxmemory`. Les suppressions et pops passent toujours ; un TTL ou
+    /// un `RENAME` qui ne prend pas de place aussi (vérifié à l'admission).
     pub fn may_grow(&self) -> bool {
         matches!(
             self,
@@ -2259,6 +2260,11 @@ impl<'a> Cmd<'a> {
                 | Cmd::HSetNx { .. }
                 | Cmd::HIncrByFloat { .. }
                 | Cmd::SMove { .. }
+                // une clé sans TTL qui en prend un, un nom qui change
+                | Cmd::Expire { .. }
+                | Cmd::ExpireOpt { .. }
+                | Cmd::GetEx { op: Some(GetExOp::At(_)), .. }
+                | Cmd::Rename { .. }
         )
     }
 

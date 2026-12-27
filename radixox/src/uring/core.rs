@@ -5035,6 +5035,26 @@ fn growth_cost(art: &mut OxidArt, cmd: &Cmd<'_>) -> u64 {
     }
 }
 
+/// Commande de [`Cmd::may_grow`] qui, d'après les données, ne prendra pas de place : TTL
+/// déjà posé, échéance passée (elle supprime), condition fausse, clé absente. Jamais refusée
+/// à base pleine.
+fn takes_no_room(art: &mut OxidArt, cmd: &Cmd<'_>) -> bool {
+    use radixox_lib::cmd::{ExpireCond, GetExOp};
+    let mut has_no_ttl = |k: &[u8]| art.expire_time(k) == Ok(None);
+    match cmd {
+        Cmd::Expire { key, .. } => !has_no_ttl(key),
+        // sans TTL : `XX` et `GT` ne font rien
+        Cmd::ExpireOpt { cond: ExpireCond::Xx | ExpireCond::Gt, .. } => true,
+        Cmd::ExpireOpt { key, at, .. } | Cmd::GetEx { key, op: Some(GetExOp::At(at)) } => {
+            !has_no_ttl(key) || at.resolve(art.now).is_none_or(|(_, passed)| passed)
+        }
+        Cmd::Rename { src, dst, nx } => {
+            src == dst || art.expire_time(src).is_err() || *nx && art.expire_time(dst).is_ok()
+        }
+        _ => false,
+    }
+}
+
 fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) -> After {
     match cmd {
         Cmd::Quit => {
