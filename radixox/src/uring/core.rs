@@ -1149,10 +1149,16 @@ pub struct Core {
     fs_seq: u32,
 }
 
+/// Un envoi au plus, sous `maxmemory` : avec `MSG_WAITALL`, le CQE n'arrive qu'à la fin. En un
+/// seul envoi, un client qui lit une grosse réponse paraîtrait bloqué (`out_stalled_check`), et
+/// les valeurs déjà parties resteraient tenues.
+const SEND_MAX_MAXMEM: u64 = 256 << 10;
+
 impl Core {
     pub fn new(cfg: Config, art: OxidArt) -> Self {
         crate::exec::jobs::set_keys_limit(cfg.client_output_limit);
         crate::exec::set_strict(cfg.maxmemory > 0);
+        crate::exec::slices::set_limits(cfg.maxmemory, cfg.output_budget, cfg.client_output_limit);
         radixox_lib::pages::set_cap(cfg.maxmemory);
         radixox_lib::pool::set_recycle_budget(cfg.maxmemory);
         let n = cfg.max_conn as usize;
@@ -1534,10 +1540,11 @@ impl Core {
         self.aof_waiting.retain(|&slot| {
             let s = slot as usize;
             let o = &mut outs[s];
-            if !o.aof_wait || o.mem_wait_since.is_none() {
+            if !o.aof_wait || o.mem_wait_since.is_none() && !o.out_wait {
                 return o.aof_wait;
             }
             o.aof_wait = false;
+            o.out_wait = false;
             if ins[s].has_work() && !o.ready && matches!(o.mode, Mode::Normal | Mode::Closing) {
                 o.ready = true;
                 ready.push(slot);
@@ -1742,8 +1749,9 @@ impl Core {
         if let Some(q) = o.q.as_deref().filter(|q| q.flight > 0) {
             // un seul iovec : la tête de la file
             debug_assert_eq!(q.iov.len(), 1);
-            let b = q.segs.front().expect("segment en vol").bytes();
-            return &b[q.head_off..q.head_off + q.flight];
+            let v = &q.iov[0];
+            // SAFETY: posé par `fill_iov` sur un segment que la file garde jusqu'au CQE.
+            return unsafe { core::slice::from_raw_parts(v.base as *const u8, v.len) };
         }
         &o.sending[o.sent..]
     }
@@ -2701,6 +2709,11 @@ impl Core {
         o.out.len() + o.sending.len() + owned
     }
 
+    #[cfg(test)]
+    pub fn out_reserved_for_test(&self) -> u64 {
+        self.out_reserved
+    }
+
     // ── maxmemory (MEMORY_ARCH.md §10.5) ─────────────────────────────────
 
     /// Limite des données : `maxmemory` moins la part des budgets d'entrée et de sortie que
@@ -3079,6 +3092,7 @@ impl Core {
         }
         self.cfg.derive_min_clients();
         crate::exec::set_strict(bytes > 0);
+        crate::exec::slices::set_limits(bytes, self.cfg.output_budget, self.cfg.client_output_limit);
         radixox_lib::pages::set_cap(bytes);
         radixox_lib::pool::set_recycle_budget(bytes);
         let (floor, max) = radixox_lib::pool::recycle_credit_bounds();
@@ -3265,7 +3279,7 @@ impl Core {
         o.out_progress = now;
         if o.out_res > 0 && o.pending_out() == 0 && !o.send_in_flight() {
             self.out_reserved -= o.out_res;
-            o.out_res = 0;
+            (o.out_res, o.out_extra) = (0, 0);
         }
     }
 
@@ -4594,11 +4608,13 @@ impl Core {
         self.ops.push(Op::Send { slot });
     }
 
-    /// Envoie la tête de `segs` jusqu'à `limit` (position du flux) : `SEND` pour un seul
+    /// Envoie la tête de `segs` (au plus [`SEND_MAX_MAXMEM`] sous `maxmemory`) jusqu'à `limit` (position du flux) : `SEND` pour un seul
     /// morceau, `SENDMSG` au-delà (au plus `IOV_MAX` iovecs, la suite au CQE). Rien ne
     /// peut partir (réponse retenue en tête) : rien n'est soumis.
     fn send_segs(&mut self, slot: Slot, limit: u64) {
+        let strict = self.cfg.maxmemory > 0;
         let o = &mut self.outs[slot as usize];
+        let limit = if strict { limit.min(o.segs_at() + SEND_MAX_MAXMEM) } else { limit };
         let n = o.fill_iov(limit);
         if n == 0 {
             return;
@@ -4694,7 +4710,7 @@ impl Core {
         }
         o.mode = Mode::Free;
         self.out_reserved -= o.out_res;
-        o.out_res = 0;
+        (o.out_res, o.out_extra, o.out_wait) = (0, 0, false);
         o.out = Vec::new();
         o.holds.clear();
         o.sending = Vec::new();
@@ -4799,7 +4815,7 @@ impl Core {
             assert!(o.sending.is_empty() || o.seg_flight() == 0, "slot {s} : deux sends en vol");
             if let Some(q) = o.q.as_deref() {
                 assert!(q.flight <= q.len, "slot {s} : send de segments au-delà de la file");
-                assert_eq!(q.segs.iter().map(|g| g.bytes().len()).sum::<usize>() - q.head_off, q.len, "slot {s} : longueur de la file");
+                assert_eq!(q.segs.iter().map(|g| g.len()).sum::<usize>() - q.head_off, q.len, "slot {s} : longueur de la file");
             }
             if o.link {
                 assert!(!i.has_work() && !o.ready, "lien {s} : rien n'est exécuté");
@@ -4888,7 +4904,7 @@ fn journal_finish(
 /// Exécute une commande d'une connexion. Rend aussi la grande valeur de la réponse
 /// (`exec::BIG_REPLY`), à mettre en file par l'appelant (`ConnOut::push_tail`) après le
 /// journal, qui lit la réponse dans `out`.
-fn run_cmd(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) -> (After, Option<SharedByte>) {
+fn run_cmd(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) -> (After, Option<crate::exec::Tail>) {
     // Mode abonné : seules les commandes Pub/Sub, PING et QUIT passent.
     if o.subs != 0 && o.client.authed {
         match cmd {
@@ -4931,8 +4947,11 @@ pub(super) fn gc_debug_audit(art: &mut OxidArt, outs: &Slots<ConnOut>) {
     let mut held: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
     for o in outs.iter() {
         for seg in o.q.iter().flat_map(|q| q.segs.iter()) {
-            if let Seg::Shared(v) = seg {
-                *held.entry(v.as_slice().as_ptr() as usize).or_default() += 1;
+            let mut hold = |v: &SharedByte| *held.entry(v.as_slice().as_ptr() as usize).or_default() += 1;
+            match seg {
+                Seg::Shared(v) | Seg::Part(v, ..) => hold(v),
+                Seg::Slices(s) => s.held().for_each(hold),
+                _ => {}
             }
         }
     }

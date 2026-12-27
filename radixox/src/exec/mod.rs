@@ -112,8 +112,37 @@ pub fn big_reply() -> usize {
     BIG_REPLY_MIN.get()
 }
 
-/// Grande valeur laissée par la dernière commande, à envoyer après `out`.
-static BIG_TAIL: Mono<Cell<Option<SharedByte>>> = Mono::new(Cell::new(None));
+/// Fin de réponse à mettre en file après ce que la commande a écrit dans `out`.
+pub enum Tail {
+    /// `out` finit par l'en-tête `$len` de cette valeur ; `\r\n` à écrire après elle.
+    Value(SharedByte),
+    /// Pareil, pour `len` octets à partir de `from` (GETRANGE).
+    Part { val: SharedByte, from: usize, len: usize },
+    /// Réponse entière, en tranches : rien dans `out`.
+    Slices(Box<slices::Slices>),
+}
+
+impl Tail {
+    /// Valeur entière (le journal la relit : GETDEL, GETSET).
+    pub fn value(&self) -> Option<&SharedByte> {
+        match self {
+            Tail::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+#[inline(always)]
+fn tail_on() -> bool {
+    BIG_TAIL_ON.get()
+}
+
+fn put_tail(t: Tail) {
+    BIG_TAIL.set(Some(t));
+}
+
+/// Fin de réponse laissée par la dernière commande, à envoyer après `out`.
+static BIG_TAIL: Mono<Cell<Option<Tail>>> = Mono::new(Cell::new(None));
 /// Le dépôt n'est actif qu'autour des exécutions du cœur ([`with_big_tail`]) : les
 /// autres appelants (rejeu du journal, oracle des tests) veulent la réponse entière.
 static BIG_TAIL_ON: Mono<Cell<bool>> = Mono::new(Cell::new(false));
@@ -121,7 +150,7 @@ static BIG_TAIL_ON: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 /// `f` avec le dépôt des grandes valeurs actif ; rend aussi la valeur déposée, à envoyer
 /// après ce que `f` a écrit.
 #[inline(always)]
-pub fn with_big_tail<R>(f: impl FnOnce() -> R) -> (R, Option<SharedByte>) {
+pub fn with_big_tail<R>(f: impl FnOnce() -> R) -> (R, Option<Tail>) {
     BIG_TAIL_ON.set(true);
     let r = f();
     BIG_TAIL_ON.set(false);
@@ -136,7 +165,7 @@ fn encode_reply(out: &mut Vec<u8>, frame: Frame) {
             out.push(b'$');
             out.extend_from_slice(b.len().to_string().as_bytes());
             out.extend_from_slice(b"\r\n");
-            BIG_TAIL.set(Some(b));
+            put_tail(Tail::Value(b));
         }
         frame => radixox_lib::shared_frame::extend_encode(out, &frame),
     }
@@ -220,7 +249,7 @@ pub fn execute_into<'a>(
             let mut expired = Vec::new();
             {
                 let vals = art.mget_ref(&keys, &mut expired);
-                encode_mget(out, &vals);
+                mget_reply(out, &vals);
             }
             if !expired.is_empty() {
                 art.purge_expired(&keys, &expired);
@@ -250,6 +279,10 @@ pub fn execute_into<'a>(
         }
         Cmd::HGet { key, field } => {
             hash::hget_reply(art, key, field, out);
+            return Executed::Done;
+        }
+        Cmd::GetRange { key, start, end } => {
+            string::getrange_reply(art, key, start, end, out);
             return Executed::Done;
         }
         Cmd::HMGet { key, fields } => {
@@ -458,15 +491,17 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
         }
         Cmd::MGet(keys) => {
             use oxidart::krange::RangeVal;
-            radixox_lib::shared_frame::encode_array_len(out, keys.len());
+            let mut reply = slices::Reply::new(out, keys.len());
+            reply.array(keys.len());
             for (j, (k, &h)) in keys.iter().zip(hints).enumerate() {
                 prefetch_next(art, hints, j);
                 match art.str_hinted(k, h) {
-                    Some(RangeVal::Bytes(b)) => radixox_lib::shared_frame::encode_bulk(out, b.as_slice()),
-                    Some(RangeVal::Int(n)) => encode_int_bulk(out, n),
-                    None => out.extend_from_slice(b"$-1\r\n"),
+                    Some(RangeVal::Bytes(b)) => reply.value(b),
+                    Some(RangeVal::Int(n)) => reply.int(n),
+                    None => reply.raw(b"$-1\r\n"),
                 }
             }
+            reply.finish();
             return;
         }
         Cmd::ZRange { key, range, rev, limit, with_scores } => {
@@ -840,16 +875,31 @@ pub fn encode_scan(buf: &mut Vec<u8>, cursor: u64, page: &oxidart::krange::ScanP
     }
 }
 
-pub fn encode_mget(buf: &mut Vec<u8>, vals: &[Option<oxidart::krange::RangeVal<'_>>]) {
+fn mget_reply(out: &mut Vec<u8>, vals: &[Option<oxidart::krange::RangeVal<'_>>]) {
     use oxidart::krange::RangeVal;
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
-    encode_array_len(buf, vals.len());
+    let mut reply = slices::Reply::new(out, vals.len());
+    reply.array(vals.len());
     for v in vals {
         match *v {
-            Some(RangeVal::Bytes(b)) => encode_bulk(buf, b.as_slice()),
-            Some(RangeVal::Int(n)) => encode_int_bulk(buf, n),
-            None => buf.extend_from_slice(b"$-1\r\n"),
+            Some(RangeVal::Bytes(b)) => reply.value(b),
+            Some(RangeVal::Int(n)) => reply.int(n),
+            None => reply.raw(b"$-1\r\n"),
         }
+        if reply.over() {
+            break;
+        }
+    }
+    reply.finish();
+}
+
+/// Tampon de réponse à réserver avant d'exécuter `cmd` sous `maxmemory`
+/// ([`slices::buf_for`]) ; 0 : la réserve ordinaire de la connexion suffit.
+#[inline]
+pub fn reply_buf(cmd: &Cmd<'_>) -> usize {
+    match cmd {
+        Cmd::MGet(keys) => slices::buf_for(keys.len()),
+        Cmd::HMGet { fields, .. } => slices::buf_for(fields.len()),
+        _ => 0,
     }
 }
 

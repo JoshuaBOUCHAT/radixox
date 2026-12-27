@@ -9,6 +9,14 @@ use crate::{
     value::{RawVal, RedisType, Tag, ValUnion, hash_into_raw, valart},
 };
 
+/// Valeur d'un champ prêtée ([`HashRef::get_val`]).
+pub enum FieldVal<'a> {
+    /// Dans le bloc d'un petit Hash : à recopier.
+    Packed(&'a [u8]),
+    /// Dans valart : un clone la tient en place.
+    Shared(&'a SharedByte),
+}
+
 /// Hash vivant, en lecture : bloc compact ([`packed`]) ou arbre valart. Les champs et
 /// valeurs sont prêtés (`&[u8]`) : une réponse s'écrit directement depuis le Hash, sans
 /// `SharedByte` ; les méthodes `*_owned` en fabriquent quand il en faut un.
@@ -25,6 +33,16 @@ impl<'a> HashRef<'a> {
             // SAFETY: le bloc vit autant que l'emprunt de l'arbre qui a donné la vue.
             HashRef::Small(p, _) => unsafe { packed::get(p, field) },
             HashRef::Tree(root, _) => valart().hash_get(root, field).map(|v| v.as_slice()),
+        }
+    }
+
+    /// Comme [`get`](Self::get), en disant si la valeur peut être tenue par clone.
+    #[inline]
+    pub fn get_val(&self, field: &[u8]) -> Option<FieldVal<'a>> {
+        match *self {
+            // SAFETY: comme `get`.
+            HashRef::Small(p, _) => unsafe { packed::get(p, field) }.map(FieldVal::Packed),
+            HashRef::Tree(root, _) => valart().hash_get(root, field).map(FieldVal::Shared),
         }
     }
 

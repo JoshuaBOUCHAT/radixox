@@ -261,23 +261,43 @@ pub fn cmd_strlen(art: &mut OxidArt, key: &[u8]) -> Frame {
     }
 }
 
+/// GETRANGE : au-delà de `big_reply`, la tranche part de l'arbre sans copie.
+pub fn getrange_reply(art: &mut OxidArt, key: &[u8], start: i64, end: i64, out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::{encode_bulk, extend_encode};
+    let s = match art.get_str_exp(key) {
+        Err(_) => return extend_encode(out, &wrongtype()),
+        Ok(None) => return encode_bulk(out, b""),
+        Ok(Some((s, _))) => s,
+    };
+    let part = range_of(s.len(), start, end);
+    if part.len() >= super::big_reply() && super::tail_on() {
+        out.push(b'$');
+        radixox_lib::shared_frame::write_usize(out, part.len());
+        out.extend_from_slice(b"\r\n");
+        return super::put_tail(super::Tail::Part { from: part.start, len: part.len(), val: s });
+    }
+    encode_bulk(out, &s[part]);
+}
+
+/// Octets de GETRANGE `start` `end` (inclus, négatifs depuis la fin) dans `len` octets :
+/// bornes de Redis (getrangeCommand).
+fn range_of(len: usize, start: i64, end: i64) -> core::ops::Range<usize> {
+    let len = len as i64;
+    if (start < 0 && end < 0 && start > end) || len == 0 {
+        return 0..0;
+    }
+    let start = if start < 0 { len.saturating_add(start).max(0) } else { start };
+    let end = if end < 0 { len.saturating_add(end).max(0) } else { end.min(len - 1) };
+    if start > end { 0..0 } else { start as usize..end as usize + 1 }
+}
+
 pub fn cmd_getrange(art: &mut OxidArt, key: &[u8], start: i64, end: i64) -> Frame {
     let s = match art.get_str_exp(key) {
         Err(_) => return wrongtype(),
         Ok(None) => return Frame::BulkString(SharedByte::from_slice(b"")),
         Ok(Some((s, _))) => s,
     };
-    // bornes de Redis (getrangeCommand)
-    let len = s.len() as i64;
-    if (start < 0 && end < 0 && start > end) || len == 0 {
-        return Frame::BulkString(SharedByte::from_slice(b""));
-    }
-    let start = if start < 0 { (len + start).max(0) } else { start };
-    let end = if end < 0 { (len + end).max(0) } else { end.min(len - 1) };
-    if start > end {
-        return Frame::BulkString(SharedByte::from_slice(b""));
-    }
-    Frame::BulkString(SharedByte::from_slice(&s[start as usize..=end as usize]))
+    Frame::BulkString(SharedByte::from_slice(&s[range_of(s.len(), start, end)]))
 }
 
 pub fn cmd_setrange(art: &mut OxidArt, key: &[u8], off: i64, val: SharedByte) -> Frame {

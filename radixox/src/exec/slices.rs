@@ -7,8 +7,13 @@
 //! Qui recompose (le noyau par iovec, ou une recopie dans le tampon d'envoi) est le choix de
 //! l'envoi, tranche par tranche.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::mem::{MaybeUninit, size_of};
+
+use super::{BIG_REPLY_MAXMEM, Tail, put_tail, tail_on};
+use crate::mono::Mono;
 use radixox_lib::shared_byte::SharedByte;
 
 /// Valeur référencée à partir de cette taille, recopiée en dessous. Séparé du seuil d'envoi
@@ -135,6 +140,21 @@ impl Slices {
         self.pinned
     }
 
+    /// Octets pris dans le tampon.
+    pub fn own_bytes(&self) -> usize {
+        self.copied + self.refs * DESC
+    }
+
+    /// Capacité du tampon.
+    pub fn capacity(&self) -> usize {
+        self.buf.len() * DESC
+    }
+
+    /// Valeurs encore tenues (audit du GC).
+    pub fn held(&self) -> impl Iterator<Item = &SharedByte> {
+        (self.at / 2..self.refs).map(|i| &self.desc(i).val)
+    }
+
     /// Octets pas encore lus.
     pub fn len(&self) -> usize {
         self.left
@@ -213,6 +233,147 @@ impl Drop for Slices {
         self.release();
     }
 }
+
+/// Tampon d'une réponse au plus, même si `maxmemory` permet plus.
+const BUF_MAX: usize = 1 << 20;
+/// Et au moins : ce qui était dans `out` au passage en tranches (`BIG_REPLY_MAXMEM`), et
+/// autant pour la suite. La réserve ordinaire d'une connexion couvre cette taille.
+const BUF_MIN: usize = 2 * BIG_REPLY_MAXMEM;
+/// Le tampon d'une réponse ne prend pas plus de `1 / BUF_SHARE` du budget de sortie : la
+/// réserve ordinaire de la connexion tient à côté.
+const BUF_SHARE: usize = 2;
+/// Valeurs référencées par une réponse : au plus `maxmemory / REFS_SHARE`. Elles sont déjà au
+/// registre ; le plafond ne vise que le client lent, qui empêche de les rendre.
+const REFS_SHARE: u64 = 4;
+/// Place d'un élément recopié au plus (`$511\r\n`, la valeur, `\r\n`) ; un élément référencé
+/// en prend moins.
+const ITEM_MAX: usize = REF_MIN + 16;
+/// Éléments d'au plus [`ITEM_MAX`] octets qui tiennent toujours dans la réserve ordinaire.
+const SMALL_ITEMS: usize = BIG_REPLY_MAXMEM / ITEM_MAX - 1;
+
+static BUF: Mono<Cell<usize>> = Mono::new(Cell::new(BUF_MAX));
+static REFS: Mono<Cell<usize>> = Mono::new(Cell::new(usize::MAX));
+
+/// Plafonds d'une réponse, d'après la configuration.
+pub fn set_limits(maxmemory: u64, output_budget: usize, client_limit: usize) {
+    BUF.set((output_budget / BUF_SHARE).clamp(BUF_MIN, BUF_MAX));
+    let refs = if maxmemory == 0 { u64::MAX } else { maxmemory / REFS_SHARE };
+    REFS.set((refs.min(usize::MAX as u64) as usize).min(client_limit));
+}
+
+/// Tampon à réserver avant d'exécuter une commande de `items` éléments d'au plus
+/// [`ITEM_MAX`] octets recopiés chacun ; 0 : la réserve ordinaire de la connexion suffit.
+pub fn buf_for(items: usize) -> usize {
+    if items <= SMALL_ITEMS { 0 } else { items.saturating_mul(ITEM_MAX).saturating_add(BUF_MIN).min(BUF.get()) }
+}
+
+/// Réponse en construction. Sans `maxmemory` : tout va dans `out`. Avec : dans `out` jusqu'à
+/// [`BIG_REPLY_MAXMEM`] (le cas courant), puis en tranches ([`Slices`]).
+pub struct Reply<'a> {
+    out: &'a mut Vec<u8>,
+    start: usize,
+    bounded: bool,
+    /// Taille du tampon de tranches, s'il en faut un : ce que la commande a réservé.
+    cap: usize,
+    slices: Option<Box<Slices>>,
+}
+
+impl<'a> Reply<'a> {
+    /// `items` : celui donné à [`buf_for`] pour réserver.
+    pub fn new(out: &'a mut Vec<u8>, items: usize) -> Self {
+        let bounded = super::strict() && tail_on();
+        let cap = if bounded { buf_for(items).max(BUF_MIN) } else { 0 };
+        Self { start: out.len(), out, bounded, cap, slices: None }
+    }
+
+    /// Dans `out`, s'il reste de la place pour `n` octets ; sinon passe en tranches.
+    #[inline]
+    fn in_out(&mut self, n: usize) -> bool {
+        if !self.bounded {
+            return true;
+        }
+        if self.slices.is_none() {
+            if self.out.len() - self.start + n <= BIG_REPLY_MAXMEM {
+                return true;
+            }
+            self.spill();
+        }
+        false
+    }
+
+    #[cold]
+    fn spill(&mut self) {
+        let mut s = Box::new(Slices::new(self.cap));
+        s.push(&self.out[self.start..]);
+        self.out.truncate(self.start);
+        self.slices = Some(s);
+    }
+
+    fn slices(&mut self) -> &mut Slices {
+        self.slices.as_mut().expect("réponse en tranches")
+    }
+
+    pub fn array(&mut self, n: usize) {
+        if self.in_out(24) {
+            return radixox_lib::shared_frame::encode_array_len(self.out, n);
+        }
+        let mut h = Vec::with_capacity(24);
+        radixox_lib::shared_frame::encode_array_len(&mut h, n);
+        self.slices().push(&h);
+    }
+
+    pub fn raw(&mut self, b: &[u8]) {
+        if self.in_out(b.len()) {
+            return self.out.extend_from_slice(b);
+        }
+        self.slices().push(b);
+    }
+
+    /// Bulk string, recopiée quelle que soit sa taille.
+    pub fn bulk(&mut self, b: &[u8]) {
+        if self.in_out(b.len() + 24) {
+            return radixox_lib::shared_frame::encode_bulk(self.out, b);
+        }
+        self.slices().push_bulk(b);
+    }
+
+    /// Bulk string d'une valeur de la base : référencée si elle est grosse et que la réponse
+    /// est en tranches.
+    #[inline]
+    pub fn value(&mut self, v: &SharedByte) {
+        if self.in_out(v.len() + 24) {
+            return radixox_lib::shared_frame::encode_bulk(self.out, v);
+        }
+        self.slices().push_value(v);
+    }
+
+    pub fn int(&mut self, n: i64) {
+        if self.in_out(40) {
+            return super::encode_int_bulk(self.out, n);
+        }
+        let mut h = Vec::with_capacity(40);
+        super::encode_int_bulk(&mut h, n);
+        self.slices().push(&h);
+    }
+
+    /// Trop grosse : inutile de continuer, `finish` répondra l'erreur.
+    #[inline]
+    pub fn over(&self) -> bool {
+        self.slices.as_ref().is_some_and(|s| s.is_full() || s.pinned() > REFS.get())
+    }
+
+    pub fn finish(mut self) {
+        if self.over() {
+            return self.out.extend_from_slice(TOO_BIG);
+        }
+        if let Some(s) = self.slices.take() {
+            put_tail(Tail::Slices(s));
+        }
+    }
+}
+
+/// Réponse refusée.
+pub const TOO_BIG: &[u8] = b"-ERR reply too large under maxmemory, split the command into smaller ones\r\n";
 
 #[cfg(test)]
 mod tests {

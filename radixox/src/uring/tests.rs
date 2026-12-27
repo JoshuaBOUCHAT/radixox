@@ -55,6 +55,8 @@ struct Fake {
     /// Taille max d'un morceau reçu.
     max_chunk: usize,
     sends: Sends,
+    /// Envois faits (complétés ou partiels), toutes connexions.
+    sent_ops: usize,
     peers: HashMap<Slot, Peer>,
     /// Clients fermés par le serveur, avec ce qu'ils ont reçu.
     closed: Vec<(Slot, Vec<u8>)>,
@@ -107,6 +109,7 @@ impl Fake {
             k_off: 0,
             max_chunk: usize::MAX,
             sends: Sends::Full,
+            sent_ops: 0,
             peers: HashMap::new(),
             closed: Vec::new(),
             rejected: 0,
@@ -182,6 +185,7 @@ impl Fake {
                         Sends::Half => bytes.len().div_ceil(2),
                     };
                     peer.received.extend_from_slice(&bytes[..n]);
+                    self.sent_ops += 1;
                     self.completions.push(Completion::Send { slot, res: n as i32 });
                 }
                 Op::CancelRecv { slot } => {
@@ -3428,6 +3432,7 @@ mod journal_audit;
 /// Réplica en retard, promotion.
 #[path = "tests/failover.rs"]
 mod failover;
+mod replies;
 
 // ── Audit de la boucle (2026-12-24) ─────────────────────────────────────────
 

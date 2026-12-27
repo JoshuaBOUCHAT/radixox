@@ -11,7 +11,9 @@ use radixox_lib::sys::Instant;
 use radixox_lib::shared_byte::SharedByte;
 use radixox_lib::virtual_vec::VirtualVec;
 
+use crate::exec::Tail;
 use crate::exec::client::Client;
+use crate::exec::slices::Slices;
 
 use super::bufs::Bid;
 
@@ -292,6 +294,11 @@ pub struct ConnOut {
     /// Part du budget de sortie réservée sous `maxmemory` (`Core::out_unit`) : prise avant
     /// de tirer des commandes, rendue quand tout est envoyé (MEMORY_ARCH.md §10.6).
     pub out_res: u64,
+    /// Part de `out_res` prise pour une grosse réponse (`exec::reply_buf`) : une à la fois
+    /// par connexion.
+    pub out_extra: u64,
+    /// Parquée (`aof_wait`) en attendant de la place dans le budget de sortie.
+    pub out_wait: bool,
     /// Dernier progrès de la sortie tant que `out_res` est tenue (prise, envoi fini).
     pub out_progress: Instant,
 }
@@ -330,6 +337,8 @@ impl ConnOut {
             link: false,
             connecting: false,
             out_res: 0,
+            out_extra: 0,
+            out_wait: false,
             out_progress: Instant::now(),
         }
     }
@@ -357,7 +366,9 @@ impl ConnOut {
                 .iter()
                 .map(|s| match s {
                     Seg::Shared(v) => v.len() / v.rc().max(1) as usize,
-                    s => s.bytes().len(),
+                    // les valeurs référencées sont dans la base, déjà au registre
+                    Seg::Slices(s) => s.own_bytes(),
+                    s => s.len(),
                 })
                 .sum();
             all.saturating_sub(q.head_off)
@@ -402,7 +413,7 @@ impl ConnOut {
 
     /// Scelle `out` (s'il n'est pas vide) en segment, puis met `seg` en file après lui.
     pub fn push_seg(&mut self, seg: Seg) {
-        let n = seg.bytes().len();
+        let n = seg.len();
         if n == 0 {
             return;
         }
@@ -427,8 +438,13 @@ impl ConnOut {
 
     /// Grande valeur d'une réponse (`exec::BIG_REPLY`) : `out` finit par son en-tête
     /// `$len` ; la valeur part de l'arbre sans copie, son `\r\n` suit dans `out`.
-    pub fn push_tail(&mut self, v: SharedByte) {
-        self.push_seg(Seg::Shared(v));
+    /// Réponse en tranches : entière dans son segment.
+    pub fn push_tail(&mut self, t: Tail) {
+        self.push_seg(match t {
+            Tail::Value(v) => Seg::Shared(v),
+            Tail::Part { val, from, len } => Seg::Part(val, from, len),
+            Tail::Slices(s) => return self.push_seg(Seg::Slices(s)),
+        });
         self.out.extend_from_slice(b"\r\n");
     }
 
@@ -457,10 +473,15 @@ impl ConnOut {
         debug_assert!(self.sending.is_empty());
         let at = self.out_at;
         let Some(q) = self.q.as_deref_mut() else { return 0 };
+        // Un gros segment juste derrière la tête (en-tête `$len` d'une grosse valeur) : tout en
+        // un `sendmsg` plutôt qu'un envoi de quelques octets, puis la valeur au suivant.
+        if q.segs.get(1).is_some_and(Seg::by_iovec) {
+            return 0;
+        }
         let mut pos = at - q.len as u64;
         let mut n = 0;
         while let Some(seg) = q.segs.front() {
-            if pos >= limit {
+            if pos >= limit || matches!(seg, Seg::Slices(_)) {
                 break;
             }
             let len = seg.bytes().len() - q.head_off;
@@ -495,6 +516,11 @@ impl ConnOut {
         n
     }
 
+    /// Position dans le flux du premier octet de la file de segments.
+    pub fn segs_at(&self) -> u64 {
+        self.out_at - self.q.as_deref().map_or(0, |q| q.len as u64)
+    }
+
     /// Prépare le send de la tête de la file jusqu'à la position `limit` du flux (au plus
     /// [`IOV_MAX`] iovecs, en-tête `msghdr` compris) ; rend les octets couverts (0 : rien
     /// ne peut partir).
@@ -509,13 +535,25 @@ impl ConnOut {
             if q.iov.len() == IOV_MAX || pos >= limit {
                 break;
             }
-            let b = &seg.bytes()[off..];
+            let iov = &mut q.iov;
+            // `false` : plus de place, ou limite atteinte
+            let mut add = |b: &[u8]| {
+                if iov.len() == IOV_MAX || pos >= limit {
+                    return false;
+                }
+                let take = b.len().min((limit - pos).min(usize::MAX as u64) as usize);
+                iov.push(IoVec { base: b.as_ptr() as usize, len: take });
+                total += take;
+                pos += take as u64;
+                take == b.len()
+            };
+            let whole = match seg {
+                // tient sa propre position de lecture : `head_off` reste à 0
+                Seg::Slices(s) => s.pieces().all(&mut add),
+                seg => add(&seg.bytes()[off..]),
+            };
             off = 0;
-            let take = b.len().min((limit - pos).min(usize::MAX as u64) as usize);
-            q.iov.push(IoVec { base: b.as_ptr() as usize, len: take });
-            total += take;
-            pos += take as u64;
-            if take < b.len() {
+            if !whole {
                 break;
             }
         }
@@ -534,9 +572,13 @@ impl ConnOut {
         q.flight = 0;
         q.len -= n;
         while n > 0 {
-            let seg = q.segs.front().expect("segments envoyés au-delà de la file").bytes().len() - q.head_off;
+            let head = q.segs.front_mut().expect("segments envoyés au-delà de la file");
+            let seg = head.len() - q.head_off;
             if n < seg {
-                q.head_off += n;
+                match head {
+                    Seg::Slices(s) => s.advance(n),
+                    _ => q.head_off += n,
+                }
                 break;
             }
             n -= seg;
@@ -612,6 +654,10 @@ pub enum Seg {
     /// Valeur de l'arbre ou trame Pub/Sub, tenue par clone jusqu'à son envoi : le GC
     /// recopie ce qu'il trouve partagé (MEMORY_ARCH.md §8.4), ces octets ne bougent pas.
     Shared(SharedByte),
+    /// Partie d'une valeur (GETRANGE) : début, longueur.
+    Part(SharedByte, usize, usize),
+    /// Réponse en tranches (DURABILITY_DESIGN.md §17.7).
+    Slices(Box<Slices>),
     /// Grosse réponse d'un job (KEYS, LRANGE…) : tampon, début de la réponse dedans
     /// (MEMORY_ARCH.md §18.11).
     Big(radixox_lib::big_buf::BigBuf, usize),
@@ -622,7 +668,22 @@ impl Seg {
         match self {
             Seg::Owned(v) => v,
             Seg::Shared(v) => v.as_slice(),
+            Seg::Part(v, from, len) => &v.as_slice()[*from..from + len],
             Seg::Big(b, at) => &b.as_slice()[*at..],
+            Seg::Slices(_) => unreachable!("tranches : lues par `pieces`"),
         }
+    }
+
+    /// Octets du segment ; en tranches, ceux qui restent à envoyer.
+    pub fn len(&self) -> usize {
+        match self {
+            Seg::Slices(s) => s.len(),
+            s => s.bytes().len(),
+        }
+    }
+
+    /// Part par iovec, jamais recopié.
+    fn by_iovec(&self) -> bool {
+        matches!(self, Seg::Slices(_)) || self.len() >= COPY_MAX
     }
 }

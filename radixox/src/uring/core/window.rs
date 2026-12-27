@@ -168,11 +168,13 @@ struct Outcome {
     park_stops: Window<(Slot, u32)>,
     /// Un écrivain attend le GC (dans `aof_stops`) : réveil à armer.
     mem_wait: bool,
+    /// Une grosse réponse attend de la place dans le budget de sortie.
+    out_wait: bool,
 }
 
 impl Outcome {
     fn new() -> Self {
-        Self { afters: Fixed::new(), aof_stops: SmallVec::new(), park_stops: SmallVec::new(), mem_wait: false }
+        Self { afters: Fixed::new(), aof_stops: SmallVec::new(), park_stops: SmallVec::new(), mem_wait: false, out_wait: false }
     }
 
     fn parked(&self, slot: Slot) -> bool {
@@ -203,7 +205,7 @@ impl Core {
             let block_evict = self.block_evict_on();
             let credit = self.recycle_credit();
             let mut mem = self.oom_limit().map(|limit| MemBudget { limit, reusable: 0, credit, admitted: 0, save_draining, now: self.now, block_evict, want_evict: false, waits: (0, 0, 0) });
-            let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, .. } =
+            let Core { art, ins, outs, bufs, persist, journal, cfg, held, blocked, ready, dirty, oom_rejected, evicted_keys, out_reserved, .. } =
                 self;
             // Les frames ne bougent plus une fois découpées : l'AMAC garde des pointeurs
             // sur leurs champs (`Amac::field`).
@@ -229,6 +231,7 @@ impl Core {
                 dirty,
                 oom_rejected,
                 evicted_keys,
+                out_reserved,
                 mem,
             };
             exec.run(&mut frames, &gate, &mut outcome);
@@ -250,7 +253,11 @@ impl Core {
             radixox_lib::pool::gc_press();
             self.gc_trigger();
         }
-        if outcome.mem_wait {
+        if outcome.out_wait {
+            // compté : un client qui ne lit pas et tient la place est fermé
+            self.out_res_waits.set(self.out_res_waits.get() + 1);
+        }
+        if outcome.mem_wait || outcome.out_wait {
             self.arm_mem_wait();
         }
         self.commit_window(&mut plans, &mut outcome)
@@ -491,6 +498,8 @@ impl<'f> Amac<'f> {
             let mut fits = true;
             let hinted = o.client.authed
                 && o.subs == 0
+                // grosse réponse : place réservée d'abord (`exec_normal`)
+                && !(crate::exec::strict() && crate::exec::reply_buf(&it.cmd) > 0)
                 && (blocked.is_empty() || produced_key(&it.cmd).is_none_or(|k| !blocked.watched(k)))
                 && crate::exec::hint_keys(&it.cmd, |k| {
                     if n < B {
@@ -619,6 +628,8 @@ struct Exec<'a> {
     dirty: &'a mut Vec<Slot>,
     oom_rejected: &'a mut u64,
     evicted_keys: &'a mut u64,
+    /// Réserves de sortie des connexions (`Core::out_reserved`).
+    out_reserved: &'a mut u64,
     /// `None` : sans `maxmemory`.
     mem: Option<MemBudget>,
 }
@@ -715,7 +726,7 @@ impl Exec<'_> {
             return;
         }
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
-            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref(), raw, self.art.now);
+            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref().and_then(|t| t.value()), raw, self.art.now);
         }
         if let Some(v) = tail {
             o.push_tail(v);
@@ -759,6 +770,12 @@ impl Exec<'_> {
                 }
             }
         }
+        let extra = if crate::exec::strict() { crate::exec::reply_buf(&cmd) as u64 } else { 0 };
+        if extra > 0 && !self.reserve_reply(slot, extra) {
+            out.aof_stops.push((slot, at.start()));
+            out.out_wait = true;
+            return;
+        }
         let At { raw, end, .. } = at;
         #[cfg(radixox_gc_debug)]
         {
@@ -793,6 +810,12 @@ impl Exec<'_> {
         } else {
             run_cmd(cmd, self.art, o, gate.job_budget)
         };
+        // petite réponse finalement : la place revient tout de suite
+        if extra > 0 && !matches!(tail, Some(crate::exec::Tail::Slices(_))) {
+            *self.out_reserved -= extra;
+            o.out_res -= extra;
+            o.out_extra = 0;
+        }
         if range && park_deferred_range(o, slot, before, end, out) {
             return;
         }
@@ -803,7 +826,7 @@ impl Exec<'_> {
         let cont = matches!(after, After::Continue);
         out.afters.push((slot, after));
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
-            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref(), raw, self.art.now);
+            journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref().and_then(|t| t.value()), raw, self.art.now);
         }
         if let Some(v) = tail {
             o.push_tail(v);
@@ -875,6 +898,26 @@ impl Exec<'_> {
         // FLUSHDB : toutes les clés changent (le `dirty` de Redis).
         self.persist.note_writes(if matches!(cmd, Cmd::FlushDb) { self.art.len() as u64 } else { weight });
         true
+    }
+
+    /// Place d'une grosse réponse dans le budget de sortie, prise avant d'exécuter : rien
+    /// n'est construit tant qu'elle manque. Une à la fois par connexion. `false` : la commande
+    /// attend, sans garder sa réserve ordinaire si elle ne sert à rien (sinon des connexions
+    /// qui attendent toutes se bloqueraient les unes les autres).
+    fn reserve_reply(&mut self, slot: Slot, extra: u64) -> bool {
+        let o = &mut self.outs[slot as usize];
+        if o.out_extra == 0 && *self.out_reserved + extra <= self.cfg.output_budget as u64 {
+            *self.out_reserved += extra;
+            o.out_res += extra;
+            o.out_extra = extra;
+            return true;
+        }
+        o.out_wait = true;
+        if o.pending_out() == 0 && !o.send_in_flight() {
+            *self.out_reserved -= o.out_res;
+            (o.out_res, o.out_extra) = (0, 0);
+        }
+        false
     }
 
     /// Sous `maxmemory`, noms gardés par la connexion (abonnements, clés attendues, nom du

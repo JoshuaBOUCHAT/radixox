@@ -30,17 +30,23 @@ pub fn hget_reply(art: &mut OxidArt, key: &[u8], field: &[u8], out: &mut Vec<u8>
 }
 
 pub fn hmget_reply(art: &mut OxidArt, key: &[u8], fields: &[&[u8]], out: &mut Vec<u8>) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
+    use oxidart::hcommand::FieldVal;
     match art.hash_ref(key) {
         Err(_) => out.extend_from_slice(WRONGTYPE),
         Ok(h) => {
-            encode_array_len(out, fields.len());
+            let mut reply = super::slices::Reply::new(out, fields.len());
+            reply.array(fields.len());
             for f in fields {
-                match h.as_ref().and_then(|h| h.get(f)) {
-                    Some(v) => encode_bulk(out, v),
-                    None => out.extend_from_slice(b"$-1\r\n"),
+                match h.as_ref().and_then(|h| h.get_val(f)) {
+                    Some(FieldVal::Shared(v)) => reply.value(v),
+                    Some(FieldVal::Packed(v)) => reply.bulk(v),
+                    None => reply.raw(b"$-1\r\n"),
+                }
+                if reply.over() {
+                    break;
                 }
             }
+            reply.finish();
         }
     }
 }

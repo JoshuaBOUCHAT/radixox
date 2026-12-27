@@ -939,6 +939,106 @@ fn full_then(name: &str, policy: &str, count: usize, args: impl FnMut(usize) -> 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ── Grosses réponses (bugs 31 et 34, DURABILITY_DESIGN.md §17.7) ─────────────
+
+fn frame(args: &[&str]) -> Vec<u8> {
+    let mut v = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        v.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
+    }
+    v
+}
+
+/// `args`, puis `arg` répété `n` fois.
+fn repeat<'a>(args: &[&'a str], arg: &'a str, n: usize) -> Vec<&'a str> {
+    args.iter().copied().chain(std::iter::repeat_n(arg, n)).collect()
+}
+
+/// Lit une réponse suivie de celle de `PING` ; sa taille, 0 si elle est refusée.
+fn reply_size(s: &mut std::net::TcpStream) -> usize {
+    use std::io::Read;
+    let (mut buf, mut n, mut head, mut end) = (vec![0u8; 1 << 16], 0, Vec::new(), Vec::new());
+    while !end.ends_with(b"+PONG\r\n") {
+        let k = s.read(&mut buf).unwrap();
+        assert!(k > 0, "connexion fermée après {n} o");
+        if n == 0 {
+            head = buf[..k.min(80)].to_vec();
+        }
+        n += k;
+        end.extend_from_slice(&buf[..k]);
+        let cut = end.len().saturating_sub(7);
+        end.drain(..cut);
+    }
+    if head.starts_with(b"-") {
+        assert!(head.starts_with(b"-ERR reply too large"), "{}", String::from_utf8_lossy(&head));
+        return 0;
+    }
+    n - 7
+}
+
+/// Base chargée par `setup` sous `maxmemory 64mb`, puis `clients` connexions qui envoient
+/// `cmd` en même temps et lisent tout : jamais au-delà de la limite. Rend la taille de chaque
+/// réponse ; une réponse refusée compte 0.
+fn read_big(name: &str, setup: &[Vec<&str>], cmd: &[&str], clients: usize) -> Vec<usize> {
+    use std::io::Write;
+    let port = common::free_port();
+    let dir = test_dir(name);
+    // 16 Kio par défaut à 64 Mio : 3 Mio/s sur la boucle locale
+    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_SOCKET_SNDBUF_KB", "64")]);
+    let mut c = common::conn(port);
+    for args in setup {
+        let _: redis::Value = redis::cmd(args[0]).arg(&args[1..]).query(&mut c).unwrap();
+    }
+    let mut req = frame(cmd);
+    req.extend_from_slice(b"PING\r\n");
+    let mut conns: Vec<_> = (0..clients)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            s.write_all(&req).unwrap();
+            s
+        })
+        .collect();
+    // tous les clients en attente de lecture à la fois
+    std::thread::sleep(Duration::from_millis(100));
+    // en même temps : un client qui ne lit pas pendant que d'autres attendent est fermé
+    let sizes = std::thread::scope(|t| {
+        let readers: Vec<_> = conns.iter_mut().map(|s| t.spawn(|| reply_size(s))).collect();
+        readers.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    let m = info(&mut c);
+    assert_eq!(num(&m, "maxmemory_cap_violations"), 0, "dépassement de {} o", m["maxmemory_cap_over_max"]);
+    // celle d'INFO lui-même
+    assert_eq!(num(&m, "output_reserved"), num(&m, "output_reserve_unit"));
+    assert!(server.peak_anon() <= 64 * MB, "pic {} o pour 64 Mio", server.peak_anon());
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    sizes
+}
+
+/// Grosses valeurs répétées : refusées au-delà du quart de `maxmemory`, servies en dessous.
+#[test]
+fn mget_and_hmget_replies_stay_under_the_limit() {
+    let v = "x".repeat(15_000);
+    let mut hash = vec!["HSET", "h", "f", &v];
+    let fields: Vec<String> = (0..300).map(|i| format!("g{i}")).collect();
+    fields.iter().for_each(|f| hash.extend([f.as_str(), "v"]));
+    let setup = [vec!["SET", "k", &v], hash];
+    let served = "*1000\r\n".len() + 1000 * ("$15000\r\n\r\n".len() + v.len());
+    assert_eq!(read_big("mget", &setup, &repeat(&["MGET"], "k", 16_000), 1), [0]);
+    assert_eq!(read_big("mget_ok", &setup, &repeat(&["MGET"], "k", 1000), 12), [served; 12]);
+    assert_eq!(read_big("hmget", &setup, &repeat(&["HMGET", "h"], "f", 16_000), 1), [0]);
+    assert_eq!(read_big("hmget_ok", &setup, &repeat(&["HMGET", "h"], "f", 1000), 12), [served; 12]);
+}
+
+/// Chaque client avait sa copie de la tranche (112 Mio pour 64).
+#[test]
+fn getrange_replies_are_not_copied() {
+    let v = "x".repeat(8 << 20);
+    let sizes = read_big("getrange", &[vec!["SET", "k", &v]], &["GETRANGE", "k", "1", "-1"], 12);
+    assert_eq!(sizes, [v.len() - 1 + "$8388607\r\n\r\n".len(); 12]);
+}
+
 // `EXPIRE` sur des clés sans TTL et `RENAME` vers des noms plus longs prennent de la place :
 // ils passent par l'admission (bugs 32 et 33 : 74 et 202 Mio pour 64).
 
