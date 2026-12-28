@@ -419,6 +419,11 @@ pub trait ZEmit {
     fn score(&mut self, f: f64) {
         with_score_text(f, |t| self.member(t));
     }
+    /// Encore une entrée ? Demandé après chacune.
+    #[inline]
+    fn more(&self) -> bool {
+        true
+    }
 }
 
 impl<F: FnMut(&[u8])> ZEmit for F {

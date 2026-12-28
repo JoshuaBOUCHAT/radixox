@@ -41,6 +41,20 @@ impl Step {
     }
 }
 
+/// Sortie d'une lecture en flux.
+pub trait StreamOut {
+    /// Tampon où les octets sont recopiés.
+    fn buf(&mut self) -> &mut Vec<u8>;
+    /// Valeur de la base, en bulk string : recopiée si elle est petite, tenue par clone
+    /// sinon (déjà au registre, rien de plus à payer).
+    fn value(&mut self, v: &SharedByte);
+    /// Octets pas encore partis.
+    fn pending(&self) -> usize;
+}
+
+/// Page en octets d'une lecture de clés sous `maxmemory` : une tranche ne recopie guère plus.
+const KEYS_PAGE_BYTES: usize = 64 << 10;
+
 /// KEYS pattern : parcours par pages du sous-arbre du préfixe littéral du
 /// motif, reprise sur la dernière clé examinée (une clé reste une question
 /// valide même si l'arbre a changé entre deux tranches, comme SCAN).
@@ -107,7 +121,7 @@ impl KeysJob {
 
     /// Une tranche en flux : une page comptée, ou des clés écrites dans `out` jusqu'à
     /// `max` octets.
-    pub fn step_stream(&mut self, art: &mut OxidArt, out: &mut Vec<u8>, max: usize, budget: usize) -> Step {
+    pub fn step_stream(&mut self, art: &mut OxidArt, out: &mut impl StreamOut, max: usize, budget: usize) -> Step {
         use radixox_lib::shared_frame::encode_bulk;
         let st = self.stream.as_mut().expect("flux");
         let pat = self.pattern.as_slice();
@@ -120,7 +134,7 @@ impl KeysJob {
         let budget = budget.max(KEYS_BUDGET);
         if st.counting {
             let from = self.from.as_deref();
-            let page = art.scan_keys(prefix, from, budget, budget, usize::MAX, |key, _| exact || glob_match(pat, key));
+            let page = art.scan_keys(prefix, from, budget, budget, KEYS_PAGE_BYTES, |key, _| exact || glob_match(pat, key));
             st.total += page.len();
             self.from = page.next;
             if self.from.is_none() {
@@ -130,16 +144,16 @@ impl KeysJob {
         }
         if !st.started {
             st.started = true;
-            encode_array_len(out, st.total);
+            encode_array_len(out.buf(), st.total);
         }
         // pages examinées par tranche : un motif creux ne retient pas la boucle
         let mut pages = 0;
-        while !self.done && out.len() < max && self.count < st.total && pages < 8 {
+        while !self.done && out.pending() < max && self.count < st.total && pages < 8 {
             let from = self.from.as_deref();
             let n = STREAM_STEP.min(st.total - self.count);
-            let page = art.scan_keys(prefix, from, n, budget, usize::MAX, |key, _| exact || glob_match(pat, key));
+            let page = art.scan_keys(prefix, from, n, budget, max - out.pending(), |key, _| exact || glob_match(pat, key));
             for key in page.iter() {
-                encode_bulk(out, key);
+                encode_bulk(out.buf(), key);
                 self.count += 1;
             }
             self.from = page.next;
@@ -147,8 +161,8 @@ impl KeysJob {
             pages += 1;
         }
         if self.done {
-            while self.count < st.total && out.len() < max {
-                out.extend_from_slice(b"$-1\r\n");
+            while self.count < st.total && out.pending() < max {
+                out.buf().extend_from_slice(b"$-1\r\n");
                 self.count += 1;
             }
         }
@@ -178,7 +192,9 @@ impl KeysJob {
             GlobKind::Pattern => (glob_literal_prefix(pat), false),
         };
         let from = self.from.as_deref();
-        let page = art.scan_keys(prefix, from, budget, budget, usize::MAX, |key, _| exact || glob_match(pat, key));
+        // page coupée : la suite se fera en flux
+        let bytes = if super::strict() { KEYS_PAGE_BYTES } else { usize::MAX };
+        let page = art.scan_keys(prefix, from, budget, budget, bytes, |key, _| exact || glob_match(pat, key));
         for key in page.iter() {
             self.out.push_bulk(key);
         }
@@ -272,6 +288,37 @@ const STREAM_STEP: usize = 16;
 /// Sous `maxmemory`, au-delà de ce nombre d'éléments une lecture de collection part en flux.
 pub const STREAM_MIN: usize = 256;
 
+/// Éléments d'un flux, au plus le nombre annoncé.
+struct Emit<'a, S> {
+    out: &'a mut S,
+    count: &'a mut usize,
+    total: usize,
+    max: usize,
+}
+
+impl<S: StreamOut> Emit<'_, S> {
+    /// `false` : la sortie est pleine.
+    fn value(&mut self, v: &SharedByte) -> bool {
+        if *self.count < self.total {
+            self.out.value(v);
+            *self.count += 1;
+        }
+        self.out.pending() < self.max
+    }
+}
+
+impl<S: StreamOut> oxidart::zset::ZEmit for &mut Emit<'_, S> {
+    fn member(&mut self, m: &[u8]) {
+        if *self.count < self.total {
+            radixox_lib::shared_frame::encode_bulk(self.out.buf(), m);
+            *self.count += 1;
+        }
+    }
+    fn more(&self) -> bool {
+        self.out.pending() < self.max
+    }
+}
+
 impl RangeJob {
     /// HGETALL / HKEYS / HVALS en flux de `total` éléments.
     pub fn hash_stream(key: &[u8], keys: bool, vals: bool, total: usize) -> Self {
@@ -305,48 +352,44 @@ impl RangeJob {
         self.stream.is_some()
     }
 
-    /// Une tranche en flux, écrite dans `out` jusqu'à `max` octets ; `Done` : la réponse
-    /// est complète (en-tête, éléments, nil de complément).
-    pub fn step_stream(&mut self, art: &mut OxidArt, out: &mut Vec<u8>, max: usize) -> Step {
-        use radixox_lib::shared_frame::encode_bulk;
+    /// Une tranche en flux, écrite dans `out` jusqu'à `max` octets en attente ; `Done` : la
+    /// réponse est complète (en-tête, éléments, nil de complément).
+    pub fn step_stream(&mut self, art: &mut OxidArt, out: &mut impl StreamOut, max: usize) -> Step {
         let st = self.stream.as_mut().expect("flux");
         if !st.started {
             st.started = true;
-            encode_array_len(out, st.total);
+            encode_array_len(out.buf(), st.total);
         }
         let mut done = false;
-        while !done && out.len() < max && self.count < st.total {
+        while !done && out.pending() < max && self.count < st.total {
             let room = st.total - self.count;
-            let count = &mut self.count;
-            let mut emit = |b: &[u8]| {
-                if *count < st.total {
-                    encode_bulk(out, b);
-                    *count += 1;
-                }
-            };
+            let bytes = max - out.pending();
+            let mut emit = Emit { out: &mut *out, count: &mut self.count, total: st.total, max };
             match self.kind {
                 Kind::Range => {
                     let n = self.left.min(STREAM_STEP);
-                    let got = if self.zset {
-                        art.zrange_part(&self.key, self.next, n, self.rev, self.with_scores, &mut emit)
+                    let (got, more) = if self.zset {
+                        let got = art.zrange_part(&self.key, self.next, n, self.rev, self.with_scores, &mut emit);
+                        (got, got == n || got > 0 && out.pending() >= max)
                     } else {
-                        art.lrange_part(&self.key, self.next as u32, n as u32, &mut emit) as usize
+                        let (got, more) = art.lrange_part(&self.key, self.next as u32, n as u32, |v| emit.value(v));
+                        (got as usize, more)
                     };
                     self.left -= got;
                     self.next = if self.rev { self.next.wrapping_sub(got) } else { self.next + got };
-                    done = got < n || self.left == 0;
+                    done = !more || self.left == 0;
                 }
                 Kind::Hash { keys, vals } => {
                     let from = st.from.as_ref().map(|(k, m)| (*k, m.as_slice()));
                     let n = STREAM_STEP.min(room);
-                    match art.hscan_page(&self.key, from, n, n, usize::MAX, |_| true) {
+                    match art.hscan_page(&self.key, from, n, n, bytes, |_| true) {
                         Ok((page, last)) => {
                             for (f, v) in &page {
                                 if keys {
-                                    emit(f.as_slice());
+                                    emit.value(f);
                                 }
                                 if vals {
-                                    emit(v.as_slice());
+                                    emit.value(v);
                                 }
                             }
                             done = last.is_none();
@@ -358,10 +401,10 @@ impl RangeJob {
                 Kind::Set => {
                     let from = st.from.as_ref().map(|(k, m)| (*k, m.as_slice()));
                     let n = STREAM_STEP.min(room);
-                    match art.sscan_page(&self.key, from, n, n, usize::MAX, |_| true) {
+                    match art.sscan_page(&self.key, from, n, n, bytes, |_| true) {
                         Ok((page, last)) => {
                             for m in &page {
-                                emit(m.as_slice());
+                                emit.value(m);
                             }
                             done = last.is_none();
                             st.from = last;
@@ -373,8 +416,8 @@ impl RangeJob {
         }
         if done || self.count >= st.total {
             // la collection a rétréci : nil à la place de ce qui a disparu
-            while self.count < st.total && out.len() < max {
-                out.extend_from_slice(b"$-1\r\n");
+            while self.count < st.total && out.pending() < max {
+                out.buf().extend_from_slice(b"$-1\r\n");
                 self.count += 1;
             }
             if self.count >= st.total {
@@ -425,7 +468,11 @@ impl RangeJob {
         let got = if self.zset {
             art.zrange_part(&self.key, self.next, n, self.rev, self.with_scores, &mut emit)
         } else {
-            art.lrange_part(&self.key, self.next as u32, n as u32, &mut emit) as usize
+            art.lrange_part(&self.key, self.next as u32, n as u32, |v| {
+                emit(v);
+                true
+            })
+            .0 as usize
         };
         self.left -= got;
         if self.rev {

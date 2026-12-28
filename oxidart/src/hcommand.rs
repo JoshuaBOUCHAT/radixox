@@ -86,7 +86,7 @@ impl<'a> HashRef<'a> {
     }
 
     /// Comme [`for_each`](Self::for_each), en disant ce qui peut être tenu par clone.
-    fn for_each_val(&self, mut f: impl FnMut(FieldVal<'a>, FieldVal<'a>)) {
+    pub fn for_each_val(&self, mut f: impl FnMut(FieldVal<'a>, FieldVal<'a>)) {
         match *self {
             HashRef::Small(p, _) => {
                 unsafe { packed::iter(p) }.for_each(|(k, v)| f(FieldVal::Packed(k), FieldVal::Packed(v)))

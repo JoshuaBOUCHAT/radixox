@@ -113,7 +113,7 @@ L'instant exact du fsync n'a pas été visé : les paniques tombaient au hasard 
 |---|---|---|
 | Le dump est l'état à T0 et se recharge | **faux** (9 à 12, 25) | aucun écart trouvé, pas prouvé |
 | Aucun pointeur ou idx périmé | **faux** (1, 11) | arbre pas fini |
-| La RAM ne dépasse jamais maxmemory | **faux** (31 à 34) | plus de cas connu (31 à 34 faits le 2026-12-27) ; listes de travail de `Z*STORE` non bornées |
+| La RAM ne dépasse jamais maxmemory | **faux** (31 à 34) | plus de cas connu (31 à 34 faits le 2026-12-27) ; reste les noms de clé et membres de ZSet de plusieurs Mio (DURABILITY_DESIGN §17.7) |
 | Rejeu AOF et réplica = maître | **faux** (13 à 15) | tenu en test, sauf 22 |
 | `always` ne perd rien d'accusé | tenu sur disque sain | reste 21 |
 | AMAC = exécution une par une | **faux** (1, 15) | pas fini : une divergence à éclaircir |

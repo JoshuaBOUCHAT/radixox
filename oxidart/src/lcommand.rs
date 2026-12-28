@@ -167,20 +167,23 @@ impl OxidArt {
     }
 
     /// Morceau d'un LRANGE par tranches (non atomique) : au plus `n` éléments à partir du
-    /// rang `from`, passés à `emit`. Rend leur nombre ; moins que `n` : la clé a disparu,
-    /// changé de type, ou rétréci.
-    pub fn lrange_part(&mut self, key: &[u8], from: u32, n: u32, mut emit: impl FnMut(&[u8])) -> u32 {
-        let Ok(Some(idx)) = self.list_idx(key) else { return 0 };
+    /// rang `from`, passés à `emit` jusqu'à `false`. Rend leur nombre, et si la suite existe
+    /// peut-être encore (`false` : fin de la liste, clé disparue ou changée de type).
+    pub fn lrange_part(&mut self, key: &[u8], from: u32, n: u32, mut emit: impl FnMut(&SharedByte) -> bool) -> (u32, bool) {
+        let Ok(Some(idx)) = self.list_idx(key) else { return (0, false) };
         let mut c = list_ref(idx).locate(from);
         let mut k = 0;
         while let Some(at) = c
             && k < n
         {
-            emit(list::value(at));
+            let go = emit(list::value(at));
             k += 1;
             c = list::next(at);
+            if !go {
+                break;
+            }
         }
-        k
+        (k, c.is_some())
     }
 
     pub fn cmd_lindex(&mut self, key: &[u8], i: i64) -> Result<Option<SharedByte>, RedisType> {

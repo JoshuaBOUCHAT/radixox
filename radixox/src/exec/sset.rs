@@ -57,6 +57,11 @@ pub fn cmd_smembers(art: &mut OxidArt, key: &[u8]) -> Frame {
         return Frame::Null;
     }
     match art.cmd_smembers(key) {
+        // gros membres : en flux
+        Ok(members) if super::slices::bounded() && !super::slices::small(&members) => {
+            super::force_stream(super::jobs::RangeJob::set_stream(key, members.len()));
+            Frame::Null
+        }
         Ok(members) => Frame::Array(members.into_iter().map(Frame::BulkString).collect()),
         Err(redis_type) => Frame::Error(format!(
             "WRONGTYPE Operation against a key holding the wrong kind of value (expected set, got {})",

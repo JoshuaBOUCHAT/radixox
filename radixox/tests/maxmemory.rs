@@ -983,8 +983,7 @@ fn read_big(name: &str, setup: &[Vec<&str>], cmd: &[&str], clients: usize) -> Ve
     use std::io::Write;
     let port = common::free_port();
     let dir = test_dir(name);
-    // 16 Kio par défaut à 64 Mio : 3 Mio/s sur la boucle locale
-    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_SOCKET_SNDBUF_KB", "64")]);
+    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
     let mut c = common::conn(port);
     for args in setup {
         let _: redis::Value = redis::cmd(args[0]).arg(&args[1..]).query(&mut c).unwrap();
@@ -1031,6 +1030,36 @@ fn mget_and_hmget_replies_stay_under_the_limit() {
     assert_eq!(read_big("hmget_ok", &setup, &repeat(&["HMGET", "h"], "f", 1000), 12), [served; 12]);
 }
 
+/// Collections aux gros éléments, peu nombreux (réponse d'un bloc) ou nombreux (flux) :
+/// tenus par clone, pas recopiés pour chaque client.
+#[test]
+fn collections_of_big_elements_are_not_copied() {
+    const CLIENTS: usize = 12;
+    let (huge, mid) = ("h".repeat(3 << 20), "m".repeat(12 << 10));
+    let few = vec![vec!["RPUSH", "l", &huge], vec!["SADD", "s", &huge], vec!["HSET", "h", "f", &huge]];
+    let fields: Vec<String> = (0..400).map(|i| i.to_string()).collect();
+    let many: Vec<Vec<&str>> = fields
+        .iter()
+        .flat_map(|i| [vec!["RPUSH", "l", mid.as_str()], vec!["HSET", "h", i.as_str(), mid.as_str()]])
+        .collect();
+    std::thread::scope(|t| {
+        let few = &few;
+        let many = &many;
+        for (i, cmd) in [&["LRANGE", "l", "0", "-1"][..], &["SMEMBERS", "s"], &["HGETALL", "h"], &["HVALS", "h"]].into_iter().enumerate() {
+            t.spawn(move || {
+                let sizes = read_big(&format!("coll_few{i}"), few, cmd, CLIENTS);
+                assert!(sizes.iter().all(|&n| n > 3 << 20), "{cmd:?} : {sizes:?}");
+            });
+        }
+        for (i, cmd) in [&["LRANGE", "l", "0", "-1"][..], &["HGETALL", "h"]].into_iter().enumerate() {
+            t.spawn(move || {
+                let sizes = read_big(&format!("coll_many{i}"), many, cmd, CLIENTS);
+                assert!(sizes.iter().all(|&n| n > 400 * (12 << 10)), "{cmd:?} : {sizes:?}");
+            });
+        }
+    });
+}
+
 /// Chaque client avait sa copie de la tranche (112 Mio pour 64).
 #[test]
 fn getrange_replies_are_not_copied() {
@@ -1068,7 +1097,7 @@ fn large_replies_on_a_full_server_stay_under_the_limit() {
     const N: usize = 100_000;
     let port = common::free_port();
     let dir = test_dir("large_replies");
-    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb"), ("RADIXOX_SOCKET_SNDBUF_KB", "64")]);
+    let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
     let own = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     blast(port, 5 * N, |i| {
         let n = (i / 5).to_string();

@@ -1342,12 +1342,18 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 | `LPOP`, `RPOP`, `ZPOPMIN`, `ZPOPMAX` avec un nombre | taille vérifiée d'abord : refus sans rien retirer |
 | `SPOP` avec un nombre | trop gros : les membres déjà pris sont remis, refus |
 | `SCAN`, `HSCAN`, `SSCAN`, `ZSCAN` | page bornée aussi en octets (1/16 du tampon) : jamais refusées, plus d'appels |
-| `HGETALL`, `SMEMBERS`, `LRANGE`, `ZRANGE`, `KEYS` | déjà en flux |
+| `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`, `LRANGE`, `ZRANGE` | jamais refusées. Moins de 256 éléments : d'un bloc, atomique, en tranches ; en flux si les octets recopiés passent 32 Kio (depuis le 2026-12-28) |
+| les mêmes, au-delà de 256 éléments, et `KEYS` | en flux ; une valeur de 4 Kio ou plus part par clone, pas bornés en octets (depuis le 2026-12-28) |
+| `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE` | liste de travail couverte par le coût d'admission (`zsetop_store_cost`) : `-OOM` d'abord |
 
 - Un rejeu (AOF, réplica) n'est jamais borné : il doit tout exécuter.
 - Tests : `uring/tests/replies.rs` (comparées aux réponses sans limite), `tests/maxmemory.rs`
   (`*replies*` : reproductions de l'audit, base pleine).
-- Pas couvert : les listes de travail de `ZUNIONSTORE` et compagnie.
+- Sondé le 2026-12-28 sur une base pleine à 64 Mio, 12 clients, éléments de 3 Mio : 0 infraction
+  pour 28 commandes. Les collections en flux recopiaient l'élément pour chaque client (+21 Mio).
+- Pas couvert : un **nom de clé** ou un **membre de ZSet** de plusieurs Mio, rangé en morceaux dans
+  l'arbre, donc recopié : `KEYS`, `SCAN`, `ZRANGE` dépassent alors d'environ sa taille par client
+  (+21 à 30 Mio dans la même sonde). Il faudrait borner ces noms à l'écriture.
 - Constaté au passage, déjà là avant : écraser une valeur de 8 Mio à 64 Mio répond `-OOM`. Le débit de
   2 Mio/s des grosses réponses en boucle locale (`SO_SNDBUF` 16 Kio) est corrigé le 2026-12-28
   (`TCP_MAXSEG`, MEMORY_ARCH §10.6).

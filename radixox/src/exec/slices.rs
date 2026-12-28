@@ -328,6 +328,11 @@ impl Fits {
         self.refs += if len < REF_MIN { 0 } else { len };
     }
 
+    /// Tient dans le tampon ordinaire, sans rien réserver.
+    pub fn ok_unreserved(&self) -> bool {
+        self.own + 32 <= BUF_MIN && self.refs <= REFS.get()
+    }
+
     pub fn ok(&self) -> bool {
         self.own + 32 <= BUF.get() && self.refs <= REFS.get()
     }
@@ -453,11 +458,46 @@ impl<'a> Reply<'a> {
         if self.over() {
             return self.out.extend_from_slice(TOO_BIG);
         }
+        self.put();
+    }
+
+    /// [`finish`](Self::finish) sans refus : `false`, rien d'écrit, si la réponse ne tient pas.
+    pub fn finish_if_fits(mut self) -> bool {
+        let fits = !self.over();
+        if fits {
+            self.put();
+        }
+        fits
+    }
+
+    fn put(&mut self) {
         if let Some(mut s) = self.slices.take() {
             s.shrink();
             put_tail(Tail::Slices(s));
         }
     }
+}
+
+impl oxidart::zset::ZEmit for &mut Reply<'_> {
+    #[inline]
+    fn member(&mut self, m: &[u8]) {
+        self.bulk(m);
+    }
+    #[inline]
+    fn score(&mut self, f: f64) {
+        Reply::score(self, f);
+    }
+    #[inline]
+    fn more(&self) -> bool {
+        !self.over()
+    }
+}
+
+/// Ces éléments tiennent dans une réponse d'un bloc, sans réserve.
+pub fn small(items: &[SharedByte]) -> bool {
+    let mut f = Fits::default();
+    items.iter().for_each(|v| f.add(v.len()));
+    f.ok_unreserved()
 }
 
 /// Réponse refusée, si rien n'a été fait.

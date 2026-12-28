@@ -75,6 +75,12 @@ pub(crate) fn defer_stream(n: usize, job: impl FnOnce() -> jobs::RangeJob) -> bo
     true
 }
 
+/// Collection de peu d'éléments, mais trop gros pour une réponse d'un bloc ([`slices::Reply::fits`],
+/// [`slices::Fits`]) : en flux.
+pub(crate) fn force_stream(job: jobs::RangeJob) {
+    DEFERRED.set(Some(Box::new(job)));
+}
+
 /// Job laissé par la dernière commande exécutée (LRANGE, ZRANGE et variantes).
 pub fn take_deferred() -> Option<Box<jobs::RangeJob>> {
     DEFERRED.take()
@@ -169,6 +175,23 @@ fn encode_reply(out: &mut Vec<u8>, frame: Frame) {
         }
         frame => radixox_lib::shared_frame::extend_encode(out, &frame),
     }
+}
+
+/// Réponse d'une lecture de collection (LRANGE, SMEMBERS) : sous `maxmemory`, gros éléments
+/// tenus par clone ; déjà vérifiée, elle tient sans réserve ([`slices::small`]).
+fn array_reply(out: &mut Vec<u8>, frame: Frame) {
+    let Frame::Array(items) = &frame else { return encode_reply(out, frame) };
+    if !slices::bounded() {
+        return encode_reply(out, frame);
+    }
+    let mut reply = slices::Reply::new(out, 0);
+    reply.array(items.len());
+    for f in items {
+        if let Frame::BulkString(b) = f {
+            reply.value(b);
+        }
+    }
+    reply.finish();
 }
 
 // ── Exécution vers le tampon de sortie ──────────────────────────────────────
@@ -290,6 +313,14 @@ pub fn execute_into<'a>(
         }
         Cmd::HMGet { key, fields } => {
             hash::hmget_reply(art, key, &fields, out);
+            return Executed::Done;
+        }
+        Cmd::LRange { key, start, stop } => {
+            array_reply(out, list::cmd_lrange(art, key, start, stop));
+            return Executed::Done;
+        }
+        Cmd::SMembers(key) => {
+            array_reply(out, sset::cmd_smembers(art, key));
             return Executed::Done;
         }
         Cmd::HGetAll(key) => {
@@ -550,6 +581,14 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
         }
         Cmd::HMGet { key, fields } => {
             art.with_hint(key, h, |art| hash::hmget_reply(art, key, &fields, out));
+            return;
+        }
+        Cmd::LRange { key, start, stop } => {
+            array_reply(out, art.with_hint(key, h, |art| list::cmd_lrange(art, key, start, stop)));
+            return;
+        }
+        Cmd::SMembers(key) => {
+            array_reply(out, art.with_hint(key, h, |art| sset::cmd_smembers(art, key)));
             return;
         }
         Cmd::HGetAll(key) => {

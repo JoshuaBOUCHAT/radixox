@@ -687,3 +687,21 @@ impl Seg {
         matches!(self, Seg::Slices(_)) || self.len() >= COPY_MAX
     }
 }
+
+impl crate::exec::jobs::StreamOut for ConnOut {
+    fn buf(&mut self) -> &mut Vec<u8> {
+        &mut self.out
+    }
+
+    fn value(&mut self, v: &SharedByte) {
+        if v.len() < COPY_MAX {
+            return radixox_lib::shared_frame::encode_bulk(&mut self.out, v);
+        }
+        self.out.extend_from_slice(format!("${}\r\n", v.len()).as_bytes());
+        self.push_tail(Tail::Value(v.clone()));
+    }
+
+    fn pending(&self) -> usize {
+        self.pending_out()
+    }
+}

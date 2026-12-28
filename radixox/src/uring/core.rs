@@ -909,7 +909,7 @@ impl ConnJob {
         }
     }
 
-    fn step_stream(&mut self, art: &mut OxidArt, out: &mut Vec<u8>, max: usize, budget: usize) -> Step {
+    fn step_stream(&mut self, art: &mut OxidArt, out: &mut ConnOut, max: usize, budget: usize) -> Step {
         match self {
             ConnJob::Keys(k) => k.step_stream(art, out, max, budget),
             ConnJob::Range(r) => r.step_stream(art, out, max),
@@ -4406,7 +4406,7 @@ impl Core {
         self.reserve_out(slot);
         let first = !job.started();
         let start = self.outs[s].out_pos();
-        let step = job.step_stream(&mut self.art, &mut self.outs[s].out, cap, self.cfg.job_budget);
+        let step = job.step_stream(&mut self.art, &mut self.outs[s], cap, self.cfg.job_budget);
         if !job.started() {
             // passe de comptage de KEYS : rien d'écrit
             self.conn_jobs.push_back((slot, epoch, job));

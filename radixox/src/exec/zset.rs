@@ -75,7 +75,18 @@ pub fn zrange_reply(
         super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
         return;
     }
-    encode_array_len(out, (hi - lo) * if with_scores { 2 } else { 1 });
+    let n = (hi - lo) * if with_scores { 2 } else { 1 };
+    if super::slices::bounded() && hi > lo {
+        // d'un bloc si elle tient sans réserve, sinon en flux
+        let mut reply = super::slices::Reply::new(out, 0);
+        reply.array(n);
+        art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, &mut reply);
+        if !reply.finish_if_fits() {
+            super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
+        }
+        return;
+    }
+    encode_array_len(out, n);
     if hi > lo {
         art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, oxidart::zset::RespEmit(out));
     }

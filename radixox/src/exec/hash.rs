@@ -60,6 +60,23 @@ pub fn hgetall_reply(art: &mut OxidArt, key: &[u8], keys: bool, vals: bool, out:
             if super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, keys, vals, n)) {
                 return;
             }
+            if super::slices::bounded() {
+                // d'un bloc si elle tient sans réserve, sinon en flux
+                let mut reply = super::slices::Reply::new(out, 0);
+                reply.array(n);
+                h.for_each_val(|k, v| {
+                    if keys {
+                        reply.field(k);
+                    }
+                    if vals {
+                        reply.field(v);
+                    }
+                });
+                if !reply.finish_if_fits() {
+                    super::force_stream(super::jobs::RangeJob::hash_stream(key, keys, vals, n));
+                }
+                return;
+            }
             encode_array_len(out, n);
             h.for_each(|k, v| {
                 if keys {

@@ -395,8 +395,9 @@ impl OxidArt {
 
     /// Morceau d'une lecture de ZSet par tranches (non atomique) : au plus `n` entrées à
     /// partir du rang `from` (vers le haut, ou vers le bas avec `rev`), passées à `emit`
-    /// (membre, puis score). Rend le nombre d'entrées ; moins que `n` : la clé a disparu,
-    /// changé de type, ou rétréci.
+    /// (membre, puis score) tant qu'il en veut ([`ZEmit::more`](crate::zset::ZEmit::more)). Rend le nombre
+    /// d'entrées ; moins que `n` alors qu'il en voulait : la clé a disparu, changé de type,
+    /// ou rétréci.
     pub fn zrange_part(&mut self, key: &[u8], from: usize, n: usize, rev: bool, with_scores: bool, mut emit: impl crate::zset::ZEmit) -> usize {
         let Some(Ok(zset)) = self.get_ref(key).map(|v| v.as_zset()) else { return 0 };
         if from >= zset.len() {
@@ -410,11 +411,12 @@ impl OxidArt {
                 emit.score(decode_score(s));
             }
             k += 1;
+            emit.more()
         };
         if rev {
-            zset.iter_back_from_n(from, n).take(n).for_each(&mut push);
+            zset.iter_back_from_n(from, n).take(n).all(&mut push);
         } else {
-            zset.iter_from_n(from, n).take(n).for_each(&mut push);
+            zset.iter_from_n(from, n).take(n).all(&mut push);
         }
         k
     }

@@ -99,6 +99,13 @@ pub fn cmd_lrange(art: &mut OxidArt, key: &[u8], start: i64, stop: i64) -> Frame
         return Frame::Null;
     }
     match art.cmd_lrange(key, start, stop) {
+        // gros éléments : en flux
+        Ok(v) if super::slices::bounded() && !super::slices::small(&v) => {
+            if let Ok(Some((a, b))) = art.lrange_span(key, start, stop) {
+                super::defer(super::jobs::RangeJob::list(key, a, b));
+            }
+            Frame::Null
+        }
         Ok(v) => Frame::Array(v.into_iter().map(Frame::BulkString).collect()),
         Err(t) => wrongtype(t),
     }

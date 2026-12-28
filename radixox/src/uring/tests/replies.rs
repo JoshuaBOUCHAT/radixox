@@ -472,3 +472,59 @@ fn small_replies_do_not_starve_a_big_one() {
     }
     assert!(served > 0, "la grosse réponse attend encore : {} o réservés", f.core.out_reserved_for_test());
 }
+
+/// Collections aux éléments de toutes tailles, sous et au-delà du seuil de mise en flux :
+/// réponses entières et exactes, envois entiers ou coupés, et toute la place rendue.
+#[test]
+fn collections_with_big_elements_are_whole() {
+    for (n, sends) in [(12, Sends::Full), (12, Sends::Half), (200, Sends::Half), (700, Sends::Full), (700, Sends::Half)] {
+        let mut f = Fake::new(bounded());
+        f.sends = sends;
+        let c = f.connect();
+        let sizes = [3, 100, REF_MIN - 1, REF_MIN, 4095, 4096, 20_000];
+        let val = |i: usize| format!("{i:05}{}", "x".repeat(sizes[i % sizes.len()]));
+        // membres de ZSet recopiés : plus petits, mais plus que le tampon à eux tous
+        let zval = |i: usize| format!("{i:05}{}", "z".repeat(sizes[i % 4]));
+        for i in 0..n {
+            let (v, z, i) = (val(i), zval(i), i.to_string());
+            run(&mut f, c, &["RPUSH", "l", &v]);
+            run(&mut f, c, &["SADD", "s", &v]);
+            run(&mut f, c, &["HSET", "h", &i, &v]);
+            run(&mut f, c, &["ZADD", "z", &i, &z]);
+        }
+        let all = |f: &mut Fake, args: &[&str]| {
+            f.peers.get_mut(&c).unwrap().received.clear();
+            let mut sent = cmd(args);
+            sent.extend(cmd(&["ECHO", "fin"]));
+            f.send(c, &sent);
+            for _ in 0..20_000 {
+                advance(f, 2);
+                if f.peers[&c].received.ends_with(b"$3\r\nfin\r\n") {
+                    break;
+                }
+            }
+            let got = String::from_utf8(core::mem::take(&mut f.peers.get_mut(&c).unwrap().received)).unwrap();
+            let got = got.strip_suffix("$3\r\nfin\r\n").unwrap_or_else(|| panic!("{args:?} : réponse coupée"));
+            bulks(got)
+        };
+        let vals: Vec<String> = (0..n).map(val).collect();
+        assert!(all(&mut f, &["LRANGE", "l", "0", "-1"]) == vals, "LRANGE de {n}");
+        assert!(all(&mut f, &["LRANGE", "l", "3", "-3"]) == vals[3..n - 2], "LRANGE partiel de {n}");
+        let zvals: Vec<String> = (0..n).map(zval).collect();
+        assert!(all(&mut f, &["ZRANGE", "z", "0", "-1"]) == zvals, "ZRANGE de {n}");
+        let rev: Vec<String> = (0..n).rev().flat_map(|i| [zval(i), i.to_string()]).collect();
+        assert!(all(&mut f, &["ZREVRANGE", "z", "0", "-1", "WITHSCORES"]) == rev, "ZREVRANGE de {n}");
+        let mut got = all(&mut f, &["SMEMBERS", "s"]);
+        got.sort();
+        assert!(got == vals, "SMEMBERS de {n}");
+        let mut got = all(&mut f, &["HVALS", "h"]);
+        got.sort();
+        assert!(got == vals, "HVALS de {n}");
+        let got = all(&mut f, &["HGETALL", "h"]);
+        let mut pairs: Vec<(usize, &String)> = got.chunks(2).map(|p| (p[0].parse().unwrap(), &p[1])).collect();
+        pairs.sort();
+        assert!(pairs.len() == n && pairs.iter().enumerate().all(|(i, (k, v))| *k == i && **v == vals[i]), "HGETALL de {n}");
+        advance(&mut f, 50);
+        assert_eq!(f.core.out_reserved_for_test(), 0, "réserve de sortie pas rendue ({n})");
+    }
+}
