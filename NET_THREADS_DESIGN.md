@@ -553,10 +553,27 @@ Après, réécriture comprise, max en ms : 1,8–2,0 (threads), 2,3 (epoll), 2,6
 (io-wq). Sans réécriture : 1,7–3,6. Un jeu tournait : une partie du reste est l'attente du cœur
 (107 ms en 7 s pour le métier).
 
-**Ouvert** : `always` sur disque (le SSD variait de 0,9 à 16 ms par `fdatasync` pendant la mesure) ;
-`everysec` sur SSD saturé : pauses de centaines de ms, tous modes, à étudier ; compression à sortir
-par défaut du cœur épinglé du métier ; réplica : `fdatasync`, `rename` et `open` encore bloquants
-(`uring/core/repl.rs`).
+**Contre Valkey 9.2.1** (même charge en RAM, thread principal sur un cœur, fichiers et réécriture sur
+2 autres, réécriture lancée à la main, 2 ou 3 passages, un jeu tournait), ms :
+
+| | RadixOx, anneau + threads : p99 / p99.9 / max | Valkey : p99 / p99.9 / max |
+|---|---|---|
+| réécriture | 0,30–0,33 / 0,81–0,89 / 1,8–2,0 | 0,46 / 0,85–0,97 / 2,4–5,2 |
+| `everysec` | 0,26–0,29 / 0,72–0,98 / 1,8–2,1 | 0,43–0,44 / 0,82–0,90 / 1,9–2,1 |
+| sans AOF | 0,26–0,29 / 0,61–0,81 / 1,8 | 0,39 / 0,73–0,81 / 1,8–1,9 |
+
+Le max de ~2 ms existe sans AOF chez les deux : sans doute le plancher de la machine ce jour-là.
+
+**Reprise, dans l'ordre** :
+1. `everysec` sur SSD saturé : pauses de 0,4 à 2,4 s, io-wq comme threads (débit 80 → 41–63 K/s). Cause pas
+   cherchée ; suspects : les écrivains garés (`LOSS_MAX`, `aof_max_pending`). Mesurer Valkey pareil ;
+2. `always` : à départager sur un disque stable (un passage à 1 K/s avec les threads contre 14 avec
+   io-wq, SSD dégradé entre les deux : ne prouve rien, mais à vérifier) ;
+3. compression du dump hors du cœur épinglé du métier par défaut (~1 ms de p99 pendant une save) ;
+4. réplica : `fdatasync`, `rename`, `open` encore bloquants (`uring/core/repl.rs`) ;
+5. vrai conteneur Docker (seulement simulé par seccomp), noyaux < 6.12 jamais essayés ;
+6. threads de fichiers par défaut avec io_uring ? Après 1 et 2. Regrouper les écritures voisines
+   d'une save (`pwritev`) seulement si un NVMe le justifie.
 
 À refaire sur un vrai disque au repos avant de changer le défaut (le SSD était pris ce jour-là), avec
 `always` et une save pendant l'AOF.
