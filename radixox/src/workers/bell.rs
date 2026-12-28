@@ -18,6 +18,10 @@ const ASLEEP: u32 = 1;
 pub struct Bell(AtomicU32);
 
 impl Bell {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(AWAKE))
+    }
+
     /// Le thread dort et c'est à nous de le réveiller, par [`ring_sqe`](Self::ring_sqe) ou
     /// [`ring_now`](Self::ring_now). Vrai une seule fois par sommeil. À appeler après avoir
     /// publié ; s'il est réveillé, ne coûte qu'une barrière et une lecture.
@@ -32,7 +36,16 @@ impl Bell {
         Sqe::futex_wake(self.0.as_ptr(), 1).flags(flags::SKIP_SUCCESS)
     }
 
-    /// Réveil immédiat (un appel système, qui ne bloque pas).
+    /// Réveil sans condition, même si un autre était déjà dû ([`must_ring`](Self::must_ring)
+    /// l'a rendu, mais son SQE n'est jamais parti). Le mot d'abord : un dormeur qui n'a pas
+    /// encore armé son attente la voit alors refusée (`EAGAIN`) au lieu de rater le réveil.
+    pub fn ring_always(&self) {
+        fence(Ordering::SeqCst);
+        self.0.store(AWAKE, Ordering::Relaxed);
+        self.ring_now();
+    }
+
+    /// Réveil immédiat (un appel système, qui ne bloque pas), après [`must_ring`](Self::must_ring).
     pub fn ring_now(&self) {
         let _ = rustix::thread::futex::wake(&self.0, rustix::thread::futex::Flags::PRIVATE, 1);
     }

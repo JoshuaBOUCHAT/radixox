@@ -13,8 +13,11 @@
 //! - celles de [`crate::thread`] : ni panique, ni état du métier.
 
 pub mod bell;
+pub mod net;
 pub mod region;
 pub mod spsc;
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod net_tests;

@@ -11,7 +11,6 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-use core::sync::atomic::Ordering;
 use core::time::Duration;
 
 use oxidart::OxidArt;
@@ -24,7 +23,7 @@ use rustix::net::{RecvFlags, SendFlags, SocketAddrAny, sockopt};
 use crate::error::{Error, Result};
 use crate::exec::fs_task::StepRef;
 use crate::exec::{aof, autosave};
-use crate::ring::{self, BufRingEntry, Cqe, Ring, Sqe, Target, WaitArgs, flags as sqf};
+use crate::ring::{self, BufRing, Cqe, Ring, Sqe, Target, WaitArgs, flags as sqf, transient};
 use crate::tsc;
 use crate::uring::{Bid, Completion, Config, Core, Op, Slot};
 
@@ -67,60 +66,24 @@ fn ud(kind: u64, slot: Slot) -> u64 {
 
 // ── Anneau de tampons fournis (incrémental) ─────────────────────────────────
 
-/// Les entrées de l'anneau partagé avec le noyau ; les tampons eux-mêmes
-/// appartiennent au cœur (`BufPool`).
-struct BufRing {
-    base: *mut BufRingEntry,
-    mask: u16,
-    tail: u16,
-    layout: alloc::alloc::Layout,
+/// Anneau de notre io_uring, rempli des tampons du cœur (`BufPool`).
+fn home_buffers(ring: &Ring, core: &mut Core) -> Result<BufRing> {
+    let count = core.bufs_mut().count();
+    let mut br = BufRing::new(ring, count, BGID).map_err(buf_ring_refused)?;
+    for bid in 0..count {
+        provide(&mut br, core, bid);
+    }
+    br.publish();
+    Ok(br)
 }
 
-impl BufRing {
-    fn new(ring: &Ring, core: &mut Core) -> Result<Self> {
-        let count = core.bufs_mut().count();
-        let entries = (count as u32).next_power_of_two().max(1) as u16;
-        let layout = alloc::alloc::Layout::from_size_align(entries as usize * size_of::<BufRingEntry>(), 4096)
-            .expect("layout");
-        // SAFETY: taille non nulle ; mémoire libérée dans `Drop`, après l'anneau.
-        let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as *mut BufRingEntry;
-        assert!(!base.is_null(), "allocation de l'anneau de tampons");
-        // SAFETY: `base` vit aussi longtemps que l'anneau io_uring (champ du serveur).
-        unsafe { ring.register_buf_ring(base, entries, BGID, ring::PBUF_RING_INC) }
-            .map_err(|e| {
-                Error::new(Some(e.into()), format!("anneau de tampons incrémental refusé ({e}) : noyau 6.12 ou plus récent requis"))
-            })?;
-        let mut br = Self { base, mask: entries - 1, tail: 0, layout };
-        for bid in 0..count {
-            br.push(core, bid);
-        }
-        br.publish();
-        Ok(br)
-    }
-
-    /// Ajoute `bid` en queue (visible du noyau après `publish`).
-    fn push(&mut self, core: &mut Core, bid: Bid) {
-        let size = core.bufs_mut().size();
-        let addr = core.bufs_mut().ptr(bid) as u64;
-        // SAFETY: index masqué dans l'anneau alloué.
-        let e = unsafe { &mut *self.base.add((self.tail & self.mask) as usize) };
-        e.addr = addr;
-        e.len = size;
-        e.bid = bid;
-        self.tail = self.tail.wrapping_add(1);
-    }
-
-    fn publish(&self) {
-        // SAFETY: anneau enregistré, vivant aussi longtemps que `self`.
-        unsafe { ring::buf_ring_tail(self.base) }.store(self.tail, Ordering::Release);
-    }
+fn buf_ring_refused(e: Errno) -> Error {
+    Error::new(Some(e.into()), format!("anneau de tampons incrémental refusé ({e}) : noyau 6.12 ou plus récent requis"))
 }
 
-impl Drop for BufRing {
-    fn drop(&mut self) {
-        // SAFETY: allouée dans `new` avec ce layout.
-        unsafe { alloc::alloc::dealloc(self.base as *mut u8, self.layout) }
-    }
+fn provide(br: &mut BufRing, core: &mut Core, bid: Bid) {
+    let size = core.bufs_mut().size();
+    br.push(bid, core.bufs_mut().ptr(bid), size);
 }
 
 // ── Serveur ─────────────────────────────────────────────────────────────────
@@ -164,13 +127,6 @@ struct Server {
     stop: Option<bool>,
     /// Un `close` de slot a été écrit en SQ depuis le dernier [`Server::settle_closes`].
     close_queued: bool,
-}
-
-/// Échec passager d'`io_uring_enter` : signal, CQ débordée, ou mémoire du noyau qui manque
-/// un instant (`EAGAIN`). Rien n'est perdu, les SQE restent en file pour l'appel suivant ;
-/// s'arrêter là couperait tous les clients.
-fn transient(e: Errno) -> bool {
-    [Errno::TIME, Errno::INTR, Errno::BUSY, Errno::AGAIN].contains(&e)
 }
 
 /// Arrêt propre sur signal : la `signalfd` est lue par io_uring ; à réception,
@@ -403,7 +359,7 @@ impl Server {
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }
                 Op::ProvideBuf { bid } => {
-                    self.bufring.push(&mut self.core, bid);
+                    provide(&mut self.bufring, &mut self.core, bid);
                     provided = true;
                     continue;
                 }
@@ -1324,7 +1280,7 @@ pub fn main() -> Result<()> {
         core.set_aof(stream, writer);
     }
     replicate_from_env(&mut core)?;
-    let bufring = BufRing::new(&ring, &mut core)?;
+    let bufring = home_buffers(&ring, &mut core)?;
     let listener = listen(bind, port, rcvbuf, sndbuf, backlog).map_err(|e| e.ctx(&addr))?;
     rx_println!("RadixOx RESP Server (io_uring loop) listening on {addr}");
 

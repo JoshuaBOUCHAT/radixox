@@ -285,6 +285,56 @@ pub unsafe fn buf_ring_tail<'a>(base: *mut BufRingEntry) -> &'a AtomicU16 {
     unsafe { &*(&raw mut (*base).resv as *const AtomicU16) }
 }
 
+/// Anneau de tampons fournis, incrémental (`IOU_PBUF_RING_INC`). Un seul thread l'alimente,
+/// pas forcément celui de l'anneau io_uring : le noyau n'en lit que la queue. Les tampons
+/// appartiennent à l'appelant.
+pub struct BufRing {
+    base: *mut BufRingEntry,
+    mask: u16,
+    tail: u16,
+    layout: alloc::alloc::Layout,
+}
+
+impl BufRing {
+    /// Anneau de `count` tampons au moins, enregistré dans `ring` sous `bgid`. À garder plus
+    /// longtemps que `ring`.
+    pub fn new(ring: &Ring, count: u16, bgid: u16) -> Result<Self> {
+        let entries = (count as u32).next_power_of_two().max(1) as u16;
+        let layout = alloc::alloc::Layout::from_size_align(entries as usize * size_of::<BufRingEntry>(), 4096).map_err(|_| Errno::INVAL)?;
+        // SAFETY: taille non nulle ; rendue dans `Drop`.
+        let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as *mut BufRingEntry;
+        assert!(!base.is_null(), "allocation de l'anneau de tampons");
+        // l'échec de l'enregistrement rend la mémoire
+        let br = Self { base, mask: entries - 1, tail: 0, layout };
+        // SAFETY: `base` vit plus longtemps que l'anneau (contrat de l'appelant).
+        unsafe { ring.register_buf_ring(base, entries, bgid, PBUF_RING_INC)? };
+        Ok(br)
+    }
+
+    /// Ajoute le tampon `bid` en queue, visible du noyau après [`publish`](Self::publish).
+    pub fn push(&mut self, bid: u16, ptr: *mut u8, len: u32) {
+        // SAFETY: index masqué dans l'anneau alloué ; le noyau a rendu cette entrée (jamais
+        // plus de tampons que d'entrées).
+        let e = unsafe { &mut *self.base.add((self.tail & self.mask) as usize) };
+        e.addr = ptr as u64;
+        e.len = len;
+        e.bid = bid;
+        self.tail = self.tail.wrapping_add(1);
+    }
+
+    pub fn publish(&self) {
+        // SAFETY: anneau vivant aussi longtemps que `self`.
+        unsafe { buf_ring_tail(self.base) }.store(self.tail, Ordering::Release);
+    }
+}
+
+impl Drop for BufRing {
+    fn drop(&mut self) {
+        // SAFETY: allouée dans `new` avec ce layout.
+        unsafe { alloc::alloc::dealloc(self.base as *mut u8, self.layout) }
+    }
+}
+
 /// Arguments étendus d'`enter` (`EXT_ARG`) : délai maximal et attente groupée.
 pub struct WaitArgs {
     ts: Timespec,
@@ -336,6 +386,13 @@ impl Drop for Map {
         // SAFETY: plage à nous, plus aucune référence (l'anneau est détruit).
         let _ = unsafe { rustix::mm::munmap(self.ptr.as_ptr().cast(), self.len) };
     }
+}
+
+/// Échec passager d'`io_uring_enter` : signal, CQ débordée, ou mémoire du noyau qui manque
+/// un instant (`EAGAIN`). Rien n'est perdu, les SQE restent en file pour l'appel suivant ;
+/// s'arrêter là couperait tous les clients.
+pub fn transient(e: Errno) -> bool {
+    [Errno::TIME, Errno::INTR, Errno::BUSY, Errno::AGAIN].contains(&e)
 }
 
 /// Mise en place (`io_uring_setup`).
@@ -552,6 +609,12 @@ impl Ring {
     /// `DEFER_TASKRUN` + `TASKRUN_FLAG` : du travail attend notre prochain `enter`.
     pub fn taskrun(&self) -> bool {
         self.sq_flags() & IoringSqFlags::TASKRUN.bits() != 0
+    }
+
+    /// Un `enter` ferait quelque chose : SQE à prendre, travail différé, ou CQE gardées par le
+    /// noyau faute de place.
+    pub fn needs_enter(&self) -> bool {
+        !self.sq_is_empty() || self.sq_flags() & (IoringSqFlags::TASKRUN | IoringSqFlags::CQ_OVERFLOW).bits() != 0
     }
 
     /// Soumet ce qui est en SQ, sans attendre.
