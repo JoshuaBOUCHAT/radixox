@@ -1343,7 +1343,7 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 | `SPOP` avec un nombre | trop gros : les membres déjà pris sont remis, refus |
 | `SCAN`, `HSCAN`, `SSCAN`, `ZSCAN` | page bornée aussi en octets (1/16 du tampon) : jamais refusées, plus d'appels |
 | `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS`, `LRANGE`, `ZRANGE` | jamais refusées. Moins de 256 éléments : d'un bloc, atomique, en tranches ; en flux si les octets recopiés passent 32 Kio (depuis le 2026-12-28) |
-| les mêmes, au-delà de 256 éléments, et `KEYS` | en flux ; une valeur de 4 Kio ou plus part par clone, pas bornés en octets (depuis le 2026-12-28) |
+| les mêmes, au-delà de 256 éléments, et `KEYS` | en flux ; une valeur de 4 Kio ou plus part par clone, et chaque étape est bornée en octets (depuis le 2026-12-28) |
 | `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE` | liste de travail couverte par le coût d'admission (`zsetop_store_cost`) : `-OOM` d'abord |
 
 - Un rejeu (AOF, réplica) n'est jamais borné : il doit tout exécuter.
