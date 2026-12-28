@@ -3036,6 +3036,45 @@ fn big_value_is_sent_from_the_tree() {
     assert_eq!(f.take(c), format!("+PONG\r\n{one}$5\r\nafter\r\n$-1\r\n"));
 }
 
+/// Clients qui envoient beaucoup de requêtes d'un coup sans lire les réponses : arrêtés par leur
+/// plafond de sortie, ils rendent les tampons de réception, les autres sont servis.
+#[test]
+fn clients_that_do_not_read_leave_the_buffers_to_others() {
+    let mut f = Fake::new(Config { max_conn: 16, bufs: 4, out_backpressure: 64 << 10, ..Config::default() });
+    let ok = f.connect();
+    let val = "x".repeat(4 << 10);
+    f.send(ok, format!("SET k {val}\r\n").as_bytes());
+    f.settle();
+    assert_eq!(f.take(ok), "+OK\r\n");
+    let mut stuck = Vec::new();
+    let gets = 6000;
+    for _ in 0..8 {
+        let c = f.connect();
+        f.peers.get_mut(&c).unwrap().stalled = true;
+        f.send(c, &b"GET k\r\n".repeat(gets));
+        stuck.push(c);
+    }
+    f.settle();
+    f.send(ok, b"PING\r\n");
+    f.settle();
+    assert_eq!(f.take(ok), "+PONG\r\n");
+    // ils se remettent à lire : toutes leurs réponses, sans perte
+    for &c in &stuck {
+        let p = f.peers.get_mut(&c).unwrap();
+        p.stalled = false;
+        if std::mem::take(&mut p.send_pending) {
+            let bytes = pending_bytes(&f.core, c);
+            f.peers.get_mut(&c).unwrap().received.extend_from_slice(&bytes);
+            f.completions.push(Completion::Send { slot: c, res: bytes.len() as i32 });
+        }
+    }
+    f.settle();
+    let one = format!("${}\r\n{val}\r\n", val.len()).len();
+    for &c in &stuck {
+        assert_eq!(f.take(c).len(), gets * one);
+    }
+}
+
 /// Réplica en ligne qui ne lit plus : au-delà de `repl_online_lag` (+ le plus gros bloc)
 /// en attente, il est déconnecté (trois tampons de 2 Mio par défaut, MEMORY_ARCH.md §10.5).
 #[test]

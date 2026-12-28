@@ -2686,7 +2686,25 @@ impl Core {
             outs[s].ready = keep;
             keep
         });
+        if !self.starved.is_empty() {
+            self.release_stopped_bufs();
+        }
         more && !self.ready.is_empty()
+    }
+
+    /// Des connexions attendent un tampon de réception : celles qui ont du travail mais sont
+    /// arrêtées par leur sortie (plafond, budget global, réserve) rendent les leurs, leur
+    /// entrée passe dans `rx`. Sinon des clients qui envoient sans lire les retiendraient
+    /// tous, et plus personne ne serait lu (`push_span` ne le fait qu'au morceau suivant,
+    /// qui peut ne jamais venir).
+    #[cold]
+    fn release_stopped_bufs(&mut self) {
+        for k in 0..self.ready.len() {
+            let slot = self.ready[k];
+            if self.outs[slot as usize].stop_turn != self.turn && !self.ins[slot as usize].spans.is_empty() && !self.drawable(slot) {
+                self.spans_to_rx(slot);
+            }
+        }
     }
 
     /// Sortie en attente de la connexion (`out`, en vol, segments), pour les tests.
