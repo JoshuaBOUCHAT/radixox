@@ -184,10 +184,11 @@ pub struct Config {
 
 impl Config {
     /// Sortie au plus d'une connexion tirée sous `maxmemory` : `out` jusqu'au plafond plus
-    /// une réponse recopiée (au plus `big_reply`, au-delà elle part de l'arbre), et autant
-    /// en vol (MEMORY_ARCH.md §10.6).
+    /// une réponse recopiée (une valeur : au plus `big_reply`, au-delà elle part de l'arbre ;
+    /// plusieurs : au plus `BIG_REPLY_MAXMEM`, au-delà en tranches), et autant en vol
+    /// (MEMORY_ARCH.md §10.6).
     fn out_unit(&self) -> u64 {
-        2 * (self.out_backpressure + crate::exec::big_reply() + 512) as u64
+        2 * (self.out_backpressure + crate::exec::big_reply().max(crate::exec::BIG_REPLY_MAXMEM) + 512) as u64
     }
 
     /// Mémoire d'une save sous la limite `max`, gardée libre entre deux saves.
@@ -1126,6 +1127,7 @@ const SEND_MAX_MAXMEM: u64 = 256 << 10;
 impl Core {
     pub fn new(cfg: Config, art: OxidArt) -> Self {
         crate::exec::jobs::set_keys_limit(cfg.client_output_limit);
+        crate::exec::set_io_workers(cfg.io_workers > 0);
         crate::exec::set_strict(cfg.maxmemory > 0);
         crate::exec::slices::set_limits(cfg.maxmemory, cfg.output_budget, cfg.client_output_limit);
         radixox_lib::pages::set_cap(cfg.maxmemory);
@@ -4892,7 +4894,7 @@ pub(super) fn gc_debug_audit(art: &mut OxidArt, outs: &Slots<ConnOut>) {
         for seg in o.q.iter().flat_map(|q| q.segs.iter()) {
             let mut hold = |v: &SharedByte| *held.entry(v.as_slice().as_ptr() as usize).or_default() += 1;
             match seg {
-                Seg::Shared(v) | Seg::Part(v, ..) => hold(v),
+                Seg::Shared(v) | Seg::Value(v) | Seg::Part(v, ..) => hold(v),
                 Seg::Slices(s) => s.held().for_each(hold),
                 _ => {}
             }

@@ -62,7 +62,12 @@ pub const BIG_REPLY: usize = 1 << 20;
 /// coûte rien ; ce seuil borne la plus grosse réponse recopiée (réserve de sortie,
 /// MEMORY_ARCH.md §10.6).
 pub const BIG_REPLY_MAXMEM: usize = 16 << 10;
+/// Avec des workers d'I/O : c'est le worker qui paie l'envoi en plusieurs morceaux, plus cher
+/// au noyau qu'un `send` ; il ne reste au métier que la copie à éviter. Mesuré (RUNTIME_ARCH.md
+/// §6.6) : équilibre à 1 Kio pour le métier, gain net à 2 ; sans workers, vers 4.
+pub const BIG_REPLY_IO: usize = 1 << 10;
 static BIG_REPLY_MIN: Mono<Cell<usize>> = Mono::new(Cell::new(BIG_REPLY));
+static IO_WORKERS: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 
 static STRICT: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 
@@ -73,7 +78,21 @@ pub fn set_strict(on: bool) {
     if on {
         radixox_lib::pool::no_huge_pages();
     }
-    BIG_REPLY_MIN.set(if on { BIG_REPLY_MAXMEM } else { BIG_REPLY });
+    set_big_reply();
+}
+
+/// Les envois sont faits par des workers d'I/O : grandes valeurs dès [`BIG_REPLY_IO`].
+pub fn set_io_workers(on: bool) {
+    IO_WORKERS.set(on);
+    set_big_reply();
+}
+
+fn set_big_reply() {
+    BIG_REPLY_MIN.set(match (IO_WORKERS.get(), STRICT.get()) {
+        (true, _) => BIG_REPLY_IO,
+        (false, true) => BIG_REPLY_MAXMEM,
+        (false, false) => BIG_REPLY,
+    });
 }
 
 #[inline(always)]

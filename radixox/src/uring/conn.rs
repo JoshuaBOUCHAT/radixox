@@ -368,7 +368,7 @@ impl ConnOut {
                 .segs
                 .iter()
                 .map(|s| match s {
-                    Seg::Shared(v) => v.len() / v.rc().max(1) as usize,
+                    Seg::Shared(v) | Seg::Value(v) => v.len() / v.rc().max(1) as usize,
                     // les valeurs référencées sont dans la base, déjà au registre
                     Seg::Slices(s) => s.own_bytes(),
                     s => s.len(),
@@ -444,7 +444,7 @@ impl ConnOut {
     /// Réponse en tranches : entière dans son segment.
     pub fn push_tail(&mut self, t: Tail) {
         self.push_seg(match t {
-            Tail::Value(v) => Seg::Shared(v),
+            Tail::Value(v) => Seg::Value(v),
             Tail::Part { val, from, len } => Seg::Part(val, from, len),
             Tail::Slices(s) => return self.push_seg(Seg::Slices(s)),
             Tail::Big(b, at) => return self.push_seg(Seg::Big(b, at)),
@@ -467,7 +467,7 @@ impl ConnOut {
 
     /// Aplatit la tête de la file dans `sending` (vide : pas de send en vol), jusqu'à la
     /// position `limit` du flux et `max` octets : un `out` scellé en tête y passe sans
-    /// copie, les petits segments suivants (< [`COPY_MAX`]) y sont recopiés et relâchés
+    /// copie, les petites trames suivantes (< [`COPY_MAX`]) y sont recopiées et relâchés
     /// aussitôt. Rend les octets mis dans `sending` (0 : la tête est un gros segment).
     ///
     /// Le noyau copie un iovec de 128 o cinq fois plus cher qu'un tampon contigu
@@ -499,7 +499,7 @@ impl ConnOut {
                     self.out = old;
                 }
             } else {
-                if len >= COPY_MAX || n + take > max {
+                if seg.by_iovec() || len >= COPY_MAX || n + take > max {
                     break;
                 }
                 self.sending.extend_from_slice(&seg.bytes()[q.head_off..q.head_off + take]);
@@ -655,7 +655,9 @@ pub struct MsgHdr {
 pub enum Seg {
     /// Un `out` scellé (avant un segment partagé).
     Owned(Vec<u8>),
-    /// Valeur de l'arbre ou trame Pub/Sub, tenue par clone jusqu'à son envoi : le GC
+    /// Valeur d'une réponse, jamais recopiée : `exec::big_reply` l'a déjà décidé.
+    Value(SharedByte),
+    /// Trame Pub/Sub, tenue par clone jusqu'à son envoi : le GC
     /// recopie ce qu'il trouve partagé (MEMORY_ARCH.md §8.4), ces octets ne bougent pas.
     Shared(SharedByte),
     /// Partie d'une valeur (GETRANGE) : début, longueur.
@@ -671,7 +673,7 @@ impl Seg {
     pub fn bytes(&self) -> &[u8] {
         match self {
             Seg::Owned(v) => v,
-            Seg::Shared(v) => v.as_slice(),
+            Seg::Shared(v) | Seg::Value(v) => v.as_slice(),
             Seg::Part(v, from, len) => &v.as_slice()[*from..from + len],
             Seg::Big(b, at) => &b.as_slice()[*at..],
             Seg::Slices(_) => unreachable!("tranches : lues par `pieces`"),
@@ -688,6 +690,6 @@ impl Seg {
 
     /// Part par iovec, jamais recopié.
     fn by_iovec(&self) -> bool {
-        matches!(self, Seg::Slices(_)) || self.len() >= COPY_MAX
+        matches!(self, Seg::Slices(_) | Seg::Value(_) | Seg::Part(..)) || self.len() >= COPY_MAX
     }
 }

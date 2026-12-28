@@ -1406,6 +1406,14 @@ en pipeline 64, où un seul suffit : c'est le métier qui sature. io-wq reste de
 le p99 sans pipeline montait à 0,4–0,55 ms avec workers contre 0,28 sans : plus de threads, plus
 sensible aux autres programmes.
 
+**Envoi sans copie dès 1 Kio** (`exec::BIG_REPLY_IO`, 2026-12-28, réponses à une seule valeur ; sans
+workers : 1 Mio, 16 Kio sous `maxmemory`). Un `sendmsg` en morceaux coûte plus au noyau qu'un `send`,
+mais c'est le worker qui le paie. CPU du métier par `GET`, copie → pointeur, 2 workers, pipeline 16 :
+512 o 0,34 → 0,34 µs ; 1 Kio 0,39 → 0,40 ; 2 Kio 0,51 → 0,40 ; 4 Kio 0,85 → 0,50 ; 16 Kio
+2,90 → 1,90. Débit : −3 à −7 % vers 1–2 Kio (les workers limitent), +14 % à 16 Kio. Sans workers
+l'équilibre est vers 4 Kio. RSS avec 40 clients qui ne lisent pas (valeurs de 1 100 o) : 123 Mio au lieu de 294,
+261 après 5 s d'écrasements (les anciennes valeurs restent tenues par les envois).
+
 Pas fait : migration d'une connexion entre workers, attente groupée des workers, parse chez eux.
 
 ## 7. Connexions parquées

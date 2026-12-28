@@ -3075,6 +3075,35 @@ fn clients_that_do_not_read_leave_the_buffers_to_others() {
     }
 }
 
+/// Avec des workers d'I/O, une valeur part de l'arbre dès `BIG_REPLY_IO`, même derrière
+/// d'autres réponses ; juste en dessous, elle est copiée. Envois partiels compris.
+#[test]
+fn io_workers_send_kib_values_from_the_tree() {
+    let min = crate::exec::BIG_REPLY_IO;
+    for (len, copied) in [(min - 1, true), (min, false)] {
+        let mut f = Fake::new(Config { max_conn: 8, bufs: super::min_bufs(1), io_workers: 1, ..Config::default() });
+        f.sends = Sends::Half;
+        let c = f.connect();
+        let val = "x".repeat(len);
+        f.send(c, format!("SET k {val}\r\nHSET h f {val}\r\n").as_bytes());
+        f.settle();
+        f.take(c);
+        f.peers.get_mut(&c).unwrap().stalled = true;
+        f.send(c, b"PING\r\nGET k\r\nHGET h f\r\nGETRANGE k 0 -1\r\nDEL k\r\n");
+        f.settle();
+        assert_eq!(f.core.copied_out_of(c) > min, copied, "{len} o : {} copiés", f.core.copied_out_of(c));
+        let p = f.peers.get_mut(&c).unwrap();
+        p.stalled = false;
+        assert!(std::mem::take(&mut p.send_pending));
+        let bytes = pending_bytes(&f.core, c);
+        f.peers.get_mut(&c).unwrap().received.extend_from_slice(&bytes);
+        f.completions.push(Completion::Send { slot: c, res: bytes.len() as i32 });
+        f.settle();
+        let one = format!("${len}\r\n{val}\r\n");
+        assert_eq!(f.take(c), format!("+PONG\r\n{one}{one}{one}:1\r\n"));
+    }
+}
+
 /// Réplica en ligne qui ne lit plus : au-delà de `repl_online_lag` (+ le plus gros bloc)
 /// en attente, il est déconnecté (trois tampons de 2 Mio par défaut, MEMORY_ARCH.md §10.5).
 #[test]

@@ -46,11 +46,13 @@ fn output_budget_pauses_without_closing() {
     let PORT = common::free_port();
     common::start_server_env(PORT, &[("RADIXOX_OUTPUT_BUDGET_MB", "1")]);
     let mut c = common::conn(PORT);
-    let val = vec![b'v'; 512 << 10];
+    // sous le seuil d'envoi sans copie, workers d'I/O compris (1 Kio) : une valeur envoyée
+    // depuis l'arbre est partagée entre les réponses et ne remplit pas le budget
+    let val = vec![b'v'; 1000];
     let _: () = redis::cmd("SET").arg("v").arg(&val).query(&mut c).unwrap();
 
-    // 20 GET pipelinés, rien de lu : ~10 Mo de réponses voulues pour 1 Mo de budget
-    let n = 20;
+    // GET pipelinés, rien de lu : ~10 Mio de réponses voulues pour 1 Mio de budget
+    let n = 10_000;
     let mut raw = TcpStream::connect(("127.0.0.1", PORT)).unwrap();
     raw.write_all(&b"*2\r\n$3\r\nGET\r\n$1\r\nv\r\n".repeat(n)).unwrap();
     let mut exceeded = 0;
