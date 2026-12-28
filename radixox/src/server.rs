@@ -83,8 +83,7 @@ const IO_THREADS_MAX: u8 = 16;
 /// Worker qui accepte les connexions ; le métier choisit ensuite celui qui les sert.
 const ACCEPT_WORKER: usize = 0;
 
-/// Le socket d'écoute et les sockets clients sont aux workers ; tout le reste (fichiers, liens
-/// de réplication sortants, signaux) reste dans notre anneau.
+/// Tous les sockets sont aux workers ; le reste (fichiers, signaux) est dans notre anneau.
 struct Net {
     pool: Pool,
     /// Anneau de chaque slot : 0 le nôtre, `w + 1` celui du worker `w`. Une copie de
@@ -113,7 +112,7 @@ impl Net {
             return Ok(None);
         }
         let slot = match op {
-            Op::Install { slot, .. } | Op::Connect { slot, .. } => {
+            Op::Install { slot, .. } => {
                 self.io[slot as usize] = core.io_group(slot);
                 slot
             }
@@ -143,6 +142,14 @@ impl Net {
         };
         self.pool.order(w as usize, order)?;
         Ok(None)
+    }
+
+    /// Connexion sortante, confiée à l'anneau `io` ([`Core::io_group`], jamais le nôtre).
+    fn connect(&mut self, io: u8, order: Order) -> Result<()> {
+        if let Order::Connect { slot, .. } = order {
+            self.io[slot as usize] = io;
+        }
+        Ok(self.pool.order(io as usize - 1, order)?)
     }
 }
 
@@ -485,17 +492,22 @@ impl Server {
                             continue;
                         }
                     };
+                    let (ptr, len) = (sa.as_ptr().cast::<u8>(), sa.addr_len());
+                    self.connects.insert(slot, sa);
+                    if let Some(net) = &mut self.net {
+                        net.connect(self.core.io_group(slot), Order::Connect { slot, fd, addr: ptr, len })?;
+                        continue;
+                    }
                     net::tune_socket(fd);
                     self.settle_closes()?;
                     let res = self.ring.register_files_update(slot, &[fd]);
                     close(fd);
                     if let Err(e) = res {
+                        self.connects.remove(&slot);
                         self.core.complete(Completion::Connect { slot, res: -e.raw_os_error() });
                         continue;
                     }
-                    let sqe = Sqe::connect(Target::Fixed(slot), sa.as_ptr().cast(), sa.addr_len()).user_data(ud(K_CONNECT, slot));
-                    self.connects.insert(slot, sa);
-                    sqe
+                    Sqe::connect(Target::Fixed(slot), ptr, len).user_data(ud(K_CONNECT, slot))
                 }
                 // Suites de fichiers (DURABILITY_DESIGN.md §8.6) : toujours sur un
                 // worker io-wq (`IOSQE_ASYNC`), jamais dans notre `enter`.
@@ -682,7 +694,13 @@ impl Server {
         }
         self.cqes = cqes;
         if let Some(net) = &mut self.net {
-            any += net.pool.poll(|c| self.core.complete(c)).map_err(|e| Error::new(Some(e.into()), format!("worker d'I/O arrêté : {e}")))?;
+            let complete = |c| {
+                if let Completion::Connect { slot, .. } = c {
+                    self.connects.remove(&slot);
+                }
+                self.core.complete(c)
+            };
+            any += net.pool.poll(complete).map_err(|e| Error::new(Some(e.into()), format!("worker d'I/O arrêté : {e}")))?;
         }
         Ok(any)
     }
@@ -1390,7 +1408,10 @@ pub fn main() -> Result<()> {
         cfg.max_conn = n.max(cfg.reserved + 1);
     }
     cfg.max_conn = raise_nofile(cfg.max_conn);
-    ring.register_files_sparse(cfg.max_conn)?;
+    // Avec des workers, aucun socket dans cet anneau : ni table, ni tampons.
+    if io_workers == 0 {
+        ring.register_files_sparse(cfg.max_conn)?;
+    }
     let no_iowait = ring.feature_no_iowait();
     let (send_async, recv_async, file_async) = setup_iowq(&ring)?;
     // Avec des workers, notre anneau ne voit plus passer que leurs réveils : rien à grouper.
@@ -1445,7 +1466,7 @@ pub fn main() -> Result<()> {
         core.set_aof(stream, writer);
     }
     replicate_from_env(&mut core)?;
-    let bufring = new_buf_ring(&ring, core.bufs_mut().count())?;
+    let bufring = new_buf_ring(&ring, if net.is_some() { 0 } else { core.bufs_mut().count() })?;
     let listener = listen(bind, port, rcvbuf, sndbuf, backlog).map_err(|e| e.ctx(&addr))?;
     rx_println!("RadixOx RESP Server (io_uring loop) listening on {addr}");
 

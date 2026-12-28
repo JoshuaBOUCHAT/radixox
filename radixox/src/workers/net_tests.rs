@@ -395,6 +395,40 @@ fn a_starved_reception_waits_cancels_and_resumes() {
     }
 }
 
+/// Connexion sortante : établie puis reçue, ou refusée ; le slot ressert.
+#[test]
+fn connects_out() {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, addr::SocketAddrArg, socket_with};
+    let mut rig = Rig::new(1, ROOMY);
+    let live = rig.listener.local_addr().unwrap();
+    // port libéré tout de suite : personne n'écoute
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for _ in 0..20 {
+        for (addr, up) in [(live, true), (dead, false)] {
+            let fd = socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None).unwrap().into_raw_fd();
+            let addr = addr.as_any();
+            rig.pool.order(0, Order::Connect { slot: 5, fd, addr: addr.as_ptr().cast(), len: addr.addr_len() }).unwrap();
+            match rig.next() {
+                Completion::Connect { slot: 5, res } => assert_eq!(res, if up { 0 } else { -Errno::CONNREFUSED.raw_os_error() }),
+                c => panic!("{c:?}"),
+            }
+            if up {
+                rig.pool.order(0, Order::Recv { slot: 5 }).unwrap();
+                let mut far = rig.listener.accept().unwrap().0;
+                far.write_all(b"ping").unwrap();
+                drop(far);
+                rig.conns[5] = Some(Conn { recv_armed: true, ..Conn::default() });
+                match rig.next() {
+                    Completion::Recv { slot: 5, res: 4, bid: Some(bid), buf_more, more: true } => assert_eq!(rig.take(bid, 4, buf_more), b"ping"),
+                    c => panic!("{c:?}"),
+                }
+                assert!(matches!(rig.next(), Completion::Recv { slot: 5, more: false, .. }));
+            }
+            rig.pool.order(0, Order::Close { slot: 5 }).unwrap();
+        }
+    }
+}
+
 /// Le worker accepte : une à une, puis en continu jusqu'à l'annulation.
 #[test]
 fn accepts_one_then_many() {

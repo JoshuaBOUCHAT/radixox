@@ -453,7 +453,9 @@ impl Core {
         // La réserve de slots sert aussi : un lien n'attend pas les clients.
         let Some(slot) = self.take_slot() else { return self.link_failed(i, "plus de slot libre".into()) };
         self.open_slot(slot);
+        let io = self.pick_link_io();
         let o = &mut self.outs[slot as usize];
+        o.io = io;
         o.link = true;
         o.connecting = true;
         o.refs = 1;
@@ -578,6 +580,7 @@ impl Core {
             }
             e if e == -super::ENOBUFS => {
                 if self.outs[s].mode == Mode::Normal {
+                    debug_assert_eq!(self.outs[s].io, 0);
                     if self.bufs.any_available(0) {
                         self.arm_recv(slot);
                     } else {

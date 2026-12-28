@@ -12,16 +12,13 @@ use crate::prelude::*;
 /// Identifiant d'un tampon dans l'anneau.
 pub type Bid = u16;
 
-/// Avec des workers d'I/O, tampons de l'anneau du métier : seuls les liens de réplication
-/// sortants y reçoivent (des accusés).
-const HOME_BUFS: Bid = 4;
 /// Tampons d'un worker au moins : un seul retenu par une frame incomplète arrêterait les
 /// autres connexions.
 const IO_BUFS_MIN: Bid = 4;
 
 /// Plus petit nombre de tampons pour `io` workers.
 pub const fn min_count(io: u8) -> Bid {
-    if io == 0 { 1 } else { HOME_BUFS + io as Bid * IO_BUFS_MIN }
+    if io == 0 { 1 } else { io as Bid * IO_BUFS_MIN }
 }
 
 pub struct BufPool {
@@ -40,11 +37,11 @@ pub struct BufPool {
 }
 
 impl BufPool {
-    /// Avec `io` workers d'I/O (0 : aucun), un groupe pour chacun, égaux à un tampon près,
-    /// après les [`HOME_BUFS`] du groupe 0 (l'anneau du métier).
+    /// Avec `io` workers d'I/O (0 : aucun), un groupe pour chacun, égaux à un tampon près ;
+    /// l'anneau du métier (groupe 0), sans socket, n'en a pas.
     pub fn new(count: Bid, size: u32, io: u8) -> Self {
         let n = count as usize;
-        let home = if io == 0 { count } else { HOME_BUFS };
+        let home = if io == 0 { count } else { 0 };
         assert!(count >= min_count(io), "{count} tampons pour {io} workers");
         let mut pool = Self {
             data: (0..n).map(|_| vec![0u8; size as usize].into_boxed_slice()).collect(),

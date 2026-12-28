@@ -2199,6 +2199,16 @@ impl Core {
     fn pick_io(&mut self) -> u8 {
         let n = &self.io_conns;
         let w = n.iter().position(|&c| c < IO_FILL).or_else(|| (0..n.len()).min_by_key(|&w| n[w]));
+        self.count_io(w)
+    }
+
+    /// Celui d'un lien de réplication, qui débite beaucoup à lui seul : le moins chargé.
+    fn pick_link_io(&mut self) -> u8 {
+        let n = &self.io_conns;
+        self.count_io((0..n.len()).min_by_key(|&w| n[w]))
+    }
+
+    fn count_io(&mut self, w: Option<usize>) -> u8 {
         w.map_or(0, |w| {
             self.io_conns[w] += 1;
             w as u8 + 1

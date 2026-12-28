@@ -50,6 +50,9 @@ pub enum Order {
     /// Socket accepté : réglé, installé dans `slot`, `fd` fermé, réception lancée. En échec, la
     /// réception finit en erreur.
     Open { slot: Slot, fd: RawFd },
+    /// Socket sortant : réglé, installé dans `slot`, `fd` fermé, `connect` lancé. `addr` :
+    /// `struct sockaddr`, intact jusqu'à la complétion. Sans réception.
+    Connect { slot: Slot, fd: RawFd, addr: *const u8, len: u32 },
     /// Relance une réception finie. Lancée, elle rend des complétions avec `more` tant qu'il
     /// n'y a ni fin du flux, ni erreur, ni [`CancelRecv`](Self::CancelRecv) : les réarmements
     /// et le manque de tampons sont l'affaire du worker. La dernière, sans `more`, arrive
@@ -321,6 +324,7 @@ const K_SEND: u64 = 2;
 /// Annulation ou fermeture : une complétion seulement en échec, sans objet (déjà fini).
 const K_QUIET: u64 = 3;
 const K_ACCEPT: u64 = 4;
+const K_CONNECT: u64 = 5;
 
 fn ud(kind: u64, slot: Slot) -> u64 {
     kind << 32 | slot as u64
@@ -560,19 +564,12 @@ impl Thread {
             }
             Order::CancelAccept => quiet(Sqe::cancel(ud(K_ACCEPT, 0)), 0),
             Order::Open { slot, fd } => {
-                // La pose est immédiate, un `close` du même slot encore en SQ fermerait le
-                // nouveau socket.
-                while self.close_queued && !self.ring.sq_is_empty() {
-                    self.submit()?;
-                }
-                self.close_queued = false;
-                self.cancelled.remove(slot);
-                tune_socket(fd);
-                // En échec, la réception armée sur un slot vide finit en `EBADF`.
-                let _ = self.ring.register_files_update(slot, &[fd]);
-                // SAFETY: descripteur donné par l'ordre, fermé une fois ; la table a le sien.
-                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                self.install(slot, fd)?;
                 recv(slot)
+            }
+            Order::Connect { slot, fd, addr, len } => {
+                self.install(slot, fd)?;
+                Sqe::connect(Target::Fixed(slot), addr, len).user_data(ud(K_CONNECT, slot))
             }
             Order::Recv { slot } => {
                 self.cancelled.remove(slot);
@@ -596,6 +593,23 @@ impl Thread {
             Order::Stop => return Ok(()),
         };
         self.push(&sqe)
+    }
+
+    /// Règle `fd` et le met dans `slot`. En échec, le slot reste vide : ce qui suit y finit en
+    /// `EBADF`.
+    fn install(&mut self, slot: Slot, fd: RawFd) -> Result<(), Errno> {
+        // La pose est immédiate, un `close` du même slot encore en SQ fermerait le nouveau
+        // socket.
+        while self.close_queued && !self.ring.sq_is_empty() {
+            self.submit()?;
+        }
+        self.close_queued = false;
+        self.cancelled.remove(slot);
+        tune_socket(fd);
+        let _ = self.ring.register_files_update(slot, &[fd]);
+        // SAFETY: descripteur donné par l'ordre, fermé une fois ; la table a le sien.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        Ok(())
     }
 
     fn push(&mut self, sqe: &Sqe) -> Result<(), Errno> {
@@ -631,6 +645,7 @@ fn quiet(sqe: Sqe, slot: Slot) -> Sqe {
 fn completion(cqe: &Cqe) -> Option<Completion> {
     let (slot, res) = (cqe.user_data as Slot, cqe.res);
     match cqe.user_data >> 32 {
+        K_CONNECT => Some(Completion::Connect { slot, res }),
         K_ACCEPT => Some(Completion::Accept { fd: res, more: cqe.more() }),
         K_RECV => Some(Completion::Recv { slot, res, bid: cqe.buffer(), buf_more: cqe.buffer_more(), more: cqe.more() }),
         K_SEND => Some(Completion::Send { slot, res }),

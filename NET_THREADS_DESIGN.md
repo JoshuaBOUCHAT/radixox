@@ -500,14 +500,14 @@ métier n'a ni anneau ni epoll : il dort sur son futex, avec le délai du procha
 
 | quoi | sans io_uring |
 |---|---|
-| liens de réplication sortants | chez les workers aussi, dans les deux modes (`Order::Connect`) |
+| liens de réplication sortants | fait : chez les workers, dans les deux modes (`Order::Connect`) |
 | fichiers (AOF, saves, renommages) | threads bloquants, même file d'ordres : un pour l'AOF, un pour les saves (une grosse écriture ne retarde pas un `fsync`) ; l'ordre de la file remplace `IO_LINK` |
 | fin du thread de fusion (futex) | il sonne la cloche du métier |
 | signaux | `signalfd` dans l'epoll du worker 0 |
 
 ### 12.3 Ordre
 
-1. Liens de réplication chez les workers, sous io_uring : le métier n'a plus de socket.
+1. ✅ (2026-12-28) Liens de réplication chez les workers, sous io_uring : le métier n'a plus de socket.
 2. Worker epoll ; `workers/net_tests.rs` tourne sur les deux, puis la suite d'intégration, le métier
    gardant son anneau pour les fichiers.
 3. Threads de fichiers et sommeil sur futex : plus d'io_uring du tout. Choix au lancement : io_uring

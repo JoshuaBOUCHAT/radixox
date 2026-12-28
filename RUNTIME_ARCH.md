@@ -1360,15 +1360,16 @@ sans pipeline : activer l'auto-pipelining côté client ou la délégation des e
 
 ### 6.6 Workers d'I/O (`RADIXOX_IO_THREADS`, 2026-12-28)
 
-En option, 0 par défaut (rien ne change alors). Des threads à nous font `recv` et `send` à la place
-du métier, et l'accept ; il garde son anneau pour tout le reste (fichiers, signaux, liens de réplication
-sortants), ainsi que le parse et l'encodage. Version simple des threads de NET_THREADS_DESIGN.
+En option, 0 par défaut (rien ne change alors). Des threads à nous tiennent tous les sockets : accept,
+`recv`, `send`, liens de réplication sortants. L'anneau du métier ne sert plus qu'aux fichiers, aux
+signaux et aux réveils ; le parse et l'encodage restent au métier. Version simple des threads de
+NET_THREADS_DESIGN.
 
 - **Interface** (`workers/net.rs`) : le métier donne des `Order` (`Accept`, `Open`, `Recv`, `Send`,
   `SendMsg`, `CancelRecv`, `CancelSend`, `Close`), le worker rend les `Completion` du cœur, qui ne voit pas la
   différence. Deux files SPSC par worker. Les tampons sont prêtés par pointeur, intacts jusqu'à la
   complétion (invariant du cœur) ; seul le métier touche aux compteurs et à l'allocateur.
-- **Tampons de réception** : un groupe par worker (`BufPool::group`), 4 pour l'anneau du métier. Le
+- **Tampons de réception** : un groupe par worker (`BufPool::group`), aucun pour l'anneau du métier. Le
   métier les remet lui-même dans l'anneau que lit le noyau, sans message.
 - **La réception est au worker** : lancée par `Open`, elle rend des morceaux (toujours avec `more`)
   jusqu'à la fin du flux, une erreur ou `CancelRecv` ; une seule complétion sans `more`, la dernière.
@@ -1377,6 +1378,8 @@ sortants), ainsi que le parse et l'encodage. Version simple des threads de NET_T
   dépasse le nombre de tampons que le noyau a finis. Le métier n'en sait rien : il rend les tampons
   des connexions arrêtées dès qu'un worker n'en a plus (`BufPool::worker_exhausted`).
 - **Accept** : le worker 0 accepte, le métier choisit le slot et le worker, qui règle le socket.
+- **Liens de réplication** : le métier crée le socket (`Order::Connect`), le worker le moins chargé le
+  règle, le connecte et le sert comme un client.
 - **Mémoire fixe** (`workers/region.rs`) : pile, files, anneau, table des fichiers sont créés par le
   métier avant le lancement ; un worker n'alloue pas, ni `mmap` ni `brk`. Mesuré : ~150 Kio au
   registre et 254 Kio dans le noyau par worker, réservés sous `maxmemory` (`KERNEL_IO_WORKER_BYTES`).
@@ -1428,6 +1431,9 @@ métier par commande, 10 valeurs, 2 workers, pipeline 4 (2 passages) : `MGET` 1,
 
 Accept et réglages chez le worker : un client qui se reconnecte à chaque commande coûte 4,1 µs au
 métier au lieu de 7,5 ; débit 125 → 102 K/s (un aller-retour de plus entre threads).
+
+Lien de réplication chez un worker : `SET` de 200 o répliqués vers un serveur de la même machine
+(pipeline 8, 2 passages) 1,16 → 1,45 M/s, 0,70 → 0,61 µs de métier par `SET`.
 
 Pas fait : migration d'une connexion entre workers, attente groupée des workers, parse chez eux.
 
