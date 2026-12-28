@@ -748,11 +748,11 @@ pub fn execute_sync(cmd: Cmd<'_>, art: &mut OxidArt) -> Frame {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Sections `# Server` et `# Stats` d'`INFO` (la persistance vient du cœur).
-pub fn info_server(out: &mut String) {
+pub fn info_server(out: &mut String, io_threads: u8) {
     use core::fmt::Write as _;
     let _ = write!(
         out,
-        "# Server\r\nredis_version:7.0.0\r\nradixox_version:{}\r\n\r\n",
+        "# Server\r\nredis_version:7.0.0\r\nradixox_version:{}\r\nio_threads:{io_threads}\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
 }

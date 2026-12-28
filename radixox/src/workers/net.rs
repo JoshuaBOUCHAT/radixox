@@ -27,7 +27,7 @@ use crate::uring::{Bid, Completion, Slot};
 use crate::{thread, tsc};
 
 /// Pile d'un worker : quelques appels imbriqués, aucun tableau.
-const STACK: usize = 64 << 10;
+const STACK: usize = 32 << 10;
 /// Groupe de tampons, le même dans chaque anneau de worker.
 const BGID: u16 = 0;
 /// Attente à vide avant de dormir : un réveil coûte ~0,5 µs à l'autre thread et ~3 µs de
@@ -80,7 +80,10 @@ pub struct Sizes {
 
 impl Sizes {
     pub fn new(slots: u32, bufs: Bid) -> Self {
-        Self { orders: 4096, done: 8192, sq: 1024, cq: 4096, slots, bufs }
+        // Une tranche de lot (`Config::batch_cmds`) tient dans chaque file. Le reste au plus
+        // juste : ~120 Kio par worker au registre, ~240 dans le noyau, dont la moitié pour la
+        // table des 10 000 slots.
+        Self { orders: 2048, done: 2048, sq: 256, cq: 2048, slots, bufs }
     }
 
     fn region(&self) -> usize {

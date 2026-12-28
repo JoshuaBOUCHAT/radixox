@@ -19,6 +19,6 @@ mod fuzz;
 #[cfg(test)]
 mod bench;
 
-pub use bufs::Bid;
+pub use bufs::{Bid, min_count as min_bufs};
 pub use conn::Mode;
 pub use core::{Completion, Config, Core, ECANCELED, ENOBUFS, LISTEN_BACKLOG, MAXMEM_BACKLOG, Op, Slot, io_budget_for};

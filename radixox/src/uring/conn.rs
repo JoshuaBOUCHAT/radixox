@@ -224,6 +224,8 @@ pub struct ConnOut {
     pub refs: u8,
     pub recv_armed: bool,
     pub recv_cancelled: bool,
+    /// Anneau de sa socket : 0 celui du métier, `w + 1` celui du worker d'I/O `w`.
+    pub io: u8,
     /// Réponses en cours d'accumulation : la fin du flux de sortie, après `segs`.
     pub out: Vec<u8>,
     /// Position de `out[0]` dans le flux de sortie de la connexion (octets mis en file
@@ -311,6 +313,7 @@ impl ConnOut {
             refs: 0,
             recv_armed: false,
             recv_cancelled: false,
+            io: 0,
             out: Vec::new(),
             out_at: 0,
             sending: Vec::new(),

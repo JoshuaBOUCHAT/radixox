@@ -119,8 +119,9 @@ pub const PARALLEL_CPUS_MIN: u32 = 2;
 pub const LIGHT_LEVEL: i32 = 1;
 
 impl Parallel {
-    pub fn from_env(sqpoll: bool) -> Self {
-        let auto = || Self::Auto { cpus: cpus(sqpoll) };
+    /// `io` : threads d'E/S du réseau (SQPOLL, workers d'I/O).
+    pub fn from_env(io: u32) -> Self {
+        let auto = || Self::Auto { cpus: cpus(io) };
         match radixox_lib::sys::env("RADIXOX_SAVE_PARALLEL").map(str::trim) {
             None | Some("" | "auto") => auto(),
             Some("yes" | "1") => Self::Yes,
@@ -151,14 +152,13 @@ impl Parallel {
 
 /// CPU utilisables par ce processus : affinité (y compris `RADIXOX_CPU_PIN`, dont le thread
 /// hérite, et `RADIXOX_FILE_CPUS`, où il va) et quota du cgroup v2 (`cpu.max`), le plus petit,
-/// moins celui du thread SQPOLL.
-fn cpus(sqpoll: bool) -> u32 {
-    let sqpoll = sqpoll as u32;
+/// moins ceux des `io` threads d'E/S du réseau.
+fn cpus(io: u32) -> u32 {
     let mine = rustix::thread::sched_getaffinity(None).map_or(1, |s| s.count());
     let given: u32 = file_cpus().iter().map(|w| w.count_ones()).sum();
-    // le thread métier, SQPOLL et les CPU donnés au thread
-    let mine = if given > 0 { 1 + sqpoll + given } else { mine };
-    quota().map_or(mine, |q| mine.min(q)).saturating_sub(sqpoll).max(1)
+    // le thread métier, l'E/S du réseau et les CPU donnés au thread
+    let mine = if given > 0 { 1 + io + given } else { mine };
+    quota().map_or(mine, |q| mine.min(q)).saturating_sub(io).max(1)
 }
 
 /// Quota de CPU entier du cgroup v2 de ce processus et de ses parents ; `None` sans quota.
@@ -801,7 +801,7 @@ mod tests {
         for (s, want) in [("max 100000\n", None), ("150000 100000\n", Some(1)), ("200000 100000", Some(2)), ("50000 100000", Some(1)), ("", None), ("5 0", None)] {
             assert_eq!(parse_quota(s), want, "{s:?}");
         }
-        assert!(cpus(false) >= 1 && cpus(true) >= 1);
+        assert!(cpus(0) >= 1 && cpus(1) >= 1);
     }
 
     /// Le thread compresse pendant que les fichiers s'écrivent : ce qui est annoncé seulement,

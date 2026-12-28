@@ -14,6 +14,9 @@
 > ordinaire + commandes étiquetées `TAG`), sans mémoire partagée. Rien n'est décidé ni
 > implémenté ; prochaine étape = prototype de mesure (§17.7).
 
+> **2026-12-28 : version simple faite**, en option (`RADIXOX_IO_THREADS`) : les workers ne font que
+> `recv` et `send`, le métier garde parse et encodage. Description et mesures : RUNTIME_ARCH §6.6.
+
 Liens : RUNTIME_ARCH §6.2 quinquies (modèle d'envoi actuel, mesures Pub/Sub, plafond à
 3 cœurs), CUSTOM_CMDS_DESIGN (commandes Rust), DURABILITY_DESIGN §3 (journal),
 MEMORY_ARCH (allocateur, GC).

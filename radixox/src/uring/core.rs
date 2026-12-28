@@ -66,6 +66,9 @@ pub struct Config {
     /// données. `available` ne le voit pas : sur `ENOBUFS`, attendre qu'un
     /// tampon revienne au lieu de réarmer (sinon boucle sans fin, RUNTIME_ARCH.md §6.4).
     pub recv_oneshot: bool,
+    /// Workers d'I/O (`RADIXOX_IO_THREADS`, `crate::workers`) : ils reçoivent et envoient à
+    /// la place du métier ; 0 : aucun. Les tampons sont partagés entre eux (`BufPool::new`).
+    pub io_workers: u8,
     /// Frame incomplète d'une connexion, au plus (`client-query-buffer-limit`).
     pub query_limit: usize,
     /// Commandes par tour de boucle, au plus (garde-fou du budget de tour).
@@ -202,7 +205,7 @@ impl Config {
     /// connexions de plus (`accept_room`).
     pub fn conn_reserve(&self, open: u64, room: u64) -> u64 {
         let queued = (self.backlog as u64 + self.accept_pending_max()) * (KERNEL_CONN_BYTES + self.sock_rcv_cap);
-        open * self.conn_cost() + room * (self.conn_cost() + SLOT_BYTES) + queued + KERNEL_FIXED_BYTES
+        open * self.conn_cost() + room * (self.conn_cost() + SLOT_BYTES) + queued + KERNEL_FIXED_BYTES + self.io_workers as u64 * KERNEL_IO_WORKER_BYTES
     }
 
     /// Connexions dont la place est gardée hors de la limite des données, `open` ouvertes et
@@ -247,6 +250,7 @@ impl Default for Config {
             bufs: 64,
             buf_size: 32 << 10,
             recv_oneshot: false,
+            io_workers: 0,
             query_limit: journal::MAX_FRAME,
             // Taille d'une tranche de tour : entre deux tranches, les réponses des
             // connexions qui ont fini partent (la boucle rappelle `run_batch`).
@@ -539,6 +543,13 @@ pub const MAXMEM_BACKLOG: u32 = 16;
 /// pages du binaire. Mesuré : `memory.current` du cgroup − registre = 1 à 2 Mo, à vide comme
 /// plein sous `maxmemory 48mb`.
 const KERNEL_FIXED_BYTES: u64 = 3 << 20;
+/// Mémoire noyau d'un worker d'I/O : son anneau, sa table de fichiers, sa pile noyau. Mesuré :
+/// 254 Kio (cgroup, 1 à 8 workers, 10 000 slots, 2026-12-28). Le reste (pile, files) est au
+/// registre.
+const KERNEL_IO_WORKER_BYTES: u64 = 320 << 10;
+/// Connexions d'un worker avant d'ouvrir le suivant : quelques clients n'en réveillent qu'un,
+/// et le métier n'a que lui à réveiller. Au-delà, au moins chargé.
+const IO_FILL: u32 = 16;
 /// Sous `maxmemory` avec éviction : connexions sous `min_clients` dont la place est gardée
 /// d'avance (les suivantes font évincer à l'arrivée).
 const ACCEPT_SPARE: u64 = 8;
@@ -1029,6 +1040,8 @@ pub struct Core {
     file_cache: u64,
     /// Recv arrêtés faute de tampon, réarmés quand un tampon revient.
     starved: Vec<Slot>,
+    /// Connexions ouvertes de chaque worker d'I/O.
+    io_conns: Vec<u32>,
     jobs: alloc::collections::VecDeque<FlushJob>,
     /// Jobs des connexions parquées, avec l'époque de leur parquage.
     conn_jobs: alloc::collections::VecDeque<(Slot, u32, UnlinkJob)>,
@@ -1136,7 +1149,8 @@ impl Core {
             free: Vec::new(),
             fresh: 0,
             epoch_seq: 0,
-            bufs: BufPool::new(cfg.bufs, cfg.buf_size),
+            bufs: BufPool::new(cfg.bufs, cfg.buf_size, cfg.io_workers),
+            io_conns: vec![0; cfg.io_workers as usize],
             ops: vec![if Self::accept_waits(&cfg) { Op::AcceptOne } else { Op::AcceptMulti }],
             ready: Vec::new(),
             dirty: Vec::new(),
@@ -2170,11 +2184,28 @@ impl Core {
             return;
         };
         self.open_slot(slot);
+        let io = self.pick_io();
         let o = &mut self.outs[slot as usize];
+        o.io = io;
         // Le premier recv est chaîné à l'installation (Op::Install).
         o.refs = 1;
         o.recv_armed = true;
         self.ops.push(Op::Install { slot, fd });
+    }
+
+    /// Anneau d'une nouvelle connexion ([`ConnOut::io`]), compté.
+    fn pick_io(&mut self) -> u8 {
+        let n = &self.io_conns;
+        let w = n.iter().position(|&c| c < IO_FILL).or_else(|| (0..n.len()).min_by_key(|&w| n[w]));
+        w.map_or(0, |w| {
+            self.io_conns[w] += 1;
+            w as u8 + 1
+        })
+    }
+
+    /// Anneau de la connexion `slot` : 0 celui du métier, `w + 1` celui du worker `w`.
+    pub fn io_group(&self, slot: Slot) -> u8 {
+        self.outs[slot as usize].io
     }
 
     /// Slot libre : le dernier fermé (LIFO), sinon le premier jamais servi.
@@ -2228,6 +2259,7 @@ impl Core {
         o.refs = 0;
         o.recv_armed = false;
         o.recv_cancelled = false;
+        o.io = 0;
         o.send_cancelled = false;
         o.out.clear();
         o.out_at = 0;
@@ -2284,7 +2316,7 @@ impl Core {
                 // Un tampon a pu revenir entre l'échec du noyau et ce CQE (morceau
                 // sans frame complète, rendu aussitôt) : sinon, on attend le prochain.
                 if self.outs[s].mode == Mode::Normal && !self.ins[s].broken {
-                    if !self.cfg.recv_oneshot && self.bufs.any_available() {
+                    if !self.cfg.recv_oneshot && self.bufs.any_available(self.outs[s].io as usize) {
                         self.arm_recv(slot);
                     } else {
                         self.starved.push(slot);
@@ -2482,16 +2514,26 @@ impl Core {
         self.rx_held -= if self.ins[s].rx_held { self.ins[s].rx_counted } else { 0 };
     }
 
+    #[cfg(test)]
+    pub fn recycle_for_test(&mut self, bid: Bid) {
+        self.try_recycle(bid);
+    }
+
     fn try_recycle(&mut self, bid: Bid) {
         if !self.bufs.recyclable(bid) {
             return;
         }
         self.bufs.recycle(bid);
         self.ops.push(Op::ProvideBuf { bid });
+        let group = self.bufs.group(bid);
         for slot in core::mem::take(&mut self.starved) {
             let o = &self.outs[slot as usize];
             if o.mode == Mode::Normal && !o.recv_armed && !self.ins[slot as usize].broken {
-                self.arm_recv(slot);
+                if o.io as usize == group {
+                    self.arm_recv(slot);
+                } else {
+                    self.starved.push(slot);
+                }
             }
         }
     }
@@ -3661,7 +3703,7 @@ impl Core {
             }
             After::Info => {
                 let mut info = String::new();
-                crate::exec::info_server(&mut info);
+                crate::exec::info_server(&mut info, self.cfg.io_workers);
                 self.persist.info(self.now, self.sync_loading(), &mut info);
                 match (&self.aof, &self.journal) {
                     (Some(w), Some(j)) => w.info(j, &mut info),
@@ -4590,6 +4632,9 @@ impl Core {
             return;
         }
         o.mode = Mode::Free;
+        if o.io > 0 {
+            self.io_conns[o.io as usize - 1] -= 1;
+        }
         self.out_reserved -= o.out_res;
         (o.out_res, o.out_extra, o.out_wait) = (0, 0, false);
         o.out = Vec::new();

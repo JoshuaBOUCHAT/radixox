@@ -1358,6 +1358,55 @@ sans pipeline : activer l'auto-pipelining côté client ou la délégation des e
 
 ---
 
+### 6.6 Workers d'I/O (`RADIXOX_IO_THREADS`, 2026-12-28)
+
+En option, 0 par défaut (rien ne change alors). Des threads à nous font `recv` et `send` à la place
+du métier ; il garde son anneau pour tout le reste (accept, fichiers, signaux, liens de réplication
+sortants), ainsi que le parse et l'encodage. Version simple des threads de NET_THREADS_DESIGN.
+
+- **Interface** (`workers/net.rs`) : le métier donne des `Order` (`Open`, `Recv`, `Send`, `SendMsg`,
+  `CancelRecv`, `CancelSend`, `Close`), le worker rend les `Completion` du cœur, qui ne voit pas la
+  différence. Deux files SPSC par worker. Les tampons sont prêtés par pointeur, intacts jusqu'à la
+  complétion (invariant du cœur) ; seul le métier touche aux compteurs et à l'allocateur.
+- **Tampons de réception** : un groupe par worker (`BufPool::group`), 4 pour l'anneau du métier. Le
+  métier les remet lui-même dans l'anneau que lit le noyau, sans message. Une réception arrêtée faute
+  de tampon n'attend que ceux de son groupe.
+- **Mémoire fixe** (`workers/region.rs`) : pile, files, anneau, table des fichiers sont créés par le
+  métier avant le lancement ; un worker n'alloue pas, ni `mmap` ni `brk`. Mesuré : ~150 Kio au
+  registre et 254 Kio dans le noyau par worker, réservés sous `maxmemory` (`KERNEL_IO_WORKER_BYTES`).
+  Les tampons de socket et les requêtes en vol restent au noyau : bornés, pas préalloués.
+- **Pas de vol de travail** : une connexion reste à son worker. À l'accept : 16 connexions sur le
+  premier, puis sur le suivant, puis au moins chargé (`IO_FILL`).
+- **Anneaux** : `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG`, créés désactivés, activés par leur
+  worker (le seul émetteur est toujours le même thread).
+- **Réveil** (`workers/bell.rs`) : en fin de tranche, seulement les workers qui dorment et qui ont du
+  travail ; `futex_wake` s'il n'y en a qu'un et rien d'autre à soumettre, sinon un SQE
+  `FUTEX_WAKE` par worker dans l'`enter` du tour. Chaque côté tourne à vide 10 µs avant de dormir.
+- Refusé au démarrage avec `RADIXOX_SQPOLL_CPU`, `RADIXOX_SEND_ASYNC` ou `RADIXOX_RECV_ASYNC`.
+- Toute la suite d'intégration tourne aussi dans ce mode :
+  `RADIXOX_IO_THREADS=2 cargo nextest run -p radixox --test '*'`.
+
+Mesuré (7600X, boucle locale, métier CPU 0, workers CPU 1–2, client sur 3 cœurs, 48 connexions,
+100 o, 9 GET pour 1 SET, débit compté par le serveur, moyenne de deux passages alternés de 3 s). CPU du thread métier : temps
+du thread seul, attente active comprise, sans les interruptions réseau que le noyau compte à part.
+
+| | actuel | 1 worker | 2 workers | io-wq, 2 workers (`SEND_ASYNC`) |
+|---|---|---|---|---|
+| sans pipeline | 272 K/s, métier 58 % | 268 K/s, **21 %** | **490 K/s**, 52 % | 559 K/s, 75 % |
+| pipeline 16 | 2,33 M/s, 76 % | 2,50 M/s, 62 % | **4,09 M/s**, 98 % | 3,74 M/s, 100 % |
+| pipeline 64 | 3,42 M/s, 84 % | **4,96 M/s**, 100 % | 4,79 M/s, 99 % | 4,26 M/s, 90 % |
+| p99 sans pipeline | 0,24 ms | 0,25 | 0,18 | 0,15 |
+
+Lecture : le métier est délesté. **Un seul worker ne gagne rien sans pipeline** (il fait tout le
+réseau et sature à la place du métier) ; deux donnent +80 % sans pipeline, +75 % en pipeline 16, +40 %
+en pipeline 64, où un seul suffit : c'est le métier qui sature. io-wq reste devant sans pipeline
+(+14 %). Valeurs de 16 Kio (un passage) : 127 K/s, 104 avec un worker, 150 avec deux. À
+6 connexions, débit et latence identiques. Sur une machine moins calme (premiers passages),
+le p99 sans pipeline montait à 0,4–0,55 ms avec workers contre 0,28 sans : plus de threads, plus
+sensible aux autres programmes.
+
+Pas fait : migration d'une connexion entre workers, attente groupée des workers, parse chez eux.
+
 ## 7. Connexions parquées
 
 Un mécanisme unique pour KEYS, UNLINK, FLUSHDB pendant une save, et BLPOP / BRPOP plus

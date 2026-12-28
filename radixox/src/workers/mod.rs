@@ -2,7 +2,7 @@
 //! rien savoir de Redis. Le métier leur prête des tampons par une file, comme il le fait à
 //! io_uring par la SQ ; ils rendent des complétions par une autre.
 //!
-//! Règles :
+//! Description et mesures : RUNTIME_ARCH.md §6.6. Règles :
 //! - **mémoire fixe** : tout ([`region::Region`] : pile, files, tampons ; et l'anneau) est
 //!   réservé, écrit et compté par le métier avant le lancement. Un worker n'alloue pas et ne
 //!   fait ni `mmap` ni `brk` ;

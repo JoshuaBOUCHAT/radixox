@@ -51,7 +51,8 @@ struct Fake {
     /// Tampons fournis au noyau, tête d'anneau en premier.
     ring: VecDeque<Bid>,
     /// Prochain octet du tampon de tête (mode incrémental).
-    k_off: u32,
+    /// Octets déjà écrits dans le tampon de tête, par anneau (`BufPool::group`).
+    k_off: Vec<u32>,
     /// Taille max d'un morceau reçu.
     max_chunk: usize,
     sends: Sends,
@@ -103,10 +104,11 @@ struct Fake {
 impl Fake {
     fn new(cfg: Config) -> Self {
         let ring = (0..cfg.bufs).collect();
+        let k_off = vec![0; 1 + cfg.io_workers as usize];
         Self {
             core: Core::new(cfg, OxidArt::new()),
             ring,
-            k_off: 0,
+            k_off,
             max_chunk: usize::MAX,
             sends: Sends::Full,
             sent_ops: 0,
@@ -288,19 +290,22 @@ impl Fake {
         for slot in slots {
             let peer = self.peers.get_mut(&slot).unwrap();
             while peer.armed && !peer.inbound.is_empty() {
-                let Some(&bid) = self.ring.front() else {
+                let group = self.core.io_group(slot) as usize;
+                let bufs = self.core.bufs_mut();
+                let Some(at) = self.ring.iter().position(|&b| bufs.group(b) == group) else {
                     peer.armed = false;
                     self.completions.push(Completion::Recv { slot, res: -ENOBUFS, bid: None, buf_more: false, more: false });
                     break;
                 };
-                let n = peer.inbound.len().min((size - self.k_off) as usize).min(self.max_chunk);
+                let (bid, off) = (self.ring[at], self.k_off[group]);
+                let n = peer.inbound.len().min((size - off) as usize).min(self.max_chunk);
                 let bytes: Vec<u8> = peer.inbound.drain(..n).collect();
-                self.core.bufs_mut().kernel_write(bid, self.k_off, &bytes);
-                self.k_off += n as u32;
-                let buf_more = self.k_off < size;
+                self.core.bufs_mut().kernel_write(bid, off, &bytes);
+                self.k_off[group] += n as u32;
+                let buf_more = self.k_off[group] < size;
                 if !buf_more {
-                    self.ring.pop_front();
-                    self.k_off = 0;
+                    self.ring.remove(at);
+                    self.k_off[group] = 0;
                 }
                 self.completions.push(Completion::Recv { slot, res: n as i32, bid: Some(bid), buf_more, more: true });
             }
@@ -325,7 +330,7 @@ impl Fake {
         let busy = !self.completions.is_empty() || !self.core.idle();
         // `FAKE_TRACE=1` : déroulé des tours (débogage).
         if std::env::var("FAKE_TRACE").is_ok() {
-            eprintln!("ring={:?} k_off={} completions={:?}", self.ring, self.k_off, self.completions);
+            eprintln!("ring={:?} k_off={:?} completions={:?}", self.ring, self.k_off, self.completions);
         }
         for c in std::mem::take(&mut self.completions) {
             self.core.complete(c);
@@ -444,6 +449,61 @@ fn enobufs_then_rearm() {
     f.settle();
     let expect: String = (0..50).map(|i| format!("${}\r\nm{i}\r\n", format!("m{i}").len())).collect();
     assert_eq!(f.take(c), expect);
+}
+
+/// Workers d'I/O : un worker se remplit avant le suivant, la place d'une connexion fermée
+/// ressert ; chacun a ses tampons, et l'épuisement des uns ne fait ni tourner à vide ni
+/// attendre les autres.
+#[test]
+fn io_workers_fill_in_order_and_have_their_own_buffers() {
+    let bufs = super::min_bufs(2);
+    let mut f = Fake::new(Config { max_conn: 64, bufs, buf_size: 16, io_workers: 2, ..Config::default() });
+    let conns: Vec<Slot> = (0..34).map(|_| f.connect()).collect();
+    let groups: Vec<u8> = conns.iter().map(|&c| f.core.io_group(c)).collect();
+    // 16 chacun, puis le moins chargé
+    assert_eq!(groups, [[1; 16], [2; 16]].concat().into_iter().chain([1, 2]).collect::<Vec<u8>>());
+    f.peers.get_mut(&conns[20]).unwrap().eof = true;
+    f.settle();
+    let again = f.connect();
+    assert_eq!(f.core.io_group(again), 2);
+
+    let big: String = (0..50).map(|i| format!("PING m{i}\r\n")).collect();
+    let expect: String = (0..50).map(|i| format!("${}\r\nm{i}\r\n", format!("m{i}").len())).collect();
+    for &c in &conns[..16] {
+        f.send(c, big.as_bytes());
+    }
+    f.send(again, b"PING\r\n");
+    f.step();
+    f.apply_ops();
+    assert_eq!(f.take(again), "+PONG\r\n", "l'autre worker n'attend pas");
+    f.settle();
+    for &c in &conns[..16] {
+        assert_eq!(f.take(c), expect);
+    }
+}
+
+/// Une réception affamée dans un groupe n'est réarmée que par un tampon de ce groupe.
+#[test]
+fn a_starved_connection_waits_for_its_own_buffers() {
+    let mut f = Fake::new(Config { max_conn: 64, bufs: super::min_bufs(2), buf_size: 16, io_workers: 2, ..Config::default() });
+    let conns: Vec<Slot> = (0..17).map(|_| f.connect()).collect();
+    let (a, b) = (conns[0], conns[16]);
+    // le noyau a pris tous les tampons du worker 1 sans que le cœur les rende
+    let held: Vec<Bid> = (0..f.core.config().bufs).filter(|&bid| f.core.bufs_mut().group(bid) == 1).collect();
+    f.ring.retain(|bid| !held.contains(bid));
+    for &bid in &held {
+        f.core.bufs_mut().chunk(bid, 16, false);
+    }
+    f.send(a, b"PING\r\n");
+    f.settle(); // au repos : aucun réarmement en boucle
+    f.send(b, &b"PING\r\n".repeat(20)); // rend plusieurs tampons du worker 2
+    f.settle();
+    assert_eq!((f.take(a).as_str(), f.take(b).len()), ("", 20 * 7));
+    assert!(!f.peers[&a].armed);
+    // un tampon du worker 1 revient (la connexion `a` reprend au premier morceau rendu)
+    f.core.recycle_for_test(held[0]);
+    f.settle();
+    assert_eq!(f.take(a), "+PONG\r\n");
 }
 
 /// Équité : une connexion à gros pipeline ne retarde pas un client sans
@@ -3444,9 +3504,9 @@ fn recv_cancelled_after_resume_is_rearmed() {
     f.send(other, &cmd(&["SET", "o", &"y".repeat(15_000)])[..13_000]);
     f.settle();
     let set = cmd(&["SET", "k", &"x".repeat(12_000)]);
-    let (bid, off, cut) = (f.ring[0], f.k_off, 10_000);
+    let (bid, off, cut) = (f.ring[0], f.k_off[0], 10_000);
     f.core.bufs_mut().kernel_write(bid, off, &set[..cut]);
-    f.k_off += cut as u32;
+    f.k_off[0] += cut as u32;
     f.core.set_now(f.clock);
     f.core.complete(Completion::Recv { slot: c, res: cut as i32, bid: Some(bid), buf_more: true, more: true });
     f.core.run_batch();

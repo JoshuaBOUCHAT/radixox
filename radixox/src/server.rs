@@ -25,7 +25,9 @@ use crate::exec::fs_task::StepRef;
 use crate::exec::{aof, autosave};
 use crate::ring::{self, BufRing, Cqe, Ring, Sqe, Target, WaitArgs, flags as sqf, transient};
 use crate::tsc;
-use crate::uring::{Bid, Completion, Config, Core, Op, Slot};
+use crate::uring::{self, Bid, Completion, Config, Core, Op, Slot};
+use crate::workers::bell::Sleeper;
+use crate::workers::net::{self, Order, Pool};
 
 /// Configuration de démarrage (`/proc/self/environ`, lu une fois).
 fn env(name: &str) -> Option<&'static str> {
@@ -58,6 +60,8 @@ const K_TRUNC: u64 = 12;
 /// Écriture d'un BGSAVE ; plusieurs en vol : leur emplacement (`lane`) est dans les bits
 /// 8.. du genre (`user_data` distinct par écriture).
 const K_FILE_W: u64 = 13;
+/// Un worker d'I/O nous a réveillés.
+const K_BELL: u64 = 14;
 const KIND_BITS: u64 = 0xff;
 
 fn ud(kind: u64, slot: Slot) -> u64 {
@@ -66,29 +70,119 @@ fn ud(kind: u64, slot: Slot) -> u64 {
 
 // ── Anneau de tampons fournis (incrémental) ─────────────────────────────────
 
-/// Anneau de notre io_uring, rempli des tampons du cœur (`BufPool`).
-fn home_buffers(ring: &Ring, core: &mut Core) -> Result<BufRing> {
-    let count = core.bufs_mut().count();
-    let mut br = BufRing::new(ring, count, BGID).map_err(buf_ring_refused)?;
-    for bid in 0..count {
-        provide(&mut br, core, bid);
+fn new_buf_ring(ring: &Ring, count: Bid) -> Result<BufRing> {
+    BufRing::new(ring, count, BGID)
+        .map_err(|e| Error::new(Some(e.into()), format!("anneau de tampons incrémental refusé ({e}) : noyau 6.12 ou plus récent requis")))
+}
+
+// ── Workers d'I/O (RUNTIME_ARCH.md §6.6) ────────────────────────────────────
+
+/// Workers d'I/O au plus.
+const IO_THREADS_MAX: u8 = 16;
+
+/// Les sockets clients sont dans les anneaux des workers ; tout le reste (accept, fichiers,
+/// liens de réplication sortants, signaux) reste dans le nôtre.
+struct Net {
+    pool: Pool,
+    /// Anneau de chaque slot : 0 le nôtre, `w + 1` celui du worker `w`. Une copie de
+    /// [`Core::io_group`] : un `Close` arrive ici quand le cœur a peut-être déjà resservi le slot.
+    io: Vec<u8>,
+    sleeper: Sleeper<'static>,
+}
+
+impl Net {
+    fn start(workers: u8, cfg: &Config) -> Result<Self> {
+        let pool = Pool::start(workers as usize, net::Sizes::new(cfg.max_conn, cfg.bufs))
+            .map_err(|e| Error::new(Some(e.into()), format!("workers d'I/O : {e}")))?;
+        Ok(Self { pool, io: vec![0; cfg.max_conn as usize], sleeper: Pool::sleeper(ud(K_BELL, 0)) })
     }
-    br.publish();
-    Ok(br)
+
+    /// Confie `op` au worker de sa connexion, ou la rend si elle est à nous.
+    fn delegate(&mut self, core: &mut Core, op: Op) -> Result<Option<Op>> {
+        let slot = match op {
+            Op::Install { slot, .. } | Op::Connect { slot, .. } => {
+                self.io[slot as usize] = core.io_group(slot);
+                slot
+            }
+            Op::RecvMulti { slot }
+            | Op::Send { slot }
+            | Op::SendMsg { slot }
+            | Op::CancelRecv { slot }
+            | Op::CancelSend { slot }
+            | Op::Close { slot } => slot,
+            _ => return Ok(Some(op)),
+        };
+        let Some(w) = self.io[slot as usize].checked_sub(1) else { return Ok(Some(op)) };
+        let order = match op {
+            Op::Install { slot, fd } => {
+                tune_socket(fd);
+                Order::Open { slot, fd }
+            }
+            Op::RecvMulti { slot } => Order::Recv { slot },
+            // Tampon, en-tête et iovecs restent intacts jusqu'à la complétion (invariant du
+            // cœur).
+            Op::Send { slot } => {
+                let buf = core.pending_send(slot);
+                Order::Send { slot, ptr: buf.as_ptr(), len: buf.len() as u32 }
+            }
+            Op::SendMsg { slot } => Order::SendMsg { slot, msg: core.pending_msg(slot) },
+            Op::CancelRecv { slot } => Order::CancelRecv { slot },
+            Op::CancelSend { slot } => Order::CancelSend { slot },
+            Op::Close { slot } => Order::Close { slot },
+            op => return Ok(Some(op)),
+        };
+        self.pool.order(w as usize, order)?;
+        Ok(None)
+    }
 }
 
-fn buf_ring_refused(e: Errno) -> Error {
-    Error::new(Some(e.into()), format!("anneau de tampons incrémental refusé ({e}) : noyau 6.12 ou plus récent requis"))
+/// `RADIXOX_IO_THREADS` : nombre de workers d'I/O (0 par défaut).
+fn io_threads() -> Result<u8> {
+    let Some(v) = env("RADIXOX_IO_THREADS").map(str::trim).filter(|v| !v.is_empty()) else { return Ok(0) };
+    let n = v
+        .parse::<u8>()
+        .ok()
+        .filter(|&n| n <= IO_THREADS_MAX)
+        .ok_or_else(|| Error::msg(format!("RADIXOX_IO_THREADS : {v:?} (attendu 0 à {IO_THREADS_MAX})")))?;
+    // Ces modes déplacent aussi les sends et recv de notre anneau : l'un ou l'autre.
+    let other = ["RADIXOX_SQPOLL_CPU", "RADIXOX_SEND_ASYNC", "RADIXOX_RECV_ASYNC"]
+        .into_iter()
+        .find(|k| if *k == "RADIXOX_SQPOLL_CPU" { env(k).is_some() } else { env_yes(k, false) });
+    match other {
+        Some(k) if n > 0 => Err(Error::msg(format!("RADIXOX_IO_THREADS et {k} : l'un ou l'autre"))),
+        _ => Ok(n),
+    }
 }
 
-fn provide(br: &mut BufRing, core: &mut Core, bid: Bid) {
-    let size = core.bufs_mut().size();
-    br.push(bid, core.bufs_mut().ptr(bid), size);
+/// CPU des workers : `RADIXOX_IO_CPUS` (« 1,2 » : un par worker, en boucle) ; sinon, si le
+/// métier est épinglé, tous les autres CPU de `all` (le masque d'avant), jamais le sien.
+fn place_workers(pool: &Pool, workers: u8, all: &rustix::thread::CpuSet) {
+    use rustix::thread::{CpuSet, Pid, sched_setaffinity};
+    let given: Vec<usize> = env("RADIXOX_IO_CPUS")
+        .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).filter(|&c| c < CpuSet::MAX_CPU).collect())
+        .unwrap_or_default();
+    let pinned = env("RADIXOX_CPU_PIN").and_then(|v| v.parse::<usize>().ok()).filter(|&c| c < CpuSet::MAX_CPU);
+    for w in 0..workers as usize {
+        let mut set = CpuSet::new();
+        if !given.is_empty() {
+            set.set(given[w % given.len()]);
+        } else if let Some(cpu) = pinned {
+            set = *all;
+            set.unset(cpu);
+        } else {
+            return;
+        }
+        if let Err(e) = sched_setaffinity(Pid::from_raw(pool.tid(w)), &set) {
+            rx_eprintln!("[io] affinité du worker {w} : {e}");
+        }
+    }
 }
 
 // ── Serveur ─────────────────────────────────────────────────────────────────
 
 struct Server {
+    /// Workers d'I/O, s'il y en a : avant `core`, leur fin attend les opérations en vol.
+    net: Option<Net>,
     ring: Ring,
     bufring: BufRing,
     /// CQE récoltées (réutilisé d'un tour à l'autre).
@@ -249,7 +343,13 @@ impl Server {
     fn submit_ops(&mut self) -> Result<()> {
         self.core.take_ops(&mut self.ops);
         let mut provided = false;
-        for op in core::mem::take(&mut self.ops) {
+        for mut op in core::mem::take(&mut self.ops) {
+            if let Some(net) = &mut self.net {
+                match net.delegate(&mut self.core, op)? {
+                    Some(ours) => op = ours,
+                    None => continue,
+                }
+            }
             let sqe = match op {
                 Op::AcceptMulti => Sqe::accept_multi(Target::Fd(self.listener.as_raw_fd())).user_data(ud(K_ACCEPT, 0)),
                 Op::AcceptOne => Sqe::accept(Target::Fd(self.listener.as_raw_fd())).user_data(ud(K_ACCEPT, 0)),
@@ -359,7 +459,7 @@ impl Server {
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }
                 Op::ProvideBuf { bid } => {
-                    provide(&mut self.bufring, &mut self.core, bid);
+                    self.provide(bid);
                     provided = true;
                     continue;
                 }
@@ -413,7 +513,30 @@ impl Server {
         if provided {
             self.bufring.publish();
         }
+        // Les ordres du tour d'un coup, et un réveil par worker qui dort : chaque appelant
+        // soumet l'anneau ensuite.
+        if let Some(net) = &mut self.net {
+            net.pool.flush(&mut self.ring);
+        }
         Ok(())
+    }
+
+    /// Tampon de réception rendu à son anneau.
+    fn provide(&mut self, bid: Bid) {
+        let bufs = self.core.bufs_mut();
+        let (ptr, len) = (bufs.ptr(bid), bufs.size());
+        match (bufs.group(bid).checked_sub(1), &mut self.net) {
+            (Some(w), Some(net)) => net.pool.provide(w, bid, ptr, len),
+            _ => self.bufring.push(bid, ptr, len),
+        }
+    }
+
+    /// Tous les tampons, au démarrage.
+    fn provide_all(&mut self) {
+        for bid in 0..self.core.bufs_mut().count() {
+            self.provide(bid);
+        }
+        self.bufring.publish();
     }
 
     /// Écriture de fichier : sous `maxmemory` en `O_DIRECT` (rien dans le cache de pages,
@@ -442,9 +565,15 @@ impl Server {
         }
     }
 
+    /// Soumet et récolte sans attendre (`GETEVENTS` ajouté quand des complétions attendent,
+    /// `Ring::submit`). Avec des workers, souvent rien : le réseau n'y passe plus.
+    fn enter(&self) -> ring::Result<usize> {
+        if self.net.is_some() && !self.ring.needs_enter() { Ok(0) } else { self.ring.submit() }
+    }
+
     /// Soumet la SQ sans attendre ; un échec passager laisse les SQE en file.
     fn submit(&self) -> Result<()> {
-        match self.ring.submit() {
+        match self.enter() {
             Err(e) if !transient(e) => Err(e.into()),
             _ => Ok(()),
         }
@@ -483,8 +612,9 @@ impl Server {
         Ok(())
     }
 
-    /// Récolte les CQE et les passe au cœur ; rend leur nombre.
-    fn harvest(&mut self) -> u32 {
+    /// Récolte les CQE et les passe au cœur ; rend leur nombre. Erreur : un worker d'I/O s'est
+    /// arrêté.
+    fn harvest(&mut self) -> Result<u32> {
         let mut any = 0;
         // Recopiés d'abord : `complete` peut vouloir soumettre (rien ici, mais
         // le cœur ne doit pas dépendre de l'ordre des emprunts).
@@ -519,6 +649,12 @@ impl Server {
                     self.connects.remove(&slot);
                     Completion::Connect { slot, res }
                 }
+                K_BELL => {
+                    if let Some(net) = &mut self.net {
+                        net.sleeper.rang();
+                    }
+                    continue;
+                }
                 K_TRUNC => {
                     rx_eprintln!("[uring] ftruncate du fichier en O_DIRECT : erreur {res}");
                     continue;
@@ -535,7 +671,10 @@ impl Server {
             self.core.complete(c);
         }
         self.cqes = cqes;
-        any
+        if let Some(net) = &mut self.net {
+            any += net.pool.poll(|c| self.core.complete(c)).map_err(|e| Error::new(Some(e.into()), format!("worker d'I/O arrêté : {e}")))?;
+        }
+        Ok(any)
     }
 
     /// Arrêt : les suites de fichiers en cours (rotation de l'AOF, renommage
@@ -552,7 +691,7 @@ impl Server {
             {
                 return Err(e.into());
             }
-            self.harvest();
+            self.harvest()?;
         }
     }
 
@@ -566,7 +705,7 @@ impl Server {
             self.core.tick();
             let now = Instant::now();
             self.core.set_now(now);
-            let cqes = self.harvest();
+            let cqes = self.harvest()?;
             if let MinWait::Auto(auto) = &mut self.min_wait {
                 auto.tick(now, cqes, self.core.open_conns());
             }
@@ -627,9 +766,8 @@ impl Server {
             let res = if self.core.idle() {
                 self.wait()
             } else {
-                // Encore du travail : on soumet et on récolte sans attendre
-                // (GETEVENTS ajouté quand des complétions attendent, `Ring::submit`).
-                self.ring.submit()
+                // Encore du travail.
+                self.enter()
             };
             if let Err(e) = res
                 && !transient(e)
@@ -658,6 +796,9 @@ impl Server {
     /// (les complétions n'existent qu'à notre `enter`) ; en SQPOLL, le thread
     /// noyau les écrit lui-même : la CQ n'est pas vide.
     fn work_waiting(&mut self) -> bool {
+        if self.net.as_mut().is_some_and(|n| n.pool.has_work()) {
+            return true;
+        }
         if self.sqpoll { !self.ring.cq_is_empty() } else { self.ring.taskrun() }
     }
 
@@ -689,8 +830,25 @@ impl Server {
         if self.sqpoll && self.ring.need_wakeup() {
             flags |= ring::enter::SQ_WAKEUP;
         }
-        let to_submit = self.ring.sq_len() as u32;
-        self.ring.enter(to_submit, want, flags, &mut args)
+        let Some(net) = &mut self.net else {
+            return self.ring.enter(self.ring.sq_len() as u32, want, flags, &mut args);
+        };
+        // Les réveils des workers partent avant l'attente active, sinon ils la passeraient à
+        // dormir. Un worker qui répond pendant ce temps n'a pas à nous réveiller.
+        if self.ring.needs_enter() {
+            self.ring.submit()?;
+        }
+        let end = tsc::Deadline::after(net::SPIN.min(timeout));
+        while !end.passed() {
+            if net.pool.has_work() || self.ring.needs_enter() || !self.ring.cq_is_empty() {
+                return Ok(0);
+            }
+            core::hint::spin_loop();
+        }
+        let pool = &mut net.pool;
+        net.sleeper
+            .sleep(&mut self.ring, || !pool.has_work(), |r| r.enter(r.sq_len() as u32, want, flags, &mut args))
+            .map(|()| 0)
     }
 }
 
@@ -1067,6 +1225,7 @@ fn build_ring(sqpoll: Option<(u32, u32)>) -> Result<Ring> {
 pub fn main() -> Result<()> {
     ignore_sigpipe();
     tsc::init();
+    let all_cpus = rustix::thread::sched_getaffinity(None)?;
     pin_cpu();
     let port: u16 = env("RADIXOX_PORT").and_then(|p| p.parse().ok()).unwrap_or(6379);
     // 127.0.0.1 par défaut : sans `RADIXOX_BIND`, pas joignable depuis le réseau.
@@ -1118,6 +1277,7 @@ pub fn main() -> Result<()> {
         None
     };
 
+    let io_workers = io_threads()?;
     let sqpoll = sqpoll_from_env();
     let ring = build_ring(sqpoll)?;
     if let Some((cpu, idle)) = sqpoll {
@@ -1127,7 +1287,7 @@ pub fn main() -> Result<()> {
     // Après `pin_cpu` : le thread de compression hérite de l'affinité. Sans zstd, rien à faire
     // pendant le parcours.
     if crate::exec::bgsave::zstd_conf().is_some() {
-        cfg.save_parallel = crate::exec::merge::Parallel::from_env(sqpoll.is_some());
+        cfg.save_parallel = crate::exec::merge::Parallel::from_env(sqpoll.is_some() as u32 + io_workers as u32);
     }
     if let Some(w) = env("RADIXOX_PREFETCH").and_then(|v| v.parse::<usize>().ok()) {
         cfg.prefetch = w.max(1);
@@ -1149,6 +1309,8 @@ pub fn main() -> Result<()> {
     if let Some(n) = env("RADIXOX_RING_BUFS").and_then(|v| v.parse::<u16>().ok()) {
         cfg.bufs = n.max(1);
     }
+    cfg.io_workers = io_workers;
+    cfg.bufs = cfg.bufs.max(uring::min_bufs(io_workers));
     if let Some(kb) = env("RADIXOX_RING_BUF_KB").and_then(|v| v.parse::<u32>().ok()) {
         cfg.buf_size = kb.max(4) << 10;
     }
@@ -1239,7 +1401,8 @@ pub fn main() -> Result<()> {
     ring.register_files_sparse(cfg.max_conn)?;
     let no_iowait = ring.feature_no_iowait();
     let (send_async, recv_async, file_async) = setup_iowq(&ring)?;
-    let min_wait = min_wait(&ring);
+    // Avec des workers, notre anneau ne voit plus passer que leurs réveils : rien à grouper.
+    let min_wait = if io_workers > 0 { MinWait::Off } else { min_wait(&ring) };
     if let Some(mb) = env("RADIXOX_AOF_MAX_PENDING_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.aof_max_pending = mb.max(1) << 20;
     }
@@ -1273,6 +1436,16 @@ pub fn main() -> Result<()> {
     }
     let aof_on = aof.is_some();
     let (rcvbuf, sndbuf, backlog) = (cfg.sock_rcvbuf, cfg.sock_sndbuf, cfg.backlog);
+    // Avant le cœur : leur mémoire est au registre quand `maxmemory` y est vérifié.
+    let net = match io_workers {
+        0 => None,
+        n => {
+            let net = Net::start(n, &cfg)?;
+            place_workers(&net.pool, n, &all_cpus);
+            rx_println!("I/O : {n} worker(s)");
+            Some(net)
+        }
+    };
     let mut core = Core::new(cfg, art);
     core.check_maxmemory().map_err(|e| Error::msg(format!("maxmemory : {e}")))?;
     core.load_epoch()?;
@@ -1280,13 +1453,13 @@ pub fn main() -> Result<()> {
         core.set_aof(stream, writer);
     }
     replicate_from_env(&mut core)?;
-    let bufring = home_buffers(&ring, &mut core)?;
+    let bufring = new_buf_ring(&ring, core.bufs_mut().count())?;
     let listener = listen(bind, port, rcvbuf, sndbuf, backlog).map_err(|e| e.ctx(&addr))?;
     rx_println!("RadixOx RESP Server (io_uring loop) listening on {addr}");
 
     // Avec l'AOF, le flux suffit à l'arrêt : pas de save par défaut.
     let signals = Signals::install(core.autosave_on() && !aof_on, aof_on)?;
-    let mut server = Server { ring, bufring, cqes: Vec::new(), core, listener, ops: Vec::new(), no_iowait, send_async, recv_async, file_async, min_wait, sqpoll: sqpoll.is_some(),
+    let mut server = Server { net, ring, bufring, cqes: Vec::new(), core, listener, ops: Vec::new(), no_iowait, send_async, recv_async, file_async, min_wait, sqpoll: sqpoll.is_some(),
         spin: Duration::from_micros(env("RADIXOX_SQPOLL_SPIN_US").and_then(|v| v.parse().ok()).unwrap_or(1000)),
         signals,
         connects: Default::default(),
@@ -1294,5 +1467,6 @@ pub fn main() -> Result<()> {
         stop: None,
         close_queued: false,
     };
+    server.provide_all();
     server.run()
 }

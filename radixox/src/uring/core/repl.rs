@@ -578,7 +578,7 @@ impl Core {
             }
             e if e == -super::ENOBUFS => {
                 if self.outs[s].mode == Mode::Normal {
-                    if self.bufs.any_available() {
+                    if self.bufs.any_available(self.outs[s].io as usize) {
                         self.arm_recv(slot);
                     } else {
                         self.starved.push(slot);
