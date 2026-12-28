@@ -1348,8 +1348,9 @@ en `noeviction` ; et `journal::apply_into` ignore l'erreur d'une commande. Il di
 - Tests : `uring/tests/replies.rs` (comparées aux réponses sans limite), `tests/maxmemory.rs`
   (`*replies*` : reproductions de l'audit, base pleine).
 - Pas couvert : les listes de travail de `ZUNIONSTORE` et compagnie.
-- Constaté au passage, déjà là avant : à 64 Mio, `SO_SNDBUF` vaut 16 Kio, et sur la boucle locale une
-  grosse réponse tombe à 3 Mio/s (64 Kio : plus de 1 Gio/s). Écraser une valeur de 8 Mio répond `-OOM`.
+- Constaté au passage, déjà là avant : écraser une valeur de 8 Mio à 64 Mio répond `-OOM`. Le débit de
+  2 Mio/s des grosses réponses en boucle locale (`SO_SNDBUF` 16 Kio) est corrigé le 2026-12-28
+  (`TCP_MAXSEG`, MEMORY_ARCH §10.6).
 - `EXPIRE` et `RENAME` : `-OOM` si l'éviction ne suffit pas. **Fait le 2026-12-27**, avec `PEXPIRE` et
   ses options, `EXPIREAT` et `GETEX`. Jamais refusés s'ils ne prennent pas de place
   (`core::takes_no_room`) : TTL déjà posé, échéance passée, condition fausse, clé absente. Redis ne

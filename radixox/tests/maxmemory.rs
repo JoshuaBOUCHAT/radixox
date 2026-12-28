@@ -1039,6 +1039,27 @@ fn getrange_replies_are_not_copied() {
     assert_eq!(sizes, [v.len() - 1 + "$8388607\r\n\r\n".len(); 12]);
 }
 
+/// Les tampons de socket de 16 Kio (`maxmemory` 64 Mio) ne freinent pas l'envoi : avec les
+/// segments de 64 Kio de la boucle locale, le client retardait chaque accusé (2 Mio/s).
+#[test]
+fn small_socket_buffers_do_not_slow_replies() {
+    const VALUE: usize = 1 << 20;
+    const TIMES: usize = 20;
+    let port = common::free_port();
+    let dir = test_dir("sndbuf");
+    let _server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
+    let mut c = common::conn(port);
+    let _: () = redis::cmd("SET").arg("k").arg(vec![b'x'; VALUE]).query(&mut c).unwrap();
+    let start = Instant::now();
+    for _ in 0..TIMES {
+        let v: Vec<u8> = redis::cmd("GET").arg("k").query(&mut c).unwrap();
+        assert_eq!(v.len(), VALUE);
+    }
+    // 10 s avant, quelques centièmes depuis
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?} pour {TIMES} Mio", start.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Base pleine (`noeviction`), collections de 100 000 éléments : chaque commande à grosse
 /// réponse est servie, bornée ou refusée, sans jamais dépasser la limite.
 #[test]

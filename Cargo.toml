@@ -36,8 +36,11 @@ lto = true
 debug = false
 # Le binaire `radixox` sans libc ne peut pas dérouler un panic : abort en dev aussi
 # (cargo garde le déroulement pour les tests).
+# `opt-level = 1` : la suite de tests passe de ~850 à ~410 s de travail, pour un build aussi
+# rapide ; `debug_assert!` et les contrôles de débordement restent actifs.
 [profile.dev]
 panic = "abort"
+opt-level = 1
 
 # memcpy, memset... du binaire sans libc : sans optimisation, le compilateur y met des appels à
 # ces mêmes fonctions (récursion sans fin au démarrage).

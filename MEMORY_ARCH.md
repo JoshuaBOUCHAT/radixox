@@ -944,6 +944,9 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
 | file d'accept (`listen`) | par place : socket + réception | `MAXMEM_BACKLOG` (16) × (4 Kio + 2v) |
 | fixe (anneaux io_uring, tables de pages, binaire) | `memory.current` − registre : 1 à 2 Mo | 3 Mio |
 
+- **Segments TCP bornés (2026-12-28)** : sous 64 Kio de `SO_SNDBUF`, `TCP_MAXSEG` = la moitié (`clamp_mss`).
+  Un segment de la boucle locale fait 64 Kio : un petit tampon n'en contenait jamais un plein, le client
+  retardait chaque accusé de 40 ms. Réponses de 1 Mo à 64 Mio : 2 → 1 700 Mio/s, sans mémoire en plus.
 - **Connexions** : `Core::conn_reserve` = ouvertes × pire cas + place gardée
   (`Config::accept_room`) + file d'accept + fixe, retiré de la limite des données. Place
   gardée : sans éviction (`noeviction`), tout le minimum garanti (`min_clients` − ouvertes :

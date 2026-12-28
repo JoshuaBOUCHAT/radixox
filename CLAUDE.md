@@ -66,7 +66,7 @@ cargo build --release -p radixox --features std   # le même en processus std (g
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p radixox --target x86_64-unknown-linux-musl --target-dir target/portable   # binaire statique portable (sans RUSTFLAGS : native, AVX-512 du 7600X → SIGILL ailleurs) ; README « Portable and static builds »
 cargo run --release --bin radixox         # écoute 127.0.0.1:6379 (RADIXOX_BIND / RADIXOX_PORT)
 
-cargo nextest run --workspace --features oxidart/regex   # tout, en parallèle (~36 s ; cargo test : plusieurs minutes)
+cargo nextest run --workspace --features oxidart/regex   # tout, en parallèle (~20 s ; cargo test : plusieurs minutes)
 cargo nextest run -p radixox -E 'kind(lib)'              # faux noyau seul (~6 s)
 cargo test -p oxidart --features regex    # arbre
 cargo test -p radixox-lib                 # parseur, SharedByte, barrière

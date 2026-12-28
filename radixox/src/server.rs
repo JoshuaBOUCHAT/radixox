@@ -763,9 +763,34 @@ fn listen(bind: &str, port: u16, rcvbuf: u32, sndbuf: u32, backlog: u32) -> Resu
     if sndbuf > 0 {
         sockopt::set_socket_send_buffer_size(&fd, sndbuf as usize)?;
     }
+    if sndbuf > 0 && sndbuf < SNDBUF_ANY_MSS {
+        clamp_mss(&fd, sndbuf / MIN_SEGMENTS)?;
+    }
     rustix::net::bind(&fd, &SocketAddr::new(ip, port))?;
     rustix::net::listen(&fd, backlog as i32)?;
     Ok(fd)
+}
+
+/// `SO_SNDBUF` à partir duquel la taille des segments n'importe plus (2 × 64 Kio dans le
+/// noyau : deux segments de la boucle locale).
+const SNDBUF_ANY_MSS: u32 = 64 << 10;
+/// Segments pleins que `SO_SNDBUF` doit contenir.
+const MIN_SEGMENTS: u32 = 2;
+
+/// Borne les segments TCP des sockets acceptés (`TCP_MAXSEG`, absent de rustix ; à poser avant
+/// `listen`). Sur la boucle locale un segment fait 64 Kio : un `SO_SNDBUF` plus petit n'en
+/// contient jamais un plein, le client retarde donc chaque accusé (40 ms) et l'envoi attend.
+/// Mesuré à 16 Kio, réponses de 1 Mo : 2 Mio/s, 1 700 avec des segments de 8 Kio. Sans effet
+/// sur un vrai réseau (1 460 ou 8 960 o).
+fn clamp_mss(fd: &OwnedFd, mss: u32) -> Result<()> {
+    const IPPROTO_TCP: usize = 6;
+    const TCP_MAXSEG: usize = 2;
+    // SAFETY: `mss` vit pendant l'appel, sa taille est donnée.
+    let r = unsafe { sc::syscall!(SETSOCKOPT, fd.as_raw_fd(), IPPROTO_TCP, TCP_MAXSEG, &mss as *const u32, size_of::<u32>()) } as isize;
+    if r < 0 {
+        return Err(rustix::io::Errno::from_raw_os_error(-r as i32).into());
+    }
+    Ok(())
 }
 
 fn close(fd: RawFd) {
