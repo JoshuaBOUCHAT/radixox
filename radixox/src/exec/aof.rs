@@ -31,6 +31,9 @@ pub const MANIFEST: &str = "manifest";
 const MANIFEST_TMP: &str = "manifest.tmp";
 /// Palier de préallocation d'un segment.
 pub const PREALLOC: u64 = 64 << 20;
+/// Place réservée devant la fin du segment sous laquelle le palier suivant est demandé, hors
+/// de la boucle. À 500 Mio/s, il a 64 ms pour arriver.
+const RESERVE_AHEAD: u64 = PREALLOC / 2;
 
 /// `RADIXOX_DIR/appendonlydir`.
 pub fn aof_dir() -> String {
@@ -672,6 +675,8 @@ enum FsWork {
     Publish { manifest: Manifest, pos: JournalPos },
     /// Manifeste marqué (ou démarqué) `follow`.
     Follow { manifest: Manifest, from: u64 },
+    /// Palier suivant du segment courant réservé.
+    Reserve,
 }
 
 /// Écrivain du segment courant : machine à états sans I/O, comme le BGSAVE.
@@ -685,6 +690,8 @@ pub struct AofWriter {
     file_end: u64,
     /// Taille préallouée du fichier.
     reserved: u64,
+    /// Réservation d'avance refusée : la prochaine attend que la place manque.
+    reserve_failed: bool,
     /// Octets à écrire (en vol, ou à réessayer après une erreur), à partir de `done`.
     writing: Vec<u8>,
     done: usize,
@@ -763,6 +770,7 @@ impl AofWriter {
             file,
             file_end: res.tail_end,
             reserved,
+            reserve_failed: false,
             writing: Vec::new(),
             done: 0,
             in_flight: false,
@@ -861,11 +869,16 @@ impl AofWriter {
                 local_from: self.manifest.local_from,
             };
             FsWork::Publish { manifest, pos }
+        } else if !self.reserve_failed && self.reserved < self.file_end + RESERVE_AHEAD {
+            t.fallocate(FdRef::Raw(self.file.as_raw_fd()), self.reserved, PREALLOC);
+            self.in_fs = Some(FsWork::Reserve);
+            return Some(t);
         } else {
             return None;
         };
         let manifest = match &work {
             FsWork::Rotate { manifest, .. } => manifest.as_ref(),
+            FsWork::Reserve => None,
             FsWork::Publish { manifest, .. } | FsWork::Follow { manifest, .. } => Some(manifest),
         };
         if let Some(manifest) = manifest {
@@ -900,6 +913,7 @@ impl AofWriter {
                 self.file = file;
                 self.file_end = 0;
                 self.reserved = PREALLOC;
+                self.reserve_failed = false;
                 match manifest {
                     Some(m) => self.manifest = m,
                     None => self.uncited = Some(name),
@@ -932,6 +946,10 @@ impl AofWriter {
                 }
                 rx_eprintln!("[aof] réécriture publiée : {base} (seq {}), {} segment(s)", pos.seq, self.manifest.incrs.len());
             }
+            // En échec (disque plein ?) : pas encore une erreur, il reste de la place. Une
+            // écriture qui en manque réessaie et le dit ([`Self::prepare_write`]).
+            FsWork::Reserve if err.is_some() => self.reserve_failed = true,
+            FsWork::Reserve => self.reserved += PREALLOC,
             FsWork::Follow { manifest, from } => match err {
                 None => {
                     self.manifest = manifest;
@@ -1065,12 +1083,17 @@ impl AofWriter {
             }
         }
         let end = self.file_end + (self.writing.len() - self.done) as u64;
+        if self.reserved < end && matches!(self.in_fs, Some(FsWork::Reserve)) {
+            // il arrive : `fs_done` relance
+            return false;
+        }
         while self.reserved < end {
             if let Err(e) = preallocate(&self.file, self.reserved) {
                 self.fail_write(format!("préallocation : {e}"), now);
                 return false;
             }
             self.reserved += PREALLOC;
+            self.reserve_failed = false;
         }
         true
     }

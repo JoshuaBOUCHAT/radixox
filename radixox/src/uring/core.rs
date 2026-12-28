@@ -383,7 +383,7 @@ enum Lane {
     Aof,
     /// Fichier d'un BGSAVE (création, renommage final).
     Save,
-    /// Suppressions de fichiers que plus rien ne cite.
+    /// Suppressions de fichiers que plus rien ne cite, fermetures qui rendent leurs pages.
     Trash,
     /// Dump et blocs reçus par un réplica (fsync).
     Sync,
@@ -1449,7 +1449,7 @@ impl Core {
             FsOwner::Sync(id) => self.sync_fs_done(id, job.task),
             FsOwner::Trash => {
                 if let Some(e) = job.task.error() {
-                    radixox_lib::rx_eprintln!("[aof] suppression d'un ancien fichier : {e}");
+                    radixox_lib::rx_eprintln!("[fs] suppression ou fermeture d'un ancien fichier : {e}");
                 }
             }
         }
@@ -1880,6 +1880,8 @@ impl Core {
             bg.abort(&mut self.art);
             if in_flight {
                 self.bgsave_dead.push(bg);
+            } else {
+                self.bgsave_retire(bg);
             }
             self.aof_unpark();
         }
@@ -1893,7 +1895,8 @@ impl Core {
             if let Some(i) = found {
                 self.bgsave_dead[i].dead_done(lane);
                 if !self.bgsave_dead[i].in_flight() {
-                    self.bgsave_dead.swap_remove(i);
+                    let bg = self.bgsave_dead.swap_remove(i);
+                    self.bgsave_retire(bg);
                 }
             }
             return;
@@ -1933,8 +1936,15 @@ impl Core {
             // BGSAVE abandonné : sa suite est finie, il peut partir.
             self.bgsave_dead[i].fs_done(task);
             if !self.bgsave_dead[i].in_flight() {
-                self.bgsave_dead.swap_remove(i);
+                let bg = self.bgsave_dead.swap_remove(i);
+                self.bgsave_retire(bg);
             }
+        }
+    }
+
+    fn bgsave_retire(&mut self, bg: BgSave) {
+        if let Some(task) = bg.retire() {
+            self.fs_push(Lane::Trash, FsOwner::Trash, task);
         }
     }
 
@@ -1975,7 +1985,9 @@ impl Core {
             if let Some(w) = &mut self.aof {
                 w.rewrite_done(&target, res.is_ok());
             }
-            self.bgsave = None;
+            if let Some(bg) = self.bgsave.take() {
+                self.bgsave_retire(bg);
+            }
             self.aof_unpark();
             self.aof_pump();
             self.repl_bgsave_done(&target, res.is_ok());

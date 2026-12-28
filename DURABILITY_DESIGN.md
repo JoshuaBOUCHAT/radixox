@@ -449,8 +449,8 @@ incr journal.19.rxj
   tampons partagés sans copie est l'étape 8.
 - Second canal : `Op::JournalWrite` / `Op::JournalSync`, `Completion::JournalWrite` /
   `JournalSync`, `user_data` `K_JWRITE` / `K_JSYNC` ; `IOSQE_ASYNC` avec `RADIXOX_FILE_CPUS`.
-- Préallocation du palier suivant par `fallocate` **synchrone**, une fois par 64 Mio (rapide sur
-  ext4 : métadonnées seulement) ; à passer en `IORING_OP_FALLOCATE` si une mesure le demande.
+- Préallocation du palier suivant hors de la boucle, demandée à mi-palier (`FsWork::Reserve`,
+  2026-12-28 : synchrone, elle arrêtait la boucle 14 ms en tmpfs). Synchrone seulement après un échec.
 - Arrêt (SIGINT / SIGTERM) : la `signalfd` est installée dès que l'AOF est actif ; le bloc en
   cours est fermé, tout ce qui reste est écrit et fsyncé d'une traite (`flush_sync`), puis la
   save d'arrêt si elle est demandée.
@@ -680,8 +680,7 @@ suites d'une file dans l'ordre de leur demande :
 - Arrêt : la boucle attend la fin des suites en cours (`finish_fs`), puis `flush_sync` mène
   une rotation restante et la publication d'une base déjà écrite à leur terme, d'une traite.
 
-**Reste synchrone sur la boucle**, mesuré négligeable ou assumé : `fallocate` d'un palier de
-64 Mio (< 1 ms mesuré), lecture du dossier et `stat` de la base à la publication, démarrage
+**Reste synchrone sur la boucle**, mesuré négligeable ou assumé : lecture du dossier et `stat` de la base à la publication, démarrage
 et arrêt, `rebase_aof` (renommages, fsync des derniers blocs reçus) et l'écriture des données
 d'une synchronisation sur un réplica (cache de pages), suppression du
 temporaire d'un BGSAVE abandonné.

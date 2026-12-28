@@ -156,8 +156,12 @@ impl Net {
 
 /// Threads de fichiers (`workers/files.rs`) à la place d'io-wq.
 struct Files {
-    /// Saves et tout le reste : une grosse écriture n'y retarde pas un fsync de l'AOF.
-    main: FileThread,
+    /// Écritures et fsync des saves : une grosse écriture n'y retarde pas un fsync de l'AOF.
+    saves: FileThread,
+    /// Suites de fichiers (création, renommage, suppression, réservation) : plusieurs ms
+    /// chacune, pendant lesquelles les correctifs d'une save n'auraient plus de tampon et les
+    /// écritures des clients attendraient.
+    suites: FileThread,
     /// Journal seul, si l'AOF est activé.
     journal: Option<FileThread>,
 }
@@ -165,11 +169,11 @@ struct Files {
 impl Files {
     fn start(aof: bool) -> Result<Self> {
         let start = || FileThread::start().map_err(|e| Error::new(Some(e.into()), format!("thread de fichiers : {e}")));
-        Ok(Self { main: start()?, journal: if aof { Some(start()?) } else { None } })
+        Ok(Self { saves: start()?, suites: start()?, journal: if aof { Some(start()?) } else { None } })
     }
 
     fn each(&mut self) -> impl Iterator<Item = &mut FileThread> {
-        core::iter::once(&mut self.main).chain(&mut self.journal)
+        [&mut self.saves, &mut self.suites].into_iter().chain(&mut self.journal)
     }
 
     fn poll(&mut self) -> Option<FileDone> {
@@ -178,8 +182,11 @@ impl Files {
 
     /// File pleine : l'ordre est rendu.
     fn order(&mut self, user_data: u64, call: Call) -> core::result::Result<(), Full<FileOrder>> {
-        let journal = matches!((user_data >> 32) & KIND_BITS, K_JWRITE | K_JSYNC);
-        let t = self.journal.as_mut().filter(|_| journal).unwrap_or(&mut self.main);
+        let t = match (user_data >> 32) & KIND_BITS {
+            K_JWRITE | K_JSYNC => self.journal.as_mut().unwrap_or(&mut self.suites),
+            K_FS => &mut self.suites,
+            _ => &mut self.saves,
+        };
         t.order(FileOrder { user_data, call })
     }
 }
@@ -854,8 +861,8 @@ impl Server {
             }
         }
         if self.ring.is_none()
-            && net::signalled()
-            && let Some(sig) = self.signals.as_mut().filter(|_| self.stop.is_none())
+            && let Some(sig) = &mut self.signals
+            && net::take_signal()
         {
             sig.read();
             self.stop = Some(sig.save);

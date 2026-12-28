@@ -153,6 +153,11 @@ pub fn signalled() -> bool {
     SIGNALLED.load(Ordering::Acquire)
 }
 
+/// Comme [`signalled`], une seule fois par annonce : lire deux fois la `signalfd` bloquerait.
+pub fn take_signal() -> bool {
+    signalled() && SIGNALLED.swap(false, Ordering::AcqRel)
+}
+
 /// Côté worker : le métier a un signal à lire.
 pub(super) fn signal_master() {
     SIGNALLED.store(true, Ordering::Release);

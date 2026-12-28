@@ -188,6 +188,11 @@ fn without_io_uring_the_server_falls_back_to_epoll() {
             let n: usize = redis::cmd("STRLEN").arg(i).query(&mut c).unwrap();
             assert_eq!(n, 100 * i, "tour {round}");
         }
+        // en plein travail de fichiers : écritures du journal et réécriture en vol
+        let _: String = redis::cmd("BGSAVE").query(&mut c).unwrap();
+        let mut p = redis::pipe();
+        (0..200).for_each(|i| drop(p.cmd("SET").arg(i).arg(vec![b'w'; 100 * i]).ignore()));
+        let _: () = p.query(&mut c).unwrap();
         assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
         let t = std::time::Instant::now();
         let code = loop {

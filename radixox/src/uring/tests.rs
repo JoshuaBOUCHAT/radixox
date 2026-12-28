@@ -2300,6 +2300,38 @@ fn a_base_only_clears_fsync_errors_it_covers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Le palier suivant du segment est réservé d'avance, hors de la boucle. S'il tarde, le
+/// journal attend au lieu de réserver lui-même, puis tout est écrit.
+#[test]
+fn the_journal_reserves_its_next_step_off_the_loop() {
+    use crate::exec::aof::PREALLOC;
+    const VALUE: usize = 1 << 20;
+    let dir = test_dir("aof-reserve");
+    let mut f = fake_with_aof(&dir, Config { max_conn: 8, reserved: 0, aof_max_pending: 1 << 30, ..Config::default() });
+    f.wall = Some(1_000);
+    let seg = std::path::Path::new(&dir).join("appendonlydir/journal.1.rxj");
+    let seg = if seg.exists() { seg } else { std::path::Path::new(&dir).join("journal.1.rxj") };
+    let len = || std::fs::metadata(&seg).unwrap().len();
+    let w = f.connect();
+    let mut set = |f: &mut Fake, n: usize| {
+        for _ in 0..n {
+            f.send(w, format!("*3\r\n$3\r\nSET\r\n$1\r\na\r\n${VALUE}\r\n{}\r\n", "v".repeat(VALUE)).as_bytes());
+            f.settle();
+            assert_eq!(f.take(w), "+OK\r\n");
+        }
+    };
+    set(&mut f, 20);
+    assert_eq!(len(), PREALLOC);
+    f.fs_stalled = true;
+    set(&mut f, 60);
+    assert_eq!(len(), PREALLOC, "réservé ou écrit sans attendre la suite de fichiers");
+    f.fs_stalled = false;
+    f.settle();
+    set(&mut f, 1);
+    assert_eq!(len(), 2 * PREALLOC);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ── appendfsync always : commit groupé (DURABILITY_DESIGN.md §7.5, test 8) ──
 
 #[test]

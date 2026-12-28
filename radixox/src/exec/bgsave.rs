@@ -41,13 +41,13 @@ use radixox_lib::sys::{self, Instant};
 
 use oxidart::save::format;
 use oxidart::{OxidArt, SaveCursor};
-use rustix::fd::{AsRawFd, OwnedFd, RawFd};
+use rustix::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 
 use crate::direct::BLOCK;
 use crate::error::{Error, Result};
 use crate::fs;
 
-use super::fs_task::FsTask;
+use super::fs_task::{FdRef, FsTask};
 use super::merge::{Arena, IO_BUF, LIGHT_LEVEL, Merge, Parallel, Plan};
 use super::persist::Target;
 
@@ -882,6 +882,18 @@ impl BgSave {
     /// Fichier visé.
     pub fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// Détruit la save, plus rien en vol ; rend la suite qui ferme ses fichiers, à faire hors
+    /// de la boucle : le dernier `close` d'un fichier supprimé rend toutes ses pages (25 ms
+    /// pour 400 Mo).
+    pub fn retire(mut self) -> Option<FsTask> {
+        let files = self.files.take();
+        // attend le thread de fusion, qui s'en sert encore après un abandon
+        drop(self);
+        let mut t = FsTask::new();
+        files?.into_iter().for_each(|f| t.close(FdRef::Raw(f.into_raw_fd())));
+        Some(t)
     }
 
     /// Fini (ou en erreur et plus rien en vol) : rend le résultat.

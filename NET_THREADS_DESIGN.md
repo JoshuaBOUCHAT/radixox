@@ -509,7 +509,8 @@ io_uring sans pipeline, 1,98 M/s contre 2,02 en pipeline 16 ; CPU des workers à
 | signaux | `signalfd` dans l'epoll du worker 0, qui sonne le métier (`signal_master`) |
 
 **Threads de fichiers** (`workers/files.rs`, ✅ 2026-12-28, `RADIXOX_FILE_THREADS=yes`, aussi avec
-io_uring) : un pour les saves et les suites de fichiers, un pour l'AOF s'il est activé au démarrage.
+io_uring) : un pour les écritures des saves, un pour les suites de fichiers (création, renommage,
+suppression, réservation), un pour l'AOF s'il est activé au démarrage.
 Un appel à la fois, dans l'ordre. Mémoire fixe au registre, aucun tampon à eux. Le thread de fusion
 reste à part. Un ordre ne retient qu'un **numéro** de descripteur (io_uring prend le fichier à la
 soumission) : à l'arrêt, les files sont vidées avant la save finale.
@@ -532,9 +533,30 @@ travail du métier, ne dit rien du disque), 2 passages, ms :
 | anneau + threads de fichiers | 0,21 / 0,34–0,40 | 0,21 / 0,34–0,37 | 0,29–0,30 / 0,78–1,10 |
 | epoll (1 worker) | 0,26–0,27 / 0,78–0,94 | 0,25–0,26 / 0,69–1,11 | 0,36–0,40 / 1,15–1,70 |
 
-**À investiguer** : (1) une pause d'environ 13,5 ms avec l'AOF, 22 à 30 pendant une réécriture, la même
-dans les trois modes (p99.99 ; absente sans AOF) : c'est le métier ou le cœur, pas les E/S ; (2) le
-p99.9 pendant la réécriture (parcours, compression) ; (3) la queue d'epoll avec un seul worker.
+**Lecture corrigée le même jour** : « anneau seul » laissait la compression du dump sur le cœur du
+métier (`RADIXOX_CPU_PIN` sans `RADIXOX_FILE_CPUS`), les deux autres non. Threads sans
+`RADIXOX_FILE_CPUS` : p99 1,12–1,14, p99.9 2,03–2,04 pendant une réécriture. Une bonne part du gain
+vient donc de la compression sur un autre cœur, pas des écritures.
+
+**Pauses trouvées et corrigées** (sonde PING + `perf` horodaté), les mêmes dans tous les modes :
+
+| cause, dans le métier | pause | correction |
+|---|---|---|
+| `fallocate` du palier suivant de l'AOF, tous les 64 Mio | 13–15 ms | demandé hors de la boucle à mi-palier (`FsWork::Reserve`) ; s'il tarde, le journal attend, pas le métier |
+| dernier `close` des temporaires supprimés d'une save (rend leurs pages) | 25–30 ms pour 400 Mo | `BgSave::retire` : fermés par la file `Trash` |
+
+Et une propre aux threads : les suites de fichiers partageaient le thread des saves, les correctifs
+n'avaient plus de tampon et les écritures des clients attendaient (max 11 ms) ; elles ont le leur.
+Durées en RAM (tmpfs), où ces appels coûtent plus que sur ext4 (`fallocate` y était < 1 ms).
+
+Après, réécriture comprise, max en ms : 1,8–2,0 (threads), 2,3 (epoll), 2,6–5,5 (anneau), 2,0–9,5
+(io-wq). Sans réécriture : 1,7–3,6. Un jeu tournait : une partie du reste est l'attente du cœur
+(107 ms en 7 s pour le métier).
+
+**Ouvert** : `always` sur disque (le SSD variait de 0,9 à 16 ms par `fdatasync` pendant la mesure) ;
+`everysec` sur SSD saturé : pauses de centaines de ms, tous modes, à étudier ; compression à sortir
+par défaut du cœur épinglé du métier ; réplica : `fdatasync`, `rename` et `open` encore bloquants
+(`uring/core/repl.rs`).
 
 À refaire sur un vrai disque au repos avant de changer le défaut (le SSD était pris ce jour-là), avec
 `always` et une save pendant l'AOF.
