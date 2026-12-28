@@ -101,6 +101,8 @@ pub enum ExpireCond {
     Gt,
     /// LT : seulement si elle est plus proche.
     Lt,
+    /// XX LT : avec un TTL, et plus proche (`XX GT` se réduit à GT, faux sans TTL).
+    XxLt,
 }
 
 /// Échéance donnée à EXPIRE & co, SET EX…, GETEX, telle que reçue : résolue à
@@ -1221,6 +1223,7 @@ fn expire_cond(opts: &[&[u8]]) -> Result<ExpireCond, CmdError> {
     Ok(match (nx, xx, gt, lt) {
         (true, ..) => ExpireCond::Nx,
         (_, _, true, _) => ExpireCond::Gt,
+        (_, true, _, true) => ExpireCond::XxLt,
         (_, _, _, true) => ExpireCond::Lt,
         (_, true, ..) => ExpireCond::Xx,
         _ => ExpireCond::Always,

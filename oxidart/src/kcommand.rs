@@ -70,7 +70,8 @@ impl OxidArt {
             (ExpireCond::Gt, None) => false,
             (ExpireCond::Gt, Some(c)) => at > c,
             (ExpireCond::Lt, None) => true,
-            (ExpireCond::Lt, Some(c)) => at < c,
+            (ExpireCond::XxLt, None) => false,
+            (ExpireCond::Lt | ExpireCond::XxLt, Some(c)) => at < c,
         };
         if !ok {
             return false;

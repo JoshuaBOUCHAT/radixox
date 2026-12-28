@@ -235,6 +235,9 @@ fn expire_options() {
     let mut c = server();
     let _ = q(&mut c, &["SET", "l1:e", "v"]);
     assert_eq!(int(&mut c, &["EXPIRE", "l1:e", "100", "XX"]), 0);
+    // XX tient aussi avec LT, qui seul passerait (sans TTL = échéance infinie)
+    assert_eq!(int(&mut c, &["EXPIRE", "l1:e", "100", "XX", "LT"]), 0);
+    assert_eq!(int(&mut c, &["TTL", "l1:e"]), -1);
     assert_eq!(int(&mut c, &["EXPIRE", "l1:e", "100", "NX"]), 1);
     assert_eq!(int(&mut c, &["EXPIRE", "l1:e", "100", "NX"]), 0);
     assert_eq!(int(&mut c, &["EXPIRE", "l1:e", "50", "GT"]), 0);
