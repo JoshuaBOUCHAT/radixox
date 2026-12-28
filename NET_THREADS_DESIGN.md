@@ -508,12 +508,35 @@ io_uring sans pipeline, 1,98 M/s contre 2,02 en pipeline 16 ; CPU des workers à
 | fin du thread de fusion (futex) | il sonne la cloche du métier |
 | signaux | `signalfd` dans l'epoll du worker 0 |
 
+**Threads de fichiers** (`workers/files.rs`, ✅ 2026-12-28, `RADIXOX_FILE_THREADS=yes`, aussi avec
+io_uring) : un pour les saves et les suites de fichiers, un pour l'AOF s'il est activé au démarrage.
+Un appel à la fois, dans l'ordre. Mémoire fixe au registre, aucun tampon à eux. Le thread de fusion
+reste à part. Un ordre ne retient qu'un **numéro** de descripteur (io_uring prend le fichier à la
+soumission) : à l'arrêt, les files sont vidées avant la save finale.
+
+Latences, SET/GET 1:1 de 1 000 o à 80 K/s, métier sur un cœur, fichiers **en RAM** (tmpfs : isole le
+travail du métier, ne dit rien du disque), 2 passages, ms :
+
+| | p99 save | p99.9 save | p99 `everysec` | p99.9 `everysec` |
+|---|---|---|---|---|
+| anneau seul (défaut) | 0,74–0,80 | 2,04–2,05 | 2,00–2,02 | 2,38–2,40 |
+| io-wq (`RADIXOX_FILE_CPUS`) | 0,46–0,51 | 1,08–1,14 | 0,60–0,62 | 1,28–1,37 |
+| threads | 0,44–0,48 | 1,02–1,05 | 0,47–0,49 | 1,17–1,22 |
+
+À refaire sur un vrai disque au repos avant de changer le défaut (le SSD était pris ce jour-là), avec
+`always` et une save pendant l'AOF.
+
+**Valeurs froides sur disque (idée, plus tard)** : la clé reste dans l'arbre, la valeur part dans un
+fichier jetable au redémarrage. Lectures au hasard : il en faut beaucoup à la fois, donc io_uring
+(IOPOLL si le NVMe a des files de polling), sinon plusieurs threads sur une file commune ou l'AIO de
+Linux (`io_submit`, fin sur `eventfd`). `FileOrder` y gagnera une lecture ; à part des threads ci-dessus.
+
 ### 12.3 Ordre
 
 1. ✅ (2026-12-28) Liens de réplication chez les workers, sous io_uring : le métier n'a plus de socket.
 2. ✅ (2026-12-28, `RADIXOX_IO_ENGINE=epoll`) Worker epoll (`workers/epoll.rs`) ; `workers/net_tests.rs` tourne sur les deux, puis la suite d'intégration, le métier
    gardant son anneau pour les fichiers.
-3. Threads de fichiers et sommeil sur futex : plus d'io_uring du tout. Choix au lancement : io_uring
+3. Threads de fichiers ✅ ; reste le sommeil sur futex, les signaux et la fin de la fusion : plus d'io_uring du tout. Choix au lancement : io_uring
    s'il s'ouvre, sinon epoll, dit dans `INFO` et au démarrage.
 
 ---

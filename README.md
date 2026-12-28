@@ -622,7 +622,8 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_IO_ENGINE` | `io_uring` | `epoll`: the network threads use epoll instead of io_uring. Needs `RADIXOX_IO_THREADS`. The data thread still uses io_uring for files, so this does not yet run where io_uring is blocked |
 | `RADIXOX_SEND_ASYNC` | off | sends on kernel io-wq workers: more throughput without pipelining when cores are free |
 | `RADIXOX_IOWQ_WORKERS` / `RADIXOX_IOWQ_CPUS` | `1` / unset | how many io-wq workers, and on which CPUs |
-| `RADIXOX_FILE_CPUS` | unset | dump and AOF writes on io-wq workers pinned there |
+| `RADIXOX_FILE_CPUS` | unset | dump and AOF writes on io-wq workers (or on the threads below) pinned there |
+| `RADIXOX_FILE_THREADS` | `no` | `yes`: file writes and fsyncs run on our own threads instead of io_uring, one for dumps and one for the AOF if enabled |
 | `RADIXOX_SQPOLL_CPU` | unset | kernel SQPOLL thread on that CPU (burns it; helps pipelined loads) |
 | `RADIXOX_TIMEOUT` | `0` | close idle clients after N seconds |
 | `RADIXOX_MAXCLIENTS` | `10000` | connection slots (reserved virtually, resident only once used; capped by `RLIMIT_NOFILE`) |
