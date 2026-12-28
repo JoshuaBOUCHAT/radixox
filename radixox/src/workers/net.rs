@@ -21,7 +21,9 @@ use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags, sockopt};
 
 use super::bell::{Bell, Sleeper};
+use super::epoll::{self, Epoll};
 use super::region::Region;
+use super::slots::SlotSet;
 use super::spsc::{self, Consumer, Producer};
 use crate::ring::{BufRing, Builder, Cqe, Ring, Sqe, Target, flags, transient};
 use crate::uring::{Bid, Completion, ECANCELED, ENOBUFS, Slot};
@@ -34,12 +36,12 @@ const BGID: u16 = 0;
 /// Attente à vide d'un worker avant de dormir. Mesuré (2 workers, 2026-12-28) : à 0, −12 % de
 /// débit avec 6 clients (un sommeil par requête) ; à 10 µs, même débit qu'à 2 mais 61 % de CPU
 /// par worker au lieu de 45 en pipeline 16. `MWAITX` à la place de `pause` : aucun gain.
-const SPIN: Duration = Duration::from_micros(2);
+pub(super) const SPIN: Duration = Duration::from_micros(2);
 /// Celle du métier.
 pub const MASTER_SPIN: Duration = Duration::from_micros(10);
 /// File de complétions pleine (le métier est dans une longue commande) : pause entre deux
 /// essais.
-const FULL_PAUSE_NS: i64 = 50_000;
+pub(super) const FULL_PAUSE_NS: i64 = 50_000;
 
 /// Ce que le métier demande. Les pointeurs restent valides jusqu'à la complétion de l'envoi.
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +76,23 @@ pub enum Order {
 // et que seul le noyau lit.
 unsafe impl Send for Order {}
 
+/// Ce qu'un worker utilise pour ses sockets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Uring,
+    /// Là où io_uring est interdit ou trop vieux : un appel système par `recv` et `send`.
+    Epoll,
+}
+
+impl Engine {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Uring => "io_uring",
+            Self::Epoll => "epoll",
+        }
+    }
+}
+
 /// Tailles d'un worker, fixées au lancement.
 #[derive(Clone, Copy, Debug)]
 pub struct Sizes {
@@ -99,12 +118,15 @@ impl Sizes {
         Self { orders: 2048, done: 2048, sq: 256, cq: 2048, slots, bufs }
     }
 
-    fn region(&self) -> usize {
-        Region::cost::<Shared>(1)
-            + Region::cost::<Thread>(1)
+    fn region(&self, engine: Engine) -> usize {
+        let own = match engine {
+            Engine::Uring => Region::cost::<Thread>(1) + 2 * SlotSet::cost(self.slots),
+            Engine::Epoll => Region::cost::<Epoll>(1) + Epoll::cost(self.slots),
+        };
+        own + Region::cost::<Shared>(1)
+            + Region::cost::<Start>(1)
             + spsc::cost::<Order>(self.orders)
             + spsc::cost::<Completion>(self.done)
-            + 2 * SlotSet::cost(self.slots)
             + Region::stack_cost(STACK)
     }
 }
@@ -130,38 +152,44 @@ struct Worker {
     /// Ordres ou tampons écrits depuis le dernier [`Pool::flush`].
     dirty: bool,
     shared: NonNull<Shared>,
-    thread: NonNull<Thread>,
+    thread: State,
+    /// Worker epoll : ce qui le réveille, à la place du futex.
+    wake: Option<RawFd>,
     // Rendus après `Drop`, qui a attendu la fin du thread et fermé l'anneau.
     bufs: BufRing,
     _region: Region,
 }
 
 impl Worker {
-    fn start(sizes: &Sizes) -> Result<Self, Errno> {
-        let mut region = Region::new(sizes.region())?;
-        // Désactivé jusqu'à ce que le thread en prenne possession (`SINGLE_ISSUER`).
-        let ring = Builder::new().single_issuer().defer_taskrun().taskrun_flag().cqsize(sizes.cq).disabled().build(sizes.sq)?;
-        ring.register_files_sparse(sizes.slots)?;
-        let bufs = BufRing::new(&ring, sizes.bufs, BGID)?;
-
+    fn start(sizes: &Sizes, engine: Engine) -> Result<Self, Errno> {
+        let mut region = Region::new(sizes.region(engine))?;
         let shared = region.take::<Shared>(1).ok_or(Errno::NOMEM)?;
-        let state = region.take::<MaybeUninit<Thread>>(1).ok_or(Errno::NOMEM)?.cast::<Thread>();
         // SAFETY: les moitiés des files, la pile et l'état vivent dans la région, rendue après
         // la fin du thread (`Drop`).
         let ((orders, rx), (tx, done)) = unsafe {
             (spsc::new(&mut region, sizes.orders).ok_or(Errno::NOMEM)?, spsc::new(&mut region, sizes.done).ok_or(Errno::NOMEM)?)
         };
-        let starving = SlotSet::new(&mut region, sizes.slots).ok_or(Errno::NOMEM)?;
-        let cancelled = SlotSet::new(&mut region, sizes.slots).ok_or(Errno::NOMEM)?;
+        let (thread, bufs, wake) = match engine {
+            Engine::Uring => {
+                let (t, bufs) = Thread::new(&mut region, sizes, rx, tx)?;
+                (State::Uring(put(&mut region, t)?), bufs, None)
+            }
+            Engine::Epoll => {
+                let bufs = BufRing::unregistered(sizes.bufs)?;
+                let t = Epoll::new(&mut region, sizes, &bufs, rx, tx)?;
+                let wake = t.wake_fd();
+                (State::Epoll(put(&mut region, t)?), bufs, Some(wake))
+            }
+        };
         let stack = region.take_stack(STACK)?;
-        let provided = bufs.tail();
-        let w = Self { orders, done, dirty: false, shared, thread: state, bufs, _region: region };
-        // SAFETY: `state` est à nous jusqu'à `spawn`, puis au thread jusqu'à sa sortie ; tout
+        let start = region.take::<Start>(1).ok_or(Errno::NOMEM)?;
+        let w = Self { orders, done, dirty: false, shared, thread, wake, bufs, _region: region };
+        // SAFETY: `thread` est à nous jusqu'à `spawn`, puis au thread jusqu'à sa sortie ; tout
         // ce qu'il touche vit dans la région. `run` suit les règles de `thread`.
         unsafe {
-            state.write(Thread { ring, rx, tx, shared, held: None, close_queued: false, starving, cancelled, provided, taken: 0 });
+            start.write(Start { state: thread, shared });
             // En cas d'échec, `Drop` de `w` trouve `tid` à 0 : il ferme seulement l'anneau.
-            with_signals_blocked(|| thread::spawn(stack, &shared.as_ref().tid, run, state.as_ptr().cast()))?;
+            with_signals_blocked(|| thread::spawn(stack, &shared.as_ref().tid, run, start.as_ptr().cast()))?;
         }
         Ok(w)
     }
@@ -178,6 +206,14 @@ impl Worker {
         }
     }
 
+    /// Réveil immédiat, après [`Bell::must_ring`].
+    fn ring_now(&self) {
+        match self.wake {
+            None => self.shared().bell.ring_now(),
+            Some(fd) => epoll::ring(fd),
+        }
+    }
+
     fn order(&mut self, order: Order) -> Result<(), Errno> {
         self.dirty = true;
         while self.orders.push(order).is_err() {
@@ -186,7 +222,7 @@ impl Worker {
             self.bufs.publish();
             self.orders.publish();
             if self.shared().bell.must_ring() {
-                self.shared().bell.ring_now();
+                self.ring_now();
             }
             rustix::thread::sched_yield();
         }
@@ -200,10 +236,16 @@ impl Drop for Worker {
             self.orders.publish();
             // Un réveil déjà dû est peut-être resté dans une SQ que personne ne soumettra plus.
             self.shared().bell.ring_always();
+            self.ring_now();
         }
         thread::join(&self.shared().tid);
         // SAFETY: thread sorti (ou jamais lancé) : son état est à nous, écrit dans `start`.
-        unsafe { self.thread.drop_in_place() };
+        unsafe {
+            match self.thread {
+                State::Uring(t) => t.drop_in_place(),
+                State::Epoll(t) => t.drop_in_place(),
+            }
+        }
     }
 }
 
@@ -213,12 +255,12 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn start(workers: usize, sizes: Sizes) -> Result<Self, Errno> {
+    pub fn start(workers: usize, sizes: Sizes, engine: Engine) -> Result<Self, Errno> {
         // Ailleurs, `thread::spawn` exécute sur place : le worker ne rendrait jamais la main.
         if !cfg!(target_arch = "x86_64") {
             return Err(Errno::NOSYS);
         }
-        Ok(Self { workers: (0..workers).map(|_| Worker::start(&sizes)).collect::<Result<_, _>>()? })
+        Ok(Self { workers: (0..workers).map(|_| Worker::start(&sizes, engine)).collect::<Result<_, _>>()? })
     }
 
     /// Numéro de thread du worker `w` (affinité).
@@ -253,6 +295,10 @@ impl Pool {
             w.orders.publish();
             let bell = &w.shared().bell;
             if !bell.must_ring() {
+                continue;
+            }
+            if w.wake.is_some() {
+                w.ring_now();
                 continue;
             }
             if alone.is_none() && ring.sq_is_empty() {
@@ -334,7 +380,6 @@ struct Thread {
     ring: Ring,
     rx: Consumer<Order>,
     tx: Producer<Completion>,
-    shared: NonNull<Shared>,
     /// Complétion prise au noyau, sans place dans `tx`.
     held: Option<Completion>,
     /// Un `close` est en SQ : à exécuter avant de réutiliser son slot.
@@ -349,79 +394,63 @@ struct Thread {
     taken: u16,
 }
 
-/// Ensemble de slots, dans la région du worker.
-struct SlotSet {
-    words: NonNull<[u64]>,
-    len: u32,
+/// État d'un worker, dans sa région.
+#[derive(Clone, Copy)]
+enum State {
+    Uring(NonNull<Thread>),
+    Epoll(NonNull<Epoll>),
 }
 
-impl SlotSet {
-    /// Un slot de plus que la table : une pose ratée rend sa réception en erreur.
-    const fn words(slots: u32) -> usize {
-        slots as usize / 64 + 1
-    }
+/// Pose `v` dans la région ; à détruire à la main (`Worker::drop`).
+fn put<T>(region: &mut Region, v: T) -> Result<NonNull<T>, Errno> {
+    let at = region.take::<MaybeUninit<T>>(1).ok_or(Errno::NOMEM)?.cast::<T>();
+    // SAFETY: emplacement aligné, à nous.
+    unsafe { at.write(v) };
+    Ok(at)
+}
 
-    fn cost(slots: u32) -> usize {
-        Region::cost::<u64>(Self::words(slots))
-    }
+/// Argument du thread.
+struct Start {
+    state: State,
+    shared: NonNull<Shared>,
+}
 
-    fn new(region: &mut Region, slots: u32) -> Option<Self> {
-        let n = Self::words(slots);
-        Some(Self { words: NonNull::slice_from_raw_parts(region.take::<u64>(n)?, n), len: 0 })
-    }
-
-    fn words_mut(&mut self) -> &mut [u64] {
-        // SAFETY: pris à zéro dans la région, qui survit au thread ; à nous seuls.
-        unsafe { self.words.as_mut() }
-    }
-
-    fn insert(&mut self, slot: Slot) {
-        let (w, bit) = (slot as usize / 64, 1 << (slot % 64));
-        let new = self.words_mut()[w] & bit == 0;
-        self.words_mut()[w] |= bit;
-        self.len += new as u32;
-    }
-
-    /// Vrai s'il y était.
-    fn remove(&mut self, slot: Slot) -> bool {
-        // cas courant : personne
-        if self.len == 0 {
-            return false;
-        }
-        let (w, bit) = (slot as usize / 64, 1 << (slot % 64));
-        let had = self.words_mut()[w] & bit != 0;
-        self.words_mut()[w] &= !bit;
-        self.len -= had as u32;
-        had
-    }
-
-    fn pop(&mut self) -> Option<Slot> {
-        if self.len == 0 {
-            return None;
-        }
-        let w = self.words_mut().iter().position(|&w| w != 0)?;
-        let slot = w as Slot * 64 + self.words_mut()[w].trailing_zeros();
-        self.remove(slot);
-        Some(slot)
+/// Après avoir publié pour le métier : le réveille s'il dort.
+pub(super) fn wake_master() {
+    if MASTER.must_ring() {
+        MASTER.ring_now();
     }
 }
 
 extern "C" fn run(arg: *mut u8) {
     // SAFETY: état à ce thread seul jusqu'à sa sortie ; les mots partagés lui survivent.
-    let (t, shared) = unsafe {
-        let t = &mut *arg.cast::<Thread>();
-        let shared = t.shared.as_ref();
-        (t, shared)
+    let (end, shared) = unsafe {
+        let start = &*arg.cast::<Start>();
+        let shared = start.shared.as_ref();
+        let end = match start.state {
+            State::Uring(mut t) => t.as_mut().serve(&shared.bell),
+            State::Epoll(mut t) => t.as_mut().serve(&shared.bell),
+        };
+        (end, shared)
     };
-    if let Err(e) = t.serve(&shared.bell) {
+    if let Err(e) = end {
         shared.failed.store(e.raw_os_error() as u32, Ordering::Release);
-        if MASTER.must_ring() {
-            MASTER.ring_now();
-        }
+        wake_master();
     }
 }
 
 impl Thread {
+    fn new(region: &mut Region, sizes: &Sizes, rx: Consumer<Order>, tx: Producer<Completion>) -> Result<(Self, BufRing), Errno> {
+        // Désactivé jusqu'à ce que le thread en prenne possession (`SINGLE_ISSUER`).
+        let ring = Builder::new().single_issuer().defer_taskrun().taskrun_flag().cqsize(sizes.cq).disabled().build(sizes.sq)?;
+        ring.register_files_sparse(sizes.slots)?;
+        let bufs = BufRing::new(&ring, sizes.bufs, BGID)?;
+        let mut set = || SlotSet::new(region, sizes.slots).ok_or(Errno::NOMEM);
+        let (starving, cancelled) = (set()?, set()?);
+        let provided = bufs.tail();
+        Ok((Self { ring, rx, tx, held: None, close_queued: false, starving, cancelled, provided, taken: 0 }, bufs))
+    }
+
     /// Rend `Ok` sur [`Order::Stop`].
     fn serve(&mut self, bell: &Bell) -> Result<(), Errno> {
         self.ring.enable()?;
@@ -450,7 +479,7 @@ impl Thread {
             if busy || self.spin() {
                 continue;
             }
-            let (rx, starving) = (&mut self.rx, self.starving.len > 0);
+            let (rx, starving) = (&mut self.rx, !self.starving.is_empty());
             let (provided, taken) = (self.provided, self.taken);
             // un tampon rendu nous réveille comme un ordre (`Pool::flush`)
             let idle = || rx.is_empty() && !(starving && buffers_left(provided, taken));
@@ -479,14 +508,17 @@ impl Thread {
 
     /// Des réceptions attendent un tampon et il y en a un.
     fn can_feed(&self) -> bool {
-        self.starving.len > 0 && buffers_left(self.provided, self.taken)
+        !self.starving.is_empty() && buffers_left(self.provided, self.taken)
     }
 
     /// Relance les réceptions affamées si des tampons sont revenus.
     fn feed(&mut self) -> Result<(), Errno> {
         if self.can_feed() {
-            while let Some(slot) = self.starving.pop() {
+            let mut at = 0;
+            while let Some(slot) = self.starving.next(at) {
+                self.starving.remove(slot);
                 self.push(&recv(slot))?;
+                at = slot;
             }
         }
         Ok(())
@@ -548,9 +580,7 @@ impl Thread {
         }
         if any {
             self.tx.publish();
-            if MASTER.must_ring() {
-                MASTER.ring_now();
-            }
+            wake_master();
         }
         Ok(any)
     }

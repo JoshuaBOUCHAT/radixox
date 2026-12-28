@@ -69,6 +69,8 @@ pub struct Config {
     /// Workers d'I/O (`RADIXOX_IO_THREADS`, `crate::workers`) : ils reçoivent et envoient à
     /// la place du métier ; 0 : aucun. Les tampons sont partagés entre eux (`BufPool::new`).
     pub io_workers: u8,
+    /// Ce qui fait les E/S réseau, pour `INFO`.
+    pub io_engine: &'static str,
     /// Frame incomplète d'une connexion, au plus (`client-query-buffer-limit`).
     pub query_limit: usize,
     /// Commandes par tour de boucle, au plus (garde-fou du budget de tour).
@@ -252,6 +254,7 @@ impl Default for Config {
             buf_size: 32 << 10,
             recv_oneshot: false,
             io_workers: 0,
+            io_engine: "io_uring",
             query_limit: journal::MAX_FRAME,
             // Taille d'une tranche de tour : entre deux tranches, les réponses des
             // connexions qui ont fini partent (la boucle rappelle `run_batch`).
@@ -3734,7 +3737,7 @@ impl Core {
             }
             After::Info => {
                 let mut info = String::new();
-                crate::exec::info_server(&mut info, self.cfg.io_workers);
+                crate::exec::info_server(&mut info, self.cfg.io_workers, self.cfg.io_engine);
                 self.persist.info(self.now, self.sync_loading(), &mut info);
                 match (&self.aof, &self.journal) {
                     (Some(w), Some(j)) => w.info(j, &mut info),

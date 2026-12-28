@@ -82,17 +82,23 @@ impl<T: Copy> Producer<T> {
     /// Écrit `v`, sans le montrer avant [`publish`](Self::publish).
     #[inline]
     pub fn push(&mut self, v: T) -> Result<(), Full<T>> {
-        if self.tail.wrapping_sub(self.head) > self.mask {
-            // SAFETY: compteur vivant (contrat de `new`).
-            self.head = unsafe { self.sh.head.as_ref() }.0.load(Ordering::Acquire);
-            if self.tail.wrapping_sub(self.head) > self.mask {
-                return Err(Full(v));
-            }
+        if !self.has_room() {
+            return Err(Full(v));
         }
         // SAFETY: case rendue par le consommateur (Acquire ci-dessus), dans le tableau.
         unsafe { self.slots.add((self.tail & self.mask) as usize).write(v) };
         self.tail = self.tail.wrapping_add(1);
         Ok(())
+    }
+
+    /// Un [`push`](Self::push) réussira.
+    #[inline]
+    pub fn has_room(&mut self) -> bool {
+        if self.tail.wrapping_sub(self.head) > self.mask {
+            // SAFETY: compteur vivant (contrat de `new`).
+            self.head = unsafe { self.sh.head.as_ref() }.0.load(Ordering::Acquire);
+        }
+        self.tail.wrapping_sub(self.head) <= self.mask
     }
 
     /// Montre tout ce qui est écrit. Ensuite seulement, [`Bell::must_ring`](super::bell::Bell::must_ring).

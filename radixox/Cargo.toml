@@ -37,7 +37,7 @@ hashbrown = "0.17.0"
 radixox-mem = { path = "../radixox-mem", version = "0.7.0", features = ["export"], optional = true }
 # signalfd4 en appel direct (absent de rustix).
 sc = "0.2"
-rustix = { version = "1.1", default-features = false, features = ["alloc", "fs", "time", "rand", "net", "process", "thread", "io_uring", "mm"] }
+rustix = { version = "1.1", default-features = false, features = ["alloc", "fs", "time", "rand", "net", "process", "thread", "io_uring", "mm", "event"] }
 crc32fast = { version = "1.4", default-features = false }
 zstd-safe = { version = "8.1", default-features = false, features = ["experimental"] }
 

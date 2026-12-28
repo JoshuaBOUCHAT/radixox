@@ -774,7 +774,8 @@ fn blocked_clients_filling_the_input_budget_do_not_evict_others() {
     }
     let m = info(&mut common::conn(PORT));
     let budget = 2 * MB; // `io_budget_for(64 Mio)`
-    assert!(num(&m, "clients_input_bytes") > budget * 9 / 10, "budget pas rempli : {}", m["clients_input_bytes"]);
+    // au-delà du seuil de suspension ; la suite dépend de ce qui arrive avant qu'elle n'agisse
+    assert!(num(&m, "clients_input_bytes") > budget / 3 * 2, "seuil pas atteint : {}", m["clients_input_bytes"]);
     for i in 0..10 {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

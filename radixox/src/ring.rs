@@ -299,6 +299,15 @@ impl BufRing {
     /// Anneau de `count` tampons au moins, enregistré dans `ring` sous `bgid`. À garder plus
     /// longtemps que `ring`.
     pub fn new(ring: &Ring, count: u16, bgid: u16) -> Result<Self> {
+        Self::build(Some((ring, bgid)), count)
+    }
+
+    /// Le même, lu par nous ([`reader`](Self::reader)).
+    pub fn unregistered(count: u16) -> Result<Self> {
+        Self::build(None, count)
+    }
+
+    fn build(ring: Option<(&Ring, u16)>, count: u16) -> Result<Self> {
         let entries = (count as u32).next_power_of_two().max(1) as u16;
         let layout = alloc::alloc::Layout::from_size_align(entries as usize * size_of::<BufRingEntry>(), 4096).map_err(|_| Errno::INVAL)?;
         // SAFETY: taille non nulle ; rendue dans `Drop`.
@@ -306,9 +315,16 @@ impl BufRing {
         assert!(!base.is_null(), "allocation de l'anneau de tampons");
         // l'échec de l'enregistrement rend la mémoire
         let br = Self { base, mask: entries - 1, tail: 0, layout };
-        // SAFETY: `base` vit plus longtemps que l'anneau (contrat de l'appelant).
-        unsafe { ring.register_buf_ring(base, entries, bgid, PBUF_RING_INC)? };
+        if let Some((ring, bgid)) = ring {
+            // SAFETY: `base` vit plus longtemps que l'anneau (contrat de l'appelant).
+            unsafe { ring.register_buf_ring(base, entries, bgid, PBUF_RING_INC)? };
+        }
         Ok(br)
+    }
+
+    /// Côté lecteur, à la place du noyau. Un seul, qui ne survit pas à `self`.
+    pub fn reader(&self) -> BufReader {
+        BufReader { base: self.base, tail: self.tail(), mask: self.mask, head: 0, off: 0 }
     }
 
     /// Ajoute le tampon `bid` en queue, visible du noyau après [`publish`](Self::publish).
@@ -331,6 +347,53 @@ impl BufRing {
     pub fn publish(&self) {
         // SAFETY: anneau vivant aussi longtemps que `self`.
         unsafe { buf_ring_tail(self.base) }.store(self.tail, Ordering::Release);
+    }
+}
+
+/// Lecteur d'un [`BufRing`] sans io_uring : remplit les tampons dans l'ordre, à la suite, comme
+/// `IOU_PBUF_RING_INC`.
+pub struct BufReader {
+    base: *const BufRingEntry,
+    tail: NonNull<AtomicU16>,
+    mask: u16,
+    /// Tampons finis, en tout (modulo) ; octets écrits dans le courant.
+    head: u16,
+    off: u32,
+}
+
+impl BufReader {
+    /// Il reste un tampon.
+    pub fn any(&self) -> bool {
+        // SAFETY: anneau vivant (contrat de `reader`).
+        unsafe { self.tail.as_ref() }.load(Ordering::Acquire) != self.head
+    }
+
+    /// Tampon courant : son numéro, sa place libre (jamais vide).
+    pub fn space(&self) -> Option<(u16, *mut u8, u32)> {
+        if !self.any() {
+            return None;
+        }
+        let i = (self.head & self.mask) as usize;
+        // SAFETY: entrée publiée (Acquire dans `any`), pas réécrite avant d'être finie. Champ
+        // par champ : `resv` de la première est la queue, écrite par l'autre thread.
+        let (addr, len, bid) = unsafe {
+            let e = self.base.add(i);
+            ((&raw const (*e).addr).read(), (&raw const (*e).len).read(), (&raw const (*e).bid).read())
+        };
+        Some((bid, (addr + self.off as u64) as *mut u8, len - self.off))
+    }
+
+    /// `n` octets écrits dans la place de [`space`](Self::space) ; faux : le tampon est fini.
+    pub fn took(&mut self, n: u32) -> bool {
+        let room = self.space().map_or(0, |(.., room)| room);
+        debug_assert!(n <= room);
+        if n < room {
+            self.off += n;
+            return true;
+        }
+        self.head = self.head.wrapping_add(1);
+        self.off = 0;
+        false
     }
 }
 

@@ -97,3 +97,28 @@ fn conflicting_or_invalid_settings_are_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Workers sous epoll : gros et petits échanges, réponses intactes ; sans worker, refusé au
+/// démarrage.
+#[test]
+fn epoll_engine_serves_like_io_uring() {
+    let port = common::free_port();
+    common::start_server_env(port, &[("RADIXOX_IO_THREADS", "2"), ("RADIXOX_IO_ENGINE", "epoll")]);
+    let mut conns: Vec<_> = (0..40).map(|_| common::conn(port)).collect();
+    assert_eq!(info(&mut conns[0], "io_engine"), "epoll");
+    for (i, c) in conns.iter_mut().enumerate() {
+        let val = vec![b'a' + (i % 26) as u8; 1 << (i % 22)];
+        let mut p = redis::pipe();
+        p.cmd("SET").arg(i).arg(&val).ignore();
+        (0..5).for_each(|_| drop(p.cmd("GET").arg(i)));
+        let got: Vec<Vec<u8>> = p.query(c).unwrap();
+        assert!(got.len() == 5 && got.iter().all(|g| *g == val), "client {i}");
+    }
+    let out = std::process::Command::new(common::server_bin())
+        .env("RADIXOX_PORT", common::free_port().to_string())
+        .env("RADIXOX_IO_ENGINE", "epoll")
+        .env_remove("RADIXOX_IO_THREADS")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}

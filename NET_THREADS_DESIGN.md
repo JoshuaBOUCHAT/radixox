@@ -470,7 +470,7 @@ sans anneau.
 
 ## 12. Repli epoll
 
-Conçu le 2026-12-28 sur les workers de RUNTIME_ARCH §6.6, rien de codé. But : tourner là où io_uring
+Conçu le 2026-12-28 sur les workers de RUNTIME_ARCH §6.6 ; étapes 1 et 2 faites le même jour. But : tourner là où io_uring
 est interdit (seccomp de Docker) ou trop vieux (noyau < 6.12). Pas un mode rapide : un appel système
 par `recv` et par `send`.
 
@@ -496,6 +496,9 @@ métier n'a ni anneau ni epoll : il dort sur son futex, avec le délai du procha
   même protocole (écrire, barrière, réveiller seulement s'il dort).
 - **Mémoire** : fixe, dans la région : un descripteur, un ordre d'envoi et quelques bits par slot.
 
+Mesuré une fois, machine occupée, 32 connexions, 2 workers (ordre de grandeur) : 241 K/s contre 237 à
+io_uring sans pipeline, 1,98 M/s contre 2,02 en pipeline 16 ; CPU des workers à 2–5 points près.
+
 ### 12.2 Ce que le métier fait encore dans son anneau
 
 | quoi | sans io_uring |
@@ -508,7 +511,7 @@ métier n'a ni anneau ni epoll : il dort sur son futex, avec le délai du procha
 ### 12.3 Ordre
 
 1. ✅ (2026-12-28) Liens de réplication chez les workers, sous io_uring : le métier n'a plus de socket.
-2. Worker epoll ; `workers/net_tests.rs` tourne sur les deux, puis la suite d'intégration, le métier
+2. ✅ (2026-12-28, `RADIXOX_IO_ENGINE=epoll`) Worker epoll (`workers/epoll.rs`) ; `workers/net_tests.rs` tourne sur les deux, puis la suite d'intégration, le métier
    gardant son anneau pour les fichiers.
 3. Threads de fichiers et sommeil sur futex : plus d'io_uring du tout. Choix au lancement : io_uring
    s'il s'ouvre, sinon epoll, dit dans `INFO` et au démarrage.

@@ -36,6 +36,17 @@ impl Bell {
         Sqe::futex_wake(self.0.as_ptr(), 1).flags(flags::SKIP_SUCCESS)
     }
 
+    /// Sommeil annoncé par un thread qui ne dort pas dans un anneau : relire ensuite sa file,
+    /// dormir si elle est vide, puis [`awake`](Self::awake).
+    pub fn announce(&self) {
+        self.0.store(ASLEEP, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+    }
+
+    pub fn awake(&self) {
+        self.0.store(AWAKE, Ordering::Relaxed);
+    }
+
     /// Réveil sans condition, même si un autre était déjà dû ([`must_ring`](Self::must_ring)
     /// l'a rendu, mais son SQE n'est jamais parti). Le mot d'abord : un dormeur qui n'a pas
     /// encore armé son attente la voit alors refusée (`EAGAIN`) au lieu de rater le réveil.

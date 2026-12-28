@@ -27,7 +27,7 @@ use crate::ring::{self, BufRing, Cqe, Ring, Sqe, Target, WaitArgs, flags as sqf,
 use crate::tsc;
 use crate::uring::{self, Bid, Completion, Config, Core, Op, Slot};
 use crate::workers::bell::Sleeper;
-use crate::workers::net::{self, Order, Pool};
+use crate::workers::net::{self, Engine, Order, Pool};
 
 /// Configuration de démarrage (`/proc/self/environ`, lu une fois).
 fn env(name: &str) -> Option<&'static str> {
@@ -93,8 +93,8 @@ struct Net {
 }
 
 impl Net {
-    fn start(workers: u8, cfg: &Config) -> Result<Self> {
-        let pool = Pool::start(workers as usize, net::Sizes::new(cfg.max_conn, cfg.bufs))
+    fn start(workers: u8, cfg: &Config, engine: Engine) -> Result<Self> {
+        let pool = Pool::start(workers as usize, net::Sizes::new(cfg.max_conn, cfg.bufs), engine)
             .map_err(|e| Error::new(Some(e.into()), format!("workers d'I/O : {e}")))?;
         Ok(Self { pool, io: vec![0; cfg.max_conn as usize], sleeper: Pool::sleeper(ud(K_BELL, 0)) })
     }
@@ -168,6 +168,17 @@ fn io_threads() -> Result<u8> {
     match other {
         Some(k) if n > 0 => Err(Error::msg(format!("RADIXOX_IO_THREADS et {k} : l'un ou l'autre"))),
         _ => Ok(n),
+    }
+}
+
+/// `RADIXOX_IO_ENGINE` : `io_uring` (défaut) ou `epoll`, pour les workers d'I/O. L'anneau du
+/// métier (fichiers, signaux) reste io_uring.
+fn io_engine(workers: u8) -> Result<Engine> {
+    match env("RADIXOX_IO_ENGINE").map(str::trim) {
+        None | Some("" | "io_uring") => Ok(Engine::Uring),
+        Some("epoll") if workers > 0 => Ok(Engine::Epoll),
+        Some("epoll") => Err(Error::msg("RADIXOX_IO_ENGINE=epoll : il faut des workers (RADIXOX_IO_THREADS)".to_string())),
+        Some(v) => Err(Error::msg(format!("RADIXOX_IO_ENGINE : {v:?} (attendu io_uring ou epoll)"))),
     }
 }
 
@@ -1288,6 +1299,7 @@ pub fn main() -> Result<()> {
     };
 
     let io_workers = io_threads()?;
+    let engine = io_engine(io_workers)?;
     let sqpoll = sqpoll_from_env();
     let ring = build_ring(sqpoll)?;
     if let Some((cpu, idle)) = sqpoll {
@@ -1320,6 +1332,7 @@ pub fn main() -> Result<()> {
         cfg.bufs = n.max(1);
     }
     cfg.io_workers = io_workers;
+    cfg.io_engine = engine.name();
     cfg.bufs = cfg.bufs.max(uring::min_bufs(io_workers));
     if let Some(kb) = env("RADIXOX_RING_BUF_KB").and_then(|v| v.parse::<u32>().ok()) {
         cfg.buf_size = kb.max(4) << 10;
@@ -1453,9 +1466,9 @@ pub fn main() -> Result<()> {
     let net = match io_workers {
         0 => None,
         n => {
-            let net = Net::start(n, &cfg)?;
+            let net = Net::start(n, &cfg, engine)?;
             place_workers(&net.pool, n, &all_cpus);
-            rx_println!("I/O : {n} worker(s)");
+            rx_println!("I/O : {n} worker(s), {}", engine.name());
             Some(net)
         }
     };

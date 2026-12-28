@@ -1388,6 +1388,8 @@ NET_THREADS_DESIGN.
   premier, puis sur le suivant, puis au moins chargé (`IO_FILL`).
 - **Anneaux** : `SINGLE_ISSUER | DEFER_TASKRUN | TASKRUN_FLAG`, créés désactivés, activés par leur
   worker (le seul émetteur est toujours le même thread).
+- **Sans io_uring** : `RADIXOX_IO_ENGINE=epoll`, mêmes ordres et mêmes complétions
+  (`workers/epoll.rs`, NET_THREADS_DESIGN §12). L'anneau du métier, lui, reste io_uring.
 - **Réveil** (`workers/bell.rs`) : en fin de tranche, seulement les workers qui dorment et qui ont du
   travail ; `futex_wake` s'il n'y en a qu'un et rien d'autre à soumettre, sinon un SQE
   `FUTEX_WAKE` par worker dans l'`enter` du tour. Avant de dormir, un worker tourne à vide 2 µs, le

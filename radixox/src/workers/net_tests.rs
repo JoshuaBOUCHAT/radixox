@@ -11,7 +11,7 @@ use std::time::Instant;
 use rustix::io::Errno;
 
 use super::bell::Sleeper;
-use super::net::{Order, Pool, Sizes};
+use super::net::{Engine, Order, Pool, Sizes};
 use crate::ring::{Builder, Ring, WaitArgs, enter};
 use crate::uring::{Bid, Completion, ECANCELED, Slot};
 
@@ -54,9 +54,9 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(workers: usize, sizes: Sizes) -> Self {
+    fn new(engine: Engine, workers: usize, sizes: Sizes) -> Self {
         crate::tsc::init();
-        let mut pool = Pool::start(workers, sizes).unwrap();
+        let mut pool = Pool::start(workers, sizes, engine).unwrap();
         let mut bufs: Vec<Box<[u8]>> = (0..workers * sizes.bufs as usize).map(|_| vec![0; BUF].into_boxed_slice()).collect();
         for (i, b) in bufs.iter_mut().enumerate() {
             pool.provide(i / sizes.bufs as usize, i as Bid, b.as_mut_ptr(), BUF as u32);
@@ -228,8 +228,8 @@ fn client(mut s: TcpStream, seed: u64, total: usize) {
     assert!(back == data, "client {seed} : {} octets relus sur {total}, ou différents", back.len());
 }
 
-fn echo_all(workers: usize, sizes: Sizes, conns: u32, total: usize) -> Rig {
-    let mut rig = Rig::new(workers, sizes);
+fn echo_all(engine: Engine, workers: usize, sizes: Sizes, conns: u32, total: usize) -> Rig {
+    let mut rig = Rig::new(engine, workers, sizes);
     let clients: Vec<_> = (0..conns)
         .map(|slot| {
             let s = rig.open(slot, slot as usize % workers);
@@ -248,25 +248,22 @@ fn echo_all(workers: usize, sizes: Sizes, conns: u32, total: usize) -> Rig {
     rig
 }
 
-#[test]
-fn echo_with_room() {
-    echo_all(2, ROOMY, 32, 1 << 20);
+fn echo_with_room(engine: Engine) {
+    echo_all(engine, 2, ROOMY, 32, 1 << 20);
 }
 
 /// Files de 4 cases et 2 tampons par worker : chaque file se remplit, les tampons manquent,
 /// et rien ne se perd ni ne se bloque.
-#[test]
-fn echo_with_queues_and_buffers_full() {
-    let rig = echo_all(3, TIGHT, 24, 256 << 10);
+fn echo_with_queues_and_buffers_full(engine: Engine) {
+    let rig = echo_all(engine, 3, TIGHT, 24, 256 << 10);
     assert!(rig.starvations > 0, "les tampons n'ont jamais manqué");
 }
 
 /// Un client qui ne lit pas : l'envoi reste en vol, s'annule, et le slot resservi aussitôt
 /// appartient au nouveau client.
-#[test]
-fn a_stuck_send_is_cancelled_and_its_slot_reused() {
+fn a_stuck_send_is_cancelled_and_its_slot_reused(engine: Engine) {
     const SLOT: Slot = 3;
-    let mut rig = Rig::new(1, ROOMY);
+    let mut rig = Rig::new(engine, 1, ROOMY);
     for round in 0..50u8 {
         let mut stuck = rig.open(SLOT, 0);
         let big = vec![round; 32 << 20];
@@ -307,8 +304,7 @@ fn a_stuck_send_is_cancelled_and_its_slot_reused() {
     }
 }
 
-#[test]
-fn sendmsg_gathers_its_pieces() {
+fn sendmsg_gathers_its_pieces(engine: Engine) {
     #[repr(C)]
     struct IoVec(*const u8, usize);
     /// `struct msghdr` du noyau.
@@ -322,29 +318,34 @@ fn sendmsg_gathers_its_pieces() {
         controllen: usize,
         flags: u32,
     }
-    let mut rig = Rig::new(1, ROOMY);
+    let mut rig = Rig::new(engine, 1, ROOMY);
     let mut client = rig.open(0, 0);
     let (a, b) = (pattern(1, 100_000), pattern(2, 77));
-    let iov = [IoVec(a.as_ptr(), a.len()), IoVec(b.as_ptr(), b.len())];
-    let msg = MsgHdr { name: 0, namelen: 0, iov: iov.as_ptr(), iovlen: iov.len(), control: 0, controllen: 0, flags: 0 };
-    rig.pool.order(0, Order::SendMsg { slot: 0, msg: (&raw const msg).cast() }).unwrap();
     let total = a.len() + b.len();
     let reader = std::thread::spawn(move || {
         let mut back = vec![0; total];
         client.read_exact(&mut back).unwrap();
         (back, client)
     });
-    match rig.next() {
-        Completion::Send { slot: 0, res } => assert_eq!(res as usize, total),
-        c => panic!("{c:?}"),
+    // un envoi peut être partiel : la suite repart du bon octet, comme dans le cœur
+    let mut sent = 0;
+    while sent < total {
+        let (i, j) = (sent.min(a.len()), sent.saturating_sub(a.len()));
+        let iov = [IoVec(a[i..].as_ptr(), a.len() - i), IoVec(b[j..].as_ptr(), b.len() - j)];
+        let msg = MsgHdr { name: 0, namelen: 0, iov: iov.as_ptr(), iovlen: iov.len(), control: 0, controllen: 0, flags: 0 };
+        rig.pool.order(0, Order::SendMsg { slot: 0, msg: (&raw const msg).cast() }).unwrap();
+        match rig.next() {
+            Completion::Send { slot: 0, res: res @ 1.. } => sent += res as usize,
+            c => panic!("{c:?}"),
+        }
+        assert!(engine == Engine::Epoll || sent == total, "io_uring attend la fin");
     }
     assert!(reader.join().unwrap().0 == [a, b].concat());
 }
 
 /// Un descripteur qui ne s'installe pas : la réception finit en erreur, le worker continue.
-#[test]
-fn a_failed_open_ends_its_reception() {
-    let mut rig = Rig::new(1, ROOMY);
+fn a_failed_open_ends_its_reception(engine: Engine) {
+    let mut rig = Rig::new(engine, 1, ROOMY);
     let out_of_table = ROOMY.slots;
     let fd = TcpStream::connect(rig.listener.local_addr().unwrap()).unwrap().into_raw_fd();
     rig.pool.order(0, Order::Open { slot: out_of_table, fd }).unwrap();
@@ -356,10 +357,9 @@ fn a_failed_open_ends_its_reception() {
 
 /// Réception affamée (tampons gardés par le métier) : pas de bruit, elle s'annule, se relance,
 /// et reprend toute seule quand un tampon revient, sans octet perdu.
-#[test]
-fn a_starved_reception_waits_cancels_and_resumes() {
+fn a_starved_reception_waits_cancels_and_resumes(engine: Engine) {
     for round in 0..50 {
-        let mut rig = Rig::new(1, Sizes { bufs: 2, ..ROOMY });
+        let mut rig = Rig::new(engine, 1, Sizes { bufs: 2, ..ROOMY });
         let (mut greedy, mut hungry) = (rig.open(0, 0), rig.open(1, 0));
         greedy.write_all(&pattern(1, 2 * BUF)).unwrap();
         let mut held = Vec::new();
@@ -396,10 +396,9 @@ fn a_starved_reception_waits_cancels_and_resumes() {
 }
 
 /// Connexion sortante : établie puis reçue, ou refusée ; le slot ressert.
-#[test]
-fn connects_out() {
+fn connects_out(engine: Engine) {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, addr::SocketAddrArg, socket_with};
-    let mut rig = Rig::new(1, ROOMY);
+    let mut rig = Rig::new(engine, 1, ROOMY);
     let live = rig.listener.local_addr().unwrap();
     // port libéré tout de suite : personne n'écoute
     let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
@@ -430,10 +429,9 @@ fn connects_out() {
 }
 
 /// Le worker accepte : une à une, puis en continu jusqu'à l'annulation.
-#[test]
-fn accepts_one_then_many() {
+fn accepts_one_then_many(engine: Engine) {
     use std::os::fd::AsRawFd;
-    let mut rig = Rig::new(1, ROOMY);
+    let mut rig = Rig::new(engine, 1, ROOMY);
     let (addr, listener) = (rig.listener.local_addr().unwrap(), rig.listener.as_raw_fd());
     let _clients: Vec<_> = (0..5).map(|_| TcpStream::connect(addr).unwrap()).collect();
     let accepted = |rig: &mut Rig, want_more: bool| match rig.next() {
@@ -456,12 +454,11 @@ fn accepts_one_then_many() {
 
 /// Arrêt avec des opérations en vol : tout est annulé, attendu, et la mémoire rendue. Le
 /// thread ne reçoit aucun signal.
-#[test]
-fn stopping_waits_for_what_is_in_flight() {
+fn stopping_waits_for_what_is_in_flight(engine: Engine) {
     crate::tsc::init();
     let before = radixox_lib::pages::charged();
     for _ in 0..20 {
-        let mut rig = Rig::new(2, ROOMY);
+        let mut rig = Rig::new(engine, 2, ROOMY);
         let status = std::fs::read_to_string(std::format!("/proc/self/task/{}/status", rig.pool.tid(1))).unwrap();
         let blocked = status.lines().find_map(|l| l.strip_prefix("SigBlk:")).unwrap().trim();
         // tous, sauf SIGKILL (9) et SIGSTOP (19), que le noyau ne laisse pas bloquer
@@ -483,4 +480,28 @@ fn stopping_waits_for_what_is_in_flight() {
     }
     let after = radixox_lib::pages::charged();
     assert!(after <= before + (1 << 20), "mémoire non rendue : {before} -> {after}");
+}
+
+/// Chaque test sur les deux moteurs : même contrat.
+macro_rules! on_both {
+    ($($name:ident)*) => {
+        mod uring {
+            $(#[test] fn $name() { super::$name(super::Engine::Uring) })*
+        }
+        mod epoll {
+            $(#[test] fn $name() { super::$name(super::Engine::Epoll) })*
+        }
+    };
+}
+
+on_both! {
+    echo_with_room
+    echo_with_queues_and_buffers_full
+    a_stuck_send_is_cancelled_and_its_slot_reused
+    sendmsg_gathers_its_pieces
+    a_failed_open_ends_its_reception
+    a_starved_reception_waits_cancels_and_resumes
+    connects_out
+    accepts_one_then_many
+    stopping_waits_for_what_is_in_flight
 }
