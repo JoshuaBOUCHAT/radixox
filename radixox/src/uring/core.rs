@@ -3013,9 +3013,13 @@ impl Core {
     /// maxmemory` à la baisse, tant que l'éviction n'a pas rattrapé. Avant le 2026-12-21, le
     /// registre devait être sous la limite des données (réserve comptée deux fois) : sous
     /// éviction il oscille autour, et BGSAVE était refusé au hasard sur une base pleine.
+    /// Le crédit de réemploi compte **entier**, pas pour ce que la table tient à cet instant :
+    /// il est déjà hors de la limite, et le GC qui prend un bloc fait fondre la table sans que
+    /// le registre bouge (refus au hasard, rares, jusqu'au 2026-12-28).
     fn save_room_free(&self, reserve: u64) -> bool {
         self.oom_limit().is_none_or(|limit| {
-            let used = (radixox_lib::pages::charged() + self.file_cache).saturating_sub(window::admission_reusable(self.recycle_credit()));
+            let limit = limit + self.recycle_credit();
+            let used = (radixox_lib::pages::charged() + self.file_cache).saturating_sub(window::admission_reusable(0));
             let extra = reserve.saturating_sub(self.cfg.save_reserve);
             used <= limit + STRICT_GRAIN + self.cfg.save_reserve + self.save_mem_held() && (extra == 0 || used + extra <= limit + STRICT_GRAIN)
         })
