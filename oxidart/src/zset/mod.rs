@@ -153,10 +153,13 @@ impl ZSet {
         let (a, b) = (encode_score(min.value), encode_score(max.value));
         let (lo, hi) = match self {
             Self::Large(z) => (z.score_bound(a, min.excl) as usize, z.score_bound(b, !max.excl) as usize),
-            Self::Small(_) => (
-                self.lower_bound(|s, _| if min.excl { a < s } else { a <= s }.then_some(Ordering::Less).unwrap_or(Ordering::Greater)),
-                self.lower_bound(|s, _| if max.excl { b <= s } else { b < s }.then_some(Ordering::Less).unwrap_or(Ordering::Greater)),
-            ),
+            Self::Small(_) => {
+                // premier rang de score > x, ou ≥ x si `or_equal`
+                let first_past = |x: u64, or_equal: bool| {
+                    self.lower_bound(|s, _| if s > x || (or_equal && s == x) { Ordering::Less } else { Ordering::Greater })
+                };
+                (first_past(a, !min.excl), first_past(b, max.excl))
+            }
         };
         (lo, hi.max(lo))
     }

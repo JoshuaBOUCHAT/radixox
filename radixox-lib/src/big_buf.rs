@@ -80,7 +80,7 @@ impl BigBuf {
         // Registre des pages : la capacité entière (au plus 2 × ce qui est écrit), comptée
         // au `mremap` plutôt qu'à chaque écriture.
         crate::pages::charge(cap - self.cap);
-        self.ptr = p as *mut u8;
+        self.ptr = p;
         self.cap = cap;
     }
 

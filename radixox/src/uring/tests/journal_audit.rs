@@ -71,7 +71,7 @@ fn huge_spop_count_is_replayable() {
     let last = [(n - 1).to_string(), "reste".into()];
     for m in ["0", &last[0], &last[1]] {
         let mut out = Vec::new();
-        let mut client = Client::new();
+        let mut client = Client::accept();
         client.authed = true;
         let raw = resp(&["SADD".into(), "s".into(), m.into()]);
         let radixox_lib::cmd::Parse::Done(cmd, _) = radixox_lib::cmd::Cmd::parse(&raw) else { panic!() };
@@ -364,7 +364,7 @@ fn any_write(rng: &mut Rng, wall: u64) -> Vec<String> {
 fn ask(art: &mut OxidArt, cmd: &[&str]) -> String {
     let raw = resp(&cmd.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let radixox_lib::cmd::Parse::Done(cmd, _) = radixox_lib::cmd::Cmd::parse(&raw) else { panic!("commande") };
-    let (mut client, mut out) = (Client::new(), Vec::new());
+    let (mut client, mut out) = (Client::accept(), Vec::new());
     client.authed = true;
     assert!(matches!(execute_into(cmd, art, &mut client, &mut out), Executed::Done));
     String::from_utf8_lossy(&out).into()
@@ -504,7 +504,7 @@ fn expired_keys_are_absent_for_every_command() {
     use crate::exec::jobs::{FlushJob, Step, UnlinkJob};
     use radixox_lib::cmd::{Cmd, Parse};
     fn run(art: &mut OxidArt, raw: &[u8]) -> String {
-        let (mut client, mut out) = (Client::new(), Vec::new());
+        let (mut client, mut out) = (Client::accept(), Vec::new());
         client.authed = true;
         let Parse::Done(cmd, _) = Cmd::parse(raw) else { panic!("commande de test") };
         match execute_into(cmd, art, &mut client, &mut out) {

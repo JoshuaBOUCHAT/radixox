@@ -505,7 +505,7 @@ impl OxidArt {
         on_stop: impl FnOnce(&[u8]) -> R,
     ) -> (S, Option<R>) {
         // SAFETY: mono-thread ; aucune référence à SCRATCH ne survit à cette ligne.
-        let sc = unsafe { core::mem::take(&mut *(&raw mut SCRATCH)) };
+        let sc = unsafe { (&raw mut SCRATCH).replace(Scratch { key: Vec::new(), stack: Vec::new() }) };
         let bounded = from.is_some();
         let mut w = Walker {
             art: self,
@@ -536,7 +536,7 @@ impl OxidArt {
         key.clear();
         stack.clear();
         // SAFETY: comme à la prise.
-        unsafe { *(&raw mut SCRATCH) = Scratch { key, stack } };
+        unsafe { SCRATCH = Scratch { key, stack } };
         (sink, stopped)
     }
 

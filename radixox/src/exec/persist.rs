@@ -14,6 +14,8 @@ use rustix::fd::OwnedFd;
 
 use crate::error::{Error, Result};
 use crate::fs::{self, FdSource};
+use crate::mono::Mono;
+use core::cell::RefCell;
 
 /// Nom du dump dans `RADIXOX_DIR`.
 pub const FILE_NAME: &str = "dump.rxd";
@@ -22,20 +24,17 @@ pub const TMP_NAME: &str = "dump.rxd.tmp";
 
 /// Dossier imposé par [`set_save_dir`] (sinon `RADIXOX_DIR`). Mono-thread : seul le
 /// thread de la boucle (ou celui d'un test) y touche.
-static mut SAVE_DIR: Option<String> = None;
+static SAVE_DIR: Mono<RefCell<Option<String>>> = Mono::new(RefCell::new(None));
 
 /// Remplace `RADIXOX_DIR` (lu au démarrage) pour la suite du processus : les tests
 /// changent de dossier sans `setenv`, que [`radixox_lib::sys::env`] ne voit pas.
 pub fn set_save_dir(dir: Option<String>) {
-    // SAFETY: mono-thread (voir `SAVE_DIR`).
-    unsafe { *&raw mut SAVE_DIR = dir };
+    *SAVE_DIR.borrow_mut() = dir;
 }
 
 /// `RADIXOX_DIR` (défaut : dossier courant), ou le dossier de [`set_save_dir`].
 pub fn save_dir() -> String {
-    // SAFETY: mono-thread (voir `SAVE_DIR`).
-    let set = unsafe { (*&raw const SAVE_DIR).clone() };
-    set.unwrap_or_else(|| radixox_lib::sys::env("RADIXOX_DIR").unwrap_or(".").into())
+    SAVE_DIR.borrow().clone().unwrap_or_else(|| radixox_lib::sys::env("RADIXOX_DIR").unwrap_or(".").into())
 }
 
 /// Où écrire un dump : `dir/tmp`, renommé en `dir/name` une fois complet ;
@@ -191,7 +190,7 @@ pub fn save_sync_to(art: &mut OxidArt, level: Option<i32>, to: &Target) -> Resul
         drop(flush);
         rustix::fs::fdatasync(&file)?;
         drop(file);
-        rustix::fs::rename(&tmp, &fs::join(dir, &to.name))?;
+        rustix::fs::rename(&tmp, fs::join(dir, &to.name))?;
         fs::sync_dir(dir)?;
         Ok(SyncStats {
             raw,

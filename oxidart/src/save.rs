@@ -2355,7 +2355,7 @@ pub fn parse_dump(buf: &[u8]) -> Result<Dump, DumpError> {
                     match index.get(rd.key()) {
                         Some(&at) => merge_part(&mut entries[at].value, value)?,
                         // conteneur écrit par la pile des grosses valeurs, après ses morceaux
-                        None => early.entry(rd.key().to_vec()).or_insert_with(Vec::new).push(value),
+                        None => early.entry(rd.key().to_vec()).or_default().push(value),
                     }
                     continue;
                 }

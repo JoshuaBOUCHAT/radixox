@@ -460,7 +460,7 @@ impl SharedByte {
             return;
         }
         let base = c.saturating_sub(LFU_INIT) as u32;
-        if c == 0 || base == 0 || morris_rand() % (base * 10 + 1) == 0 {
+        if c == 0 || base == 0 || morris_rand().is_multiple_of(base * 10 + 1) {
             self.set_lfu(c + 1);
         }
     }
@@ -599,9 +599,9 @@ impl Clone for OwnedByte {
         Self(SharedByte::from_slice(self.0.as_slice()))
     }
 }
-impl Into<SharedByte> for OwnedByte {
-    fn into(self) -> SharedByte {
-        self.0
+impl From<OwnedByte> for SharedByte {
+    fn from(b: OwnedByte) -> Self {
+        b.0
     }
 }
 

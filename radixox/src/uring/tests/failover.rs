@@ -839,7 +839,7 @@ fn a_command_failing_on_the_replica_resyncs() {
     assert_eq!(syncs(&mut net, 0), ("1".into(), "0".into()));
     // divergence fabriquée : une chaîne à la place de l'ensemble
     let core = &mut net.n[1].core;
-    let mut client = crate::exec::client::Client::new();
+    let mut client = crate::exec::client::Client::accept();
     client.authed = true;
     for raw in [&b"DEL s\r\n"[..], b"SET s x\r\n"] {
         let radixox_lib::cmd::Parse::Done(cmd, _) = radixox_lib::cmd::Cmd::parse(raw) else { panic!() };

@@ -382,7 +382,10 @@ pub mod heap {
             if p.is_null() { enomem() } else { p }
         }
 
-        pub fn usable_size(p: *mut u8) -> usize {
+        /// # Safety
+        /// `p` nul ou servi par ce module, pas encore rendu (l'en-tête d'un mapping direct
+        /// est lu devant `p`).
+        pub unsafe fn usable_size(p: *mut u8) -> usize {
             if p.is_null() {
                 0
             } else if large::owns(p as usize) {
@@ -431,7 +434,7 @@ pub mod heap {
             if large::owns(p as usize) && on_owner() && large::ptr_fits(p, new, ALIGN) {
                 return p;
             }
-            let old = usable_size(p);
+            let old = unsafe { usable_size(p) };
             let q = malloc(new);
             if !q.is_null() {
                 unsafe {
@@ -463,7 +466,7 @@ pub mod heap {
         /// # Safety
         /// `out` valide en écriture.
         pub unsafe fn posix_memalign(out: *mut *mut u8, align: usize, size: usize) -> i32 {
-            if !align.is_power_of_two() || align % size_of::<usize>() != 0 {
+            if !align.is_power_of_two() || !align.is_multiple_of(size_of::<usize>()) {
                 return rustix::io::Errno::INVAL.raw_os_error();
             }
             let p = alloc(size, align.max(ALIGN));
@@ -515,7 +518,7 @@ mod tests {
         let ps: Vec<*mut u8> = sizes.iter().map(|&n| c::malloc(n)).collect();
         for (&p, &n) in ps.iter().zip(&sizes) {
             assert!(!p.is_null() && p as usize % 16 == 0, "{n} o : {p:?}");
-            assert!(c::usable_size(p) >= n);
+            assert!(unsafe { c::usable_size(p) } >= n);
             unsafe { core::ptr::write_bytes(p, 0xAB, n) };
         }
         assert!(heap::bytes() > b0);
@@ -546,14 +549,14 @@ mod tests {
             assert_eq!(unsafe { c::posix_memalign(&mut out, align, 3000) }, 0);
             assert_eq!(out as usize % align, 0, "align {align}");
             assert_eq!(crate::large::owns(out as usize), align <= 4096, "align {align}");
-            assert!(c::usable_size(out) >= 3000);
+            assert!(unsafe { c::usable_size(out) } >= 3000);
             unsafe { c::free(out) };
         }
         let mut out = core::ptr::null_mut();
         assert_eq!(unsafe { c::posix_memalign(&mut out, 24, 8) }, libc::EINVAL);
         assert!(c::aligned_alloc(3, 8).is_null());
         let p = c::pvalloc(10);
-        assert!(p as usize % 4096 == 0 && c::usable_size(p) >= 4096);
+        assert!(p as usize % 4096 == 0 && unsafe { c::usable_size(p) } >= 4096);
         unsafe { c::free(p) };
         // Un autre thread : mappings directs, rendus de n'importe où.
         let far = std::thread::spawn(|| c::malloc(1000) as usize).join().unwrap() as *mut u8;

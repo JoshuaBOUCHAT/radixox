@@ -46,6 +46,6 @@ pub extern "C" fn pvalloc(size: usize) -> *mut c_void {
     c::pvalloc(size) as _
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn malloc_usable_size(p: *mut c_void) -> usize {
-    c::usable_size(p as _)
+pub unsafe extern "C" fn malloc_usable_size(p: *mut c_void) -> usize {
+    unsafe { c::usable_size(p as _) }
 }

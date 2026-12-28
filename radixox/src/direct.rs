@@ -142,7 +142,7 @@ impl Direct {
     /// # Safety
     /// `ptr[..len.next_multiple_of(BLOCK)]` est lisible et intact jusqu'au CQE.
     pub unsafe fn prepare_padded(&mut self, ud: u64, fd: RawFd, off: u64, ptr: *const u8, len: usize) -> Option<(*const u8, u32, u64)> {
-        if off % BLOCK as u64 != 0 || ptr as usize % BLOCK != 0 {
+        if !off.is_multiple_of(BLOCK as u64) || !(ptr as usize).is_multiple_of(BLOCK) {
             // SAFETY: `len` octets lisibles (contrat).
             return self.prepare(ud, fd, off, unsafe { core::slice::from_raw_parts(ptr, len) });
         }

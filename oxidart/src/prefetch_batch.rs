@@ -23,6 +23,7 @@ use crate::node::{EntryRef, Probe};
 use crate::save::prefetch_value;
 use crate::value::{RawVal, Tag, Value, valart, value_from_raw_ref};
 use crate::counter::CounterError;
+use crate::zset::amac::Lane;
 use crate::{Loc, OxidArt, Slot, TtlResult, eq_fast, expired as is_expired, starts_with_fast};
 
 /// Nombre maximal de clés suivies ensemble.
@@ -677,7 +678,10 @@ impl OxidArt {
                             FieldStep::Tree { set, depth, ovf }
                         }
                     }
-                    z => crate::zset::amac::step(z, field, zp, &mut idx[s], &mut fh[s], &mut zidx[s], &mut zscore[s], &mut touch[item_of[s]]),
+                    z => {
+                        let lane = Lane { idx: &mut idx[s], fh: &mut fh[s], zidx: &mut zidx[s], zscore: &mut zscore[s] };
+                        crate::zset::amac::step(z, field, zp, lane, &mut touch[item_of[s]])
+                    }
                 };
                 if matches!(step[s], FieldStep::Done) && !issue(s, &mut issued, &mut item_of, &mut step) {
                     active -= 1;

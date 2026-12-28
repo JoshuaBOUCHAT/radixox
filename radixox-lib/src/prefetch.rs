@@ -24,7 +24,7 @@ impl<T> PreFetchPtr for NonNull<T> {
 }
 impl<T> PreFetchPtr for *const T {
     fn ptr_prefetch(&self) {
-        prefetch_l1(*self as *const T as *const u8);
+        prefetch_l1(self.cast());
     }
 }
 impl<T> PreFetchPtr for *mut T {

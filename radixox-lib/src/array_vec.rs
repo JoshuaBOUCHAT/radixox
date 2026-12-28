@@ -119,10 +119,7 @@ impl<T, const N: usize> Drop for ArrayVec<T, N> {
     fn drop(&mut self) {
         if core::mem::needs_drop::<T>() {
             unsafe {
-                core::ptr::drop_in_place(core::slice::from_raw_parts_mut(
-                    self.data_ptr_mut(),
-                    self.len(),
-                ));
+                core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(self.data_ptr_mut(), self.len()));
             }
         }
     }

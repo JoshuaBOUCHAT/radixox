@@ -633,12 +633,18 @@ impl<R: Source> DumpReader<R> {
             format::T_INT => Value::Int(unzigzag(self.varint()?)),
             format::T_HASH | format::T_HASH_PART => {
                 let mut pairs = Vec::new();
-                self.entries(|r| Ok(pairs.push((r.bytes()?, r.bytes()?))))?;
+                self.entries(|r| {
+                    pairs.push((r.bytes()?, r.bytes()?));
+                    Ok(())
+                })?;
                 Value::Hash(pairs)
             }
             format::T_SET | format::T_SET_PART => {
                 let mut members = Vec::new();
-                self.entries(|r| Ok(members.push(r.bytes()?)))?;
+                self.entries(|r| {
+                    members.push(r.bytes()?);
+                    Ok(())
+                })?;
                 Value::Set(members)
             }
             format::T_ZSET => Value::ZSet(self.zset_chunks()?),
@@ -647,7 +653,10 @@ impl<R: Source> DumpReader<R> {
             format::T_LIST_PART => {
                 self.part_block = u32::try_from(self.varint()?).map_err(|_| DumpError("morceau de List : bloc invalide"))?;
                 let mut vals = VecDeque::new();
-                self.entries(|r| Ok(vals.push_back(r.bytes()?)))?;
+                self.entries(|r| {
+                    vals.push_back(r.bytes()?);
+                    Ok(())
+                })?;
                 Value::List(vals)
             }
             format::T_LIST => Value::List(self.list()?),

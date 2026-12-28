@@ -24,20 +24,28 @@ use super::{ZSet, encode_score};
 use crate::prefetch_batch::{FieldStep, RANK_AHEAD, ZProbe, ZTouch};
 use crate::value::zset_ref;
 
-/// Un pas de la chaîne de la voie : `idx` = nœud courant (en-tête, index ou B+tree),
-/// `fh` = hash du membre, `zidx` = idx de l'en-tête, `zscore` = score de la descente du
-/// B+tree.
+/// Registres d'une voie, d'un pas à l'autre.
+pub(crate) struct Lane<'a> {
+    /// Nœud courant (en-tête, index ou B+tree).
+    pub idx: &'a mut u32,
+    /// Hash du membre, ou score encodé de la borne ([`score_start`]).
+    pub fh: &'a mut u64,
+    /// Idx de l'en-tête, ou drapeaux ([`score_start`]).
+    pub zidx: &'a mut u32,
+    /// Score de la descente du B+tree, ou plage de rangs ([`rank_window`]).
+    pub zscore: &'a mut u64,
+}
+
+/// Un pas de la chaîne de la voie.
 #[inline]
 pub(crate) fn step(
     s: FieldStep,
     field: &[u8],
     zp: ZProbe,
-    idx: &mut u32,
-    fh: &mut u64,
-    zidx: &mut u32,
-    zscore: &mut u64,
+    lane: Lane<'_>,
     t: &mut ZTouch,
 ) -> FieldStep {
+    let Lane { idx, fh, zidx, zscore } = lane;
     match s {
         FieldStep::ZHead => match zset_ref(*idx) {
             ZSet::Small(z) => {
@@ -52,7 +60,7 @@ pub(crate) fn step(
                     return rank_start(z.tree, start, stop, rev, idx, zscore);
                 }
                 if let ZProbe::Score { s, after_equal, rev, offset, cnt } = zp {
-                    return score_start(z.tree, s, after_equal, rev, offset, cnt, idx, fh, zidx);
+                    return score_start(z.tree, s, after_equal, rev, offset, cnt, Lane { idx, fh, zidx, zscore });
                 }
                 *zidx = *idx;
                 *fh = member_hash(field);
@@ -224,8 +232,8 @@ const REV: u32 = 2;
 
 /// ZRANGE par score : descente vers la borne de départ (`fh` = son score encodé).
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn score_start(tree: BTree, s: u64, after_equal: bool, rev: bool, offset: u32, cnt: u8, idx: &mut u32, fh: &mut u64, zidx: &mut u32) -> FieldStep {
+fn score_start(tree: BTree, s: u64, after_equal: bool, rev: bool, offset: u32, cnt: u8, lane: Lane<'_>) -> FieldStep {
+    let Lane { idx, fh, zidx, .. } = lane;
     if tree.is_empty() || cnt == 0 {
         return FieldStep::Done;
     }

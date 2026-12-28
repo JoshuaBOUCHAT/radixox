@@ -213,6 +213,10 @@ pub enum ZAddReply {
     Score(Option<f64>),
 }
 
+/// Page de ZSCAN : entrées `(membre, score)`, et la position `(score encodé, membre)` où
+/// reprendre (`None` : fini).
+pub type ZScanPage = (Vec<(SharedByte, f64)>, Option<(u64, Vec<u8>)>);
+
 impl OxidArt {
     /// ZSet de `key`, créé s'il n'existe pas.
     fn get_zset_mut(&mut self, ttl: Option<u64>, key: SharedByte) -> Result<&'static mut ZSet, TypeError> {
@@ -935,7 +939,7 @@ impl OxidArt {
     /// Page de ZSCAN : jusqu'à `count` entrées (ou environ `bytes` octets) examinées strictement après `from`
     /// (`(score encodé, membre)`), dans l'ordre du ZSet ; et la position où reprendre
     /// (`None` : fini). Un petit ZSet (ou qui tient dans `count`) est rendu en entier.
-    pub fn zscan_page(&mut self, key: &[u8], from: Option<(u64, &[u8])>, count: usize, bytes: usize) -> Result<(Vec<(SharedByte, f64)>, Option<(u64, Vec<u8>)>), RedisType> {
+    pub fn zscan_page(&mut self, key: &[u8], from: Option<(u64, &[u8])>, count: usize, bytes: usize) -> Result<ZScanPage, RedisType> {
         let Some(v) = self.get_ref(key) else { return Ok((Vec::new(), None)) };
         let zset = v.as_zset()?;
         let all = |z: &ZSet| z.iter().map(|(s, m)| (SharedByte::from_slice(m), decode_score(s))).collect::<Vec<_>>();

@@ -570,12 +570,12 @@ pub enum Cmd<'a> {
     ZInterCard { keys: SmallVec<4, &'a [u8]>, limit: u64 },
 
     /// SSCAN key cursor [MATCH pattern] [COUNT count]
-    SScan { key: &'a [u8], cursor: &'a [u8], pattern: Option<&'a [u8]>, count: Option<usize> },
+    SScan { key: &'a [u8], cursor: &'a [u8], opts: ScanOpts<'a> },
     /// HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]
-    HScan { key: &'a [u8], cursor: &'a [u8], pattern: Option<&'a [u8]>, count: Option<usize>, novalues: bool },
+    HScan { key: &'a [u8], cursor: &'a [u8], opts: ScanOpts<'a> },
 
     /// ZSCAN key cursor [MATCH pattern] [COUNT count] [NOSCORES]
-    ZScan { key: &'a [u8], cursor: &'a [u8], pattern: Option<&'a [u8]>, count: Option<usize>, noscores: bool },
+    ZScan { key: &'a [u8], cursor: &'a [u8], opts: ScanOpts<'a> },
 
     /// ZINCRBY key increment member
     ZIncrBy {
@@ -1156,15 +1156,24 @@ fn parse_set_opts(args: &[&[u8]]) -> Result<SetOpts, CmdError> {
     Ok(opts)
 }
 
+/// Options de SSCAN / HSCAN / ZSCAN.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanOpts<'a> {
+    pub pattern: Option<&'a [u8]>,
+    pub count: Option<usize>,
+    /// Éléments seuls : NOVALUES (HSCAN), NOSCORES (ZSCAN).
+    pub bare: bool,
+}
+
 /// Options de SSCAN / HSCAN / ZSCAN après `key cursor` : MATCH, COUNT (≥ 1), et le
 /// drapeau propre à la commande (`flag` : NOVALUES, NOSCORES), s'il y en a un.
-fn scan_opts<'a>(rest: &[&'a [u8]], flag: Option<&[u8]>) -> Result<(Option<&'a [u8]>, Option<usize>, bool), CmdError> {
-    let (mut pattern, mut count, mut set) = (None, None, false);
+fn scan_opts<'a>(rest: &[&'a [u8]], flag: Option<&[u8]>) -> Result<ScanOpts<'a>, CmdError> {
+    let mut opts = ScanOpts::default();
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i];
         if flag.is_some_and(|f| a.eq_ignore_ascii_case(f)) {
-            set = true;
+            opts.bare = true;
             i += 1;
             continue;
         }
@@ -1177,18 +1186,18 @@ fn scan_opts<'a>(rest: &[&'a [u8]], flag: Option<&[u8]>) -> Result<(Option<&'a [
         }
         let v = *rest.get(i + 1).ok_or(CmdError::Syntax)?;
         if a.eq_ignore_ascii_case(b"match") {
-            pattern = Some(v);
+            opts.pattern = Some(v);
         } else if a.eq_ignore_ascii_case(b"count") {
             match int(v)? {
                 c if c < 1 => return Err(CmdError::Syntax),
-                c => count = Some(c as usize),
+                c => opts.count = Some(c as usize),
             }
         } else {
             return Err(CmdError::Syntax);
         }
         i += 2;
     }
-    Ok((pattern, count, set))
+    Ok(opts)
 }
 
 /// Options d'EXPIRE & co : NX, XX, GT, LT (combinaisons de Redis 7).
@@ -1243,8 +1252,8 @@ pub const MAX_RAND_REPEAT: i64 = 1 << 24;
 /// des `SharedByte` (oxidart `cmd_hset`).
 fn field_pairs<'a>(args: &[&'a [u8]]) -> SmallVec<2, (&'a [u8], &'a [u8])> {
     let mut fields = SmallVec::new();
-    for pair in args.chunks_exact(2) {
-        fields.push((pair[0], pair[1]));
+    for &[field, val] in args.as_chunks().0 {
+        fields.push((field, val));
     }
     fields
 }
@@ -1308,7 +1317,7 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
     }
     macro_rules! between {
         ($a:expr, $b:expr) => {
-            if n < $a || n > $b {
+            if !($a..=$b).contains(&n) {
                 return Err(CmdError::Arity);
             }
         };
@@ -1383,12 +1392,12 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         }
         b"incrbyfloat" => { exact!(2); Cmd::IncrByFloat { key: args[0], incr: args[1] } }
         b"msetnx" => {
-            if n == 0 || n % 2 != 0 {
+            if n == 0 || !n.is_multiple_of(2) {
                 return Err(CmdError::Arity);
             }
             let mut pairs = SmallVec::new();
-            for pair in args.chunks_exact(2) {
-                pairs.push((pair[0], sb(pair[1])));
+            for &[key, val] in args.as_chunks().0 {
+                pairs.push((key, sb(val)));
             }
             Cmd::MSetNx(pairs)
         }
@@ -1397,12 +1406,12 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         b"rename" | b"renamenx" => { exact!(2); Cmd::Rename { src: args[0], dst: args[1], nx: lc.len() == 8 } }
         b"mget" => { at_least!(1); Cmd::MGet(borrowed!(0)) }
         b"mset" => {
-            if n == 0 || n % 2 != 0 {
+            if n == 0 || !n.is_multiple_of(2) {
                 return Err(CmdError::Arity);
             }
             let mut pairs = SmallVec::new();
-            for pair in args.chunks_exact(2) {
-                pairs.push((pair[0], sb(pair[1])));
+            for &[key, val] in args.as_chunks().0 {
+                pairs.push((key, sb(val)));
             }
             Cmd::MSet(pairs)
         }
@@ -1452,7 +1461,7 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
 
         // ── Hash ─────────────────────────────────────────────────────────
         b"hset" | b"hmset" => {
-            if n < 3 || n % 2 == 0 {
+            if n < 3 || n.is_multiple_of(2) {
                 return Err(CmdError::Arity);
             }
             let (key, fields) = (args[0], field_pairs(&args[1..]));
@@ -1525,7 +1534,7 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
                 i += 1;
             }
             let rest = &args[i..];
-            if rest.is_empty() || rest.len() % 2 != 0 {
+            if rest.is_empty() || !rest.len().is_multiple_of(2) {
                 return Err(CmdError::Syntax);
             }
             if flags.nx && flags.xx {
@@ -1538,8 +1547,8 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
                 return Err(CmdError::Msg("ERR INCR option supports a single increment-element pair"));
             }
             let mut members = SmallVec::new();
-            for pair in rest.chunks_exact(2) {
-                members.push((float(pair[0])?, pair[1]));
+            for &[score, member] in rest.as_chunks().0 {
+                members.push((float(score)?, member));
             }
             Cmd::ZAdd { key: args[0], flags, members }
         }
@@ -1896,18 +1905,18 @@ fn dispatch_inner<'a>(name: &'a [u8], args: &[&'a [u8]]) -> Result<Cmd<'a>, CmdE
         }
         b"zscan" => {
             at_least!(2);
-            let (pattern, count, noscores) = scan_opts(&args[2..], Some(b"noscores"))?;
-            Cmd::ZScan { key: args[0], cursor: args[1], pattern, count, noscores }
+            let opts = scan_opts(&args[2..], Some(b"noscores"))?;
+            Cmd::ZScan { key: args[0], cursor: args[1], opts }
         }
         b"sscan" => {
             at_least!(2);
-            let (pattern, count, _) = scan_opts(&args[2..], None)?;
-            Cmd::SScan { key: args[0], cursor: args[1], pattern, count }
+            let opts = scan_opts(&args[2..], None)?;
+            Cmd::SScan { key: args[0], cursor: args[1], opts }
         }
         b"hscan" => {
             at_least!(2);
-            let (pattern, count, novalues) = scan_opts(&args[2..], Some(b"novalues"))?;
-            Cmd::HScan { key: args[0], cursor: args[1], pattern, count, novalues }
+            let opts = scan_opts(&args[2..], Some(b"novalues"))?;
+            Cmd::HScan { key: args[0], cursor: args[1], opts }
         }
 
         // ── Pub/Sub ──────────────────────────────────────────────────────

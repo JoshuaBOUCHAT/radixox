@@ -236,7 +236,7 @@ unsafe fn find(p: *const u8, field: &[u8]) -> Option<(usize, usize)> {
         let mut base = 0;
         while base < k {
             let w = (fs.add(base) as *const u64).read_unaligned() ^ fp;
-            let mut hit = (w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080) as u64;
+            let mut hit = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
             if k - base < 8 {
                 hit &= (1u64 << (8 * (k - base))) - 1;
             }

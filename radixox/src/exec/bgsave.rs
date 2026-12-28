@@ -90,7 +90,7 @@ pub fn zstd_conf() -> Option<ZstdConf> {
         return None;
     }
     // taille à la Redis (`16mb`), arrondie à la puissance de deux inférieure
-    let wlog = sys::env("RADIXOX_SAVE_ZSTD_WINDOW").and_then(|v| match super::maxmem::parse_size(&v) {
+    let wlog = sys::env("RADIXOX_SAVE_ZSTD_WINDOW").and_then(|v| match super::maxmem::parse_size(v) {
         Some(n) if n > 0 => Some(n.ilog2()),
         _ => {
             rx_eprintln!("[bgsave] RADIXOX_SAVE_ZSTD_WINDOW={v} invalide, fenêtre automatique");
@@ -934,7 +934,7 @@ impl BgSave {
             m.cancel();
         }
         self.phase = Phase::Done;
-        let _ = rustix::fs::unlink(&fs::join(&self.target.dir, &self.target.tmp));
+        let _ = rustix::fs::unlink(fs::join(&self.target.dir, &self.target.tmp));
         for path in raw_paths(&self.target) {
             let _ = rustix::fs::unlink(&path);
         }

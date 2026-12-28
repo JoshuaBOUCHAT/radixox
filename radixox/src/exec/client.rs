@@ -22,7 +22,8 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new() -> Self {
+    /// Connexion acceptée : consomme un CLIENT ID.
+    pub fn accept() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
             authed: auth::password().is_none(),

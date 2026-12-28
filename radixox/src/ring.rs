@@ -286,8 +286,7 @@ impl WaitArgs {
     /// Attente d'au plus `timeout` ; `min_wait_usec` : `IORING_FEAT_MIN_TIMEOUT`.
     pub fn new(timeout: Duration, min_wait_usec: u32) -> Self {
         let ts = Timespec { tv_sec: timeout.as_secs() as i64, tv_nsec: timeout.subsec_nanos() as i64 };
-        let mut arg = io_uring_getevents_arg::default();
-        arg.min_wait_usec = min_wait_usec;
+        let arg = io_uring_getevents_arg { min_wait_usec, ..Default::default() };
         Self { ts, arg }
     }
 }
@@ -380,6 +379,10 @@ impl Builder {
         Ring::map(fd, p)
     }
 }
+
+/// File de soumission pleine : soumettre, puis réessayer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqFull;
 
 /// Un anneau : SQ, CQ et SQE partagées avec le noyau. Mono-thread : `&mut self`
 /// pour tout ce qui touche à nos têtes / queues.
@@ -496,13 +499,13 @@ impl Ring {
         self.sq_len() == 0
     }
 
-    /// Écrit `sqe` en queue de la SQ ; `Err(())` si elle est pleine.
+    /// Écrit `sqe` en queue de la SQ ; [`SqFull`] si elle est pleine.
     ///
     /// # Safety
     /// Les tampons et descripteurs que vise `sqe` vivent jusqu'à son CQE.
-    pub unsafe fn push(&mut self, sqe: &Sqe) -> core::result::Result<(), ()> {
+    pub unsafe fn push(&mut self, sqe: &Sqe) -> core::result::Result<(), SqFull> {
         if self.sq_len() >= self.sq_entries as usize {
-            return Err(());
+            return Err(SqFull);
         }
         // SAFETY: index masqué dans le tableau des SQE ; l'entrée n'est plus au noyau
         // (`head` l'a dépassée).

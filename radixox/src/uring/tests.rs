@@ -1294,7 +1294,7 @@ pub(super) fn random_cmd(rng: &mut Rng, n: usize) -> Vec<u8> {
 /// l'ordre (clés disjointes entre connexions : l'entrelacement ne change rien).
 pub(super) fn oracle(stream: &[u8]) -> Vec<u8> {
     let mut art = OxidArt::new();
-    let mut client = Client::new();
+    let mut client = Client::accept();
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < stream.len() {
@@ -1540,7 +1540,7 @@ fn expired_keys_are_absent_for_writes() {
     use crate::exec::jobs::{FlushJob, Step, UnlinkJob};
     use radixox_lib::cmd::{Cmd, Parse};
     fn run(art: &mut OxidArt, raw: &[u8]) -> Vec<u8> {
-        let mut client = Client::new();
+        let mut client = Client::accept();
         client.authed = true;
         let mut out = Vec::new();
         let Parse::Done(cmd, _) = Cmd::parse(raw) else { panic!("commande de test") };

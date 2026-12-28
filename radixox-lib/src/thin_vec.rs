@@ -228,7 +228,7 @@ impl<T> Drop for ThinVec<T> {
             return;
         }
         unsafe {
-            core::ptr::drop_in_place(core::slice::from_raw_parts_mut(self.data_ptr(), self.len()));
+            core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(self.data_ptr(), self.len()));
             let base = self.ptr.as_ptr().cast::<u8>().sub(Self::data_offset());
             dealloc(base, Self::layout_for(cap));
         }

@@ -136,9 +136,9 @@ pub fn create_dir_all(dir: &str) -> Result<()> {
 /// Noms des entrées de `dir` (sans `.` ni `..`, noms non UTF-8 sautés).
 pub fn read_dir(dir: &str) -> Result<Vec<String>> {
     let fd = open(dir, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
-    let mut d = rustix::fs::Dir::read_from(fd).map_err(|e| Error::from(e).ctx(dir))?;
+    let d = rustix::fs::Dir::read_from(fd).map_err(|e| Error::from(e).ctx(dir))?;
     let mut out = Vec::new();
-    while let Some(entry) = d.next() {
+    for entry in d {
         let entry = entry.map_err(|e| Error::from(e).ctx(dir))?;
         let Ok(name) = entry.file_name().to_str() else { continue };
         if name != "." && name != ".." {

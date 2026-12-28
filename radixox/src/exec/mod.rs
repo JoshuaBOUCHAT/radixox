@@ -292,7 +292,7 @@ pub fn execute_into<'a>(
             return Executed::Done;
         }
         Cmd::ZScore { key, member } => {
-            zset::zscore_reply(art, key, &member, out);
+            zset::zscore_reply(art, key, member, out);
             return Executed::Done;
         }
         Cmd::ZMScore { key, members } => {
@@ -303,16 +303,16 @@ pub fn execute_into<'a>(
             zset::zincrby_reply(art, key, delta, member, out);
             return Executed::Done;
         }
-        Cmd::ZScan { key, cursor, pattern, count, noscores } => {
-            scan::cmd_zscan(art, client.id, key, cursor, pattern, count, noscores, out);
+        Cmd::ZScan { key, cursor, opts } => {
+            scan::cmd_zscan(art, client.id, key, cursor, opts, out);
             return Executed::Done;
         }
-        Cmd::SScan { key, cursor, pattern, count } => {
-            scan::cmd_sscan(art, client.id, key, cursor, pattern, count, out);
+        Cmd::SScan { key, cursor, opts } => {
+            scan::cmd_sscan(art, client.id, key, cursor, opts, out);
             return Executed::Done;
         }
-        Cmd::HScan { key, cursor, pattern, count, novalues } => {
-            scan::cmd_hscan(art, client.id, key, cursor, pattern, count, novalues, out);
+        Cmd::HScan { key, cursor, opts } => {
+            scan::cmd_hscan(art, client.id, key, cursor, opts, out);
             return Executed::Done;
         }
         Cmd::SRandMember { key, count } => {
@@ -560,7 +560,7 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
             return;
         }
         Cmd::ZScore { key, member } => {
-            art.with_hint(key, h, |art| zset::zscore_reply(art, key, &member, out));
+            art.with_hint(key, h, |art| zset::zscore_reply(art, key, member, out));
             return;
         }
         Cmd::ZMScore { key, members } => {

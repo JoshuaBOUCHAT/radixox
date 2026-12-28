@@ -556,7 +556,7 @@ impl OxidArt {
             let mut stack = core::mem::take(&mut self.save.free_after);
             let before = self.map.len();
             self.free_subtrees(&mut stack, budget as usize, false);
-            rest = budget.saturating_sub((before - self.map.len()) as u32);
+            rest = budget.saturating_sub(before - self.map.len());
             self.save.free_after = stack;
             if !self.save.free_after.is_empty() {
                 return false;
@@ -1651,8 +1651,8 @@ impl OxidArt {
                 self.key_count -= removed;
             }
             // Leur parent disparaît : ils deviennent des racines détachées.
-            for i in first..stack.len() {
-                self.mark_detached(stack[i]);
+            for &child in &stack[first..] {
+                self.mark_detached(child);
             }
             // le Drop du nœud libère ses feuilles, sa page et sa self-val
             drop(self.remove_node(idx));

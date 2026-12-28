@@ -204,13 +204,13 @@ impl OxidArt {
                         Some(m) => *slot = Some(m),
                         None => exhausted = true,
                     }
-                } else if let Some(m) = slot {
-                    if let Some(cost) = self.advance(m, &mut c.children) {
+                } else if let Some(m) = slot
+                    && let Some(cost) = self.advance(m, &mut c.children)
+                {
                         spent += cost;
                         c.moved += 1;
                         *slot = None;
                     }
-                }
                 in_flight |= slot.is_some();
             }
             if !in_flight && (exhausted || spent >= budget) {

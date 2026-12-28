@@ -65,7 +65,7 @@ impl SetMut<'_> {
                         return false;
                     }
                     if let Err([member]) = small::push::<1>(&mut self.val.ptr, [member]) {
-                        self.to_tree();
+                        self.promote();
                         return self.tree_add(member);
                     }
                     true
@@ -136,7 +136,7 @@ impl SetMut<'_> {
     }
 
     /// Petit bloc → arbre valart (sans retour).
-    fn to_tree(&mut self) {
+    fn promote(&mut self) {
         let root = valart().set_create();
         let mut card = 0;
         for [m] in unsafe { small::into_entries::<1>(self.val.ptr) } {
@@ -249,7 +249,10 @@ impl OxidArt {
                     Tag::SetSmall => unsafe { small::len(val.ptr) as u32 },
                     _ => unsafe { val.cont.card },
                 };
-                let root = (tag == Tag::Set).then(|| unsafe { val.idx });
+                let root = match tag {
+                    Tag::Set => Some(unsafe { val.idx }),
+                    _ => None,
+                };
                 self.set_raw(key, RawVal::new(tag, val), ttl, None);
                 if let Some(root) = root
                     && let Some(loc) = self.live_loc(key)

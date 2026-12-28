@@ -358,9 +358,9 @@ pub fn free_pending() -> bool {
 }
 
 #[inline]
-#[allow(clippy::deref_addrof)] // `&raw mut` : pas de référence directe à un `static mut`
 fn st() -> &'static mut State {
-    unsafe { &mut *&raw mut STATE }
+    let p = &raw mut STATE;
+    unsafe { &mut *p }
 }
 
 /// Un bitset : seul ce numéro vit dans la valeur oxidart. Il ne change jamais (RENAME /

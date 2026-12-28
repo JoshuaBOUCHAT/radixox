@@ -219,13 +219,12 @@ impl Drop for LiveTree {
     }
 }
 
-/// Les `SharedByte` d'une valeur.
 /// Les objets d'une valeur : son `SharedByte`, ou le petit bloc d'un Hash / Set (objet de
 /// structure, déplacé d'abord) puis ses entrées, lues à sa nouvelle place.
 fn visit_val(tag: Tag, val: &mut ValUnion, v: &mut impl GcVisitor) {
     unsafe {
         match tag {
-            Tag::Bytes => v.bytes(&mut *val.bytes),
+            Tag::Bytes => v.bytes(&mut val.bytes),
             // bloc compact : un seul objet, sans pointeur
             Tag::HashSmall => {
                 let size = crate::packed::block_bytes(val.ptr);
@@ -312,7 +311,7 @@ impl OxidArt {
             let i = self.map.next_occupied(at)?;
             at = i + 1;
             if can_evict && spent.get() < evict_budget && self.save_settled(i) {
-                *evicted += self.evict_entries(i, &pick, &mut |k: &[u8]| on_key(k));
+                *evicted += self.evict_entries(i, pick, &mut |k: &[u8]| on_key(k));
             }
             // le nœud a pu disparaître (normalisation) : le reste du slot, s'il est occupé
             if self.map.next_occupied(i) != Some(i) {

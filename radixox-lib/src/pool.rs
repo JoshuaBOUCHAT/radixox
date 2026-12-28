@@ -656,7 +656,7 @@ impl Pool {
     /// Objet de structure aligné sur 8 (`size` multiple de 8, ≤ [`BLOCK`]).
     #[inline]
     pub fn alloc8(&mut self, size: usize) -> *mut u8 {
-        debug_assert!(size % 8 == 0);
+        debug_assert!(size.is_multiple_of(8));
         self.alloc_in(STRUCT, size)
     }
 
@@ -833,7 +833,7 @@ impl Pool {
 
     #[inline(always)]
     fn alloc_in(&mut self, k: usize, size: usize) -> *mut u8 {
-        debug_assert!(size % 2 == 0 && size <= BLOCK);
+        debug_assert!(size.is_multiple_of(2) && size <= BLOCK);
         if size > MEDIUM {
             return self.alloc_medium(k, size);
         }
@@ -992,6 +992,9 @@ impl Pool {
 
     /// Forme courte libérée (`short_free`) : rendue, puis gardée entière dans la table de
     /// réemploi si son bloc reste tenu.
+    ///
+    /// # Safety
+    /// Comme [`Pool::free`].
     #[inline]
     pub unsafe fn free_short(&mut self, ptr: *mut u8, size: usize) {
         if unsafe { self.free_kept(ptr, size) } && self.recycle_on {
@@ -1000,6 +1003,9 @@ impl Pool {
     }
 
     /// Écrasement plus court (`short_shrink`) : la fin rendue va à la table de réemploi.
+    ///
+    /// # Safety
+    /// Comme [`Pool::shrink`].
     #[inline]
     pub unsafe fn shrink_short(&mut self, ptr: *mut u8, old: usize, new: usize) {
         unsafe { self.shrink(ptr, old, new) };
@@ -1820,7 +1826,7 @@ pub(crate) fn init() -> Option<&'static mut Pool> {
             pool.set_no_thp();
         }
         pool.set_nursery_window(env("RADIXOX_NURSERY_WINDOW", NURSERY_WINDOW));
-        (*&raw mut POOL).insert(pool).into()
+        slot().insert(pool).into()
     }
 }
 
@@ -1873,10 +1879,18 @@ pub fn set_recycle_budget(maxmemory: u64) {
     p.recycle_cap = caps;
 }
 
+/// L'emplacement du pool global. Mono-thread : la référence ne sert que le temps d'un appel.
+#[inline]
+fn slot() -> &'static mut Option<Pool> {
+    let p = &raw mut POOL;
+    // SAFETY: mono-thread, comme tout le pool.
+    unsafe { &mut *p }
+}
+
 /// Le pool global, s'il a déjà servi.
 #[inline]
 pub(crate) fn global() -> Option<&'static mut Pool> {
-    unsafe { (*&raw mut POOL).as_mut() }
+    slot().as_mut()
 }
 
 /// Emplacement du pool global. Nul : pool indisponible ou plage pleine, l'appelant
@@ -1992,7 +2006,7 @@ pub unsafe fn short_shrink(_base: *mut u8, _old: usize, _new: usize) {}
 /// Mono-thread ; libérer par [`struct_free`] avec la même taille.
 #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
 pub unsafe fn struct_alloc(size: usize) -> *mut u8 {
-    debug_assert!(size % 8 == 0 && size > 0);
+    debug_assert!(size.is_multiple_of(8) && size > 0);
     if size <= crate::shared_byte::SharedByte::POOL_MAX_LEN {
         let p = match global() {
             Some(p) => p.alloc8(size),
@@ -2011,7 +2025,7 @@ pub unsafe fn struct_alloc(size: usize) -> *mut u8 {
 /// Comme [`struct_alloc`].
 #[cfg(not(any(radixox_nopool, radixox_sysalloc)))]
 pub unsafe fn class_alloc(size: usize) -> *mut u8 {
-    debug_assert!(size % 8 == 0 && size > 0);
+    debug_assert!(size.is_multiple_of(8) && size > 0);
     if size <= crate::shared_byte::SharedByte::POOL_MAX_LEN {
         let p = match global() {
             Some(p) => p.alloc_class8(size),

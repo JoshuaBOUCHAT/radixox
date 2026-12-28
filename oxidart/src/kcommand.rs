@@ -15,6 +15,10 @@ use crate::{OxidArt, expired};
 
 pub use radixox_lib::cmd::ExpireCond;
 
+/// La clé n'existe pas (ou plus : expirée).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSuchKey;
+
 impl OxidArt {
     /// Valeur string vivante de `key` (entier rendu en décimal) et son échéance.
     /// `Err` : la clé tient un autre type.
@@ -44,9 +48,9 @@ impl OxidArt {
         self.set_raw(key, RawVal::from_value(val), exp, None);
     }
 
-    /// Échéance absolue de `key` : `Err(())` si absente, `Ok(None)` sans TTL.
-    pub fn expire_time(&mut self, key: &[u8]) -> Result<Option<u64>, ()> {
-        let loc = self.live_loc(key).ok_or(())?;
+    /// Échéance absolue de `key` : `Ok(None)` sans TTL.
+    pub fn expire_time(&mut self, key: &[u8]) -> Result<Option<u64>, NoSuchKey> {
+        let loc = self.live_loc(key).ok_or(NoSuchKey)?;
         Ok(self.loc_value(loc).2)
     }
 

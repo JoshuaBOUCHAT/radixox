@@ -731,7 +731,7 @@ pub fn apply(art: &mut OxidArt, payload: &[u8]) -> Result<(), BadPayload> {
 /// Une commande du flux a réussi chez son auteur : la première qui échoue ici (état différent)
 /// est décrite dans `refused`, les suivantes sont appliquées quand même.
 pub fn apply_into(art: &mut OxidArt, payload: &[u8], pending: &mut Vec<FlushJob>, refused: &mut Option<String>) -> Result<(), BadPayload> {
-    let mut client = Client::new();
+    let mut client = Client::accept();
     client.authed = true;
     let mut out = Vec::new();
     let mut pos = 0;
@@ -997,7 +997,7 @@ mod tests {
             EXPIRE b 500 NX\r\nSET k v NX\r\nGETEX k\r\nRPUSH l x\r\nRPUSHX l y\r\nSADD s m\r\nSMOVE s d m\r\n\
             EXPIRE c -1\r\nDEL zz\r\n";
         apply(&mut art, old).unwrap();
-        let mut client = Client::new();
+        let mut client = Client::accept();
         client.authed = true;
         let mut q = |c: &[u8]| {
             let Parse::Done(cmd, _) = Cmd::parse(c) else { panic!() };

@@ -766,7 +766,7 @@ impl ValTrees {
             }
             let below = if depth == DISPATCH_LEVELS { self.set_collisions.get(child).len() } else { self.set_node(child).len() };
             rnd = mix64(rnd);
-            if rnd % (below as u64 + 1) == 0 {
+            if rnd.is_multiple_of(below as u64 + 1) {
                 return Some(node.key(slot));
             }
             idx = child;

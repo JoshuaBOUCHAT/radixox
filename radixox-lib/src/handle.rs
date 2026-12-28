@@ -160,7 +160,7 @@ impl Handles {
     /// Nouvelle poignée vers `addr` (paire). `None` : table pleine.
     #[inline]
     pub fn alloc(&mut self, addr: usize) -> Option<u32> {
-        debug_assert!(addr % 2 == 0);
+        debug_assert!(addr.is_multiple_of(2));
         let h = if self.free != NONE {
             let h = self.free;
             self.free = (self.read(h) >> 1) as u32;
@@ -200,7 +200,7 @@ impl Handles {
 
     #[inline]
     pub fn set(&mut self, h: u32, addr: usize) {
-        debug_assert!(self.is_live(h) && addr % 2 == 0);
+        debug_assert!(self.is_live(h) && addr.is_multiple_of(2));
         let old = self.read(h);
         let v = self.encode(addr, Some(old));
         self.write(h, v);
@@ -430,17 +430,25 @@ impl Space<'_> {
 
 static mut HANDLES: Option<Handles> = None;
 
+/// L'emplacement de la table. Mono-thread : la référence ne sert que le temps d'un appel.
+#[inline]
+fn slot() -> &'static mut Option<Handles> {
+    let p = &raw mut HANDLES;
+    // SAFETY: mono-thread, comme toute la table.
+    unsafe { &mut *p }
+}
+
 #[cold]
 fn init_table() -> &'static mut Handles {
     let cap: u32 = crate::sys::env_parse("RADIXOX_HANDLES_MAX", 1 << 28);
     let range = global_pool().map_or((0, 0), |p| p.range());
     let t = Handles::new(cap, range).expect("radixox: mmap de la table des poignées refusé");
-    unsafe { (*&raw mut HANDLES).insert(t) }
+    slot().insert(t)
 }
 
 #[inline]
 fn table() -> &'static mut Handles {
-    match unsafe { (*&raw mut HANDLES).as_mut() } {
+    match slot() {
         Some(t) => t,
         None => init_table(),
     }
@@ -539,7 +547,7 @@ pub unsafe fn free(h: u32) {
 /// Tranche d'évacuation des blocs à poignée marqués de la passe en cours ; voir
 /// [`pool::Pool::evacuate_handled`].
 pub fn gc_step(from: u32, max_bytes: usize, moved: &mut usize) -> Option<u32> {
-    if unsafe { (*&raw const HANDLES).is_none() } {
+    if slot().is_none() {
         return None;
     }
     space().evacuate(from, max_bytes, moved)
@@ -547,20 +555,20 @@ pub fn gc_step(from: u32, max_bytes: usize, moved: &mut usize) -> Option<u32> {
 
 /// Vérificateur global ; voir [`Space::verify`].
 pub fn verify() -> Result<(), String> {
-    if unsafe { (*&raw const HANDLES).is_none() } {
+    if slot().is_none() {
         return Ok(());
     }
     space().verify()
 }
 
-/// `(poignées vivantes, octets de la table)`.
 /// Octets résidents de la table des poignées (0 sans table).
 pub fn table_resident() -> u64 {
-    unsafe { (*&raw const HANDLES).as_ref() }.map_or(0, Handles::table_resident)
+    slot().as_ref().map_or(0, Handles::table_resident)
 }
 
+/// `(poignées vivantes, octets de la table)`.
 pub fn stats() -> (u64, u64) {
-    match unsafe { (*&raw const HANDLES).as_ref() } {
+    match slot() {
         Some(t) => (t.live() as u64, t.table_bytes()),
         None => (0, 0),
     }

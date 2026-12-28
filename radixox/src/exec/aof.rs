@@ -169,7 +169,7 @@ impl Manifest {
         fs::write_all(&f, self.render().as_bytes())?;
         rustix::fs::fdatasync(&f)?;
         drop(f);
-        rustix::fs::rename(&tmp, &fs::join(dir, MANIFEST))?;
+        rustix::fs::rename(&tmp, fs::join(dir, MANIFEST))?;
         fs::sync_dir(dir)
     }
 
@@ -206,7 +206,7 @@ pub fn create_segment(dir: &str, name: &str) -> error::Result<OwnedFd> {
 /// Réserve le palier qui commence à `from` (mode 0 : la taille du fichier
 /// augmente, l'espace se lit comme des zéros).
 pub fn preallocate(f: impl AsFd, from: u64) -> error::Result<()> {
-    rustix::fs::fallocate(f, rustix::fs::FallocateFlags::empty(), from, PREALLOC as u64)?;
+    rustix::fs::fallocate(f, rustix::fs::FallocateFlags::empty(), from, PREALLOC)?;
     Ok(())
 }
 
@@ -544,7 +544,7 @@ pub fn create(art: &mut OxidArt, dir: &str) -> error::Result<Resume> {
     save_sync_to(art, super::persist::sync_level(), &target)?;
     let seg = segment_name(1);
     // Un reste d'une tentative précédente (crash avant le manifeste).
-    let _ = rustix::fs::unlink(&fs::join(dir, &seg));
+    let _ = rustix::fs::unlink(fs::join(dir, &seg));
     create_segment(dir, &seg)?;
     let manifest = Manifest { replid, base, base_seq: 0, base_offset: 0, incrs: vec![seg], follow: None, local_from: 0 };
     manifest.write(dir)?;
@@ -850,7 +850,7 @@ impl AofWriter {
             let FdRef::Opened(seg) = seg else { unreachable!() };
             FsWork::Rotate { name, manifest, seg }
         } else if let Some((base, pos)) = self.pending_base.take() {
-            let Some(from) = file_index(&base) else { return None };
+            let from = file_index(&base)?;
             let manifest = Manifest {
                 replid: self.manifest.replid,
                 base,

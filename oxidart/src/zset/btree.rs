@@ -512,13 +512,13 @@ impl BTree {
         let mut path = [(NONE, 0usize); MAX_H];
         let mut idx = self.root;
         let mut right_edge = true;
-        for d in 0..self.height as usize {
+        for step in &mut path[..self.height as usize] {
             let node = internal(idx);
             let n = node.n as usize;
             let ci = search(&node.sep_s, &node.sep_h, n - 1, s, true, |e| key_cmp(tie, h, e));
             node.count[ci] += 1;
             right_edge &= ci == n - 1;
-            path[d] = (idx, ci);
+            *step = (idx, ci);
             idx = node.child[ci];
         }
         let lf = leaf_mut(idx);
@@ -818,7 +818,7 @@ impl BTree {
             return;
         };
         let (a, b) = (node.child[left_ci], node.child[right_ci]);
-        let lb = leaf(b).clone();
+        let lb = *leaf(b);
         let la = leaf_mut(a);
         let (na, nb) = (la.n as usize, lb.n as usize);
         la.scores[na..na + nb].copy_from_slice(&lb.scores[..nb]);

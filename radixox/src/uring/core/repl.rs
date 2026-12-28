@@ -1532,8 +1532,8 @@ impl Core {
         // Sur disque avant que le manifeste ne les cite : le dump l'est déjà, des blocs il ne
         // reste que les derniers.
         rustix::fs::fdatasync(&l.blocks.file)?;
-        rustix::fs::rename(&l.dump.path, &fs::join(&dir, &base))?;
-        rustix::fs::rename(&l.blocks.path, &fs::join(&dir, &seg))?;
+        rustix::fs::rename(&l.dump.path, fs::join(&dir, &base))?;
+        rustix::fs::rename(&l.blocks.path, fs::join(&dir, &seg))?;
         fs::sync_dir(&dir)?;
         let manifest = Manifest {
             replid: pos.replid,

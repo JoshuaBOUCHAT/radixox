@@ -215,11 +215,11 @@ impl HashNode {
         // des positions valides, donc le premier match est valide ssi < count.
         let mut bytes = [0u8; 8];
         bytes[..INLINE_HASH_LEN].copy_from_slice(&self.prefix);
-        if let Some(i) = swar_find(u64::from_le_bytes(bytes), radix) {
-            if i < self.count as usize {
+        if let Some(i) = swar_find(u64::from_le_bytes(bytes), radix)
+            && i < self.count as usize
+        {
                 return Some(Slot::Inline(i));
             }
-        }
         self.overflow.as_ref()?.find(radix).map(Slot::Overflow)
     }
 
@@ -785,7 +785,7 @@ impl ValTrees {
             }
             let below = if depth == DISPATCH_LEVELS { self.hash_collisions.get(child).len() } else { self.hash_node(child).len() };
             rnd = mix64(rnd);
-            if rnd % (below as u64 + 1) == 0 {
+            if rnd.is_multiple_of(below as u64 + 1) {
                 return Some((node.key(slot), node.val(slot)));
             }
             idx = child;

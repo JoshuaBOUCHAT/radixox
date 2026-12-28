@@ -36,6 +36,7 @@ use oxidart::krange::ScanPage;
 use oxidart::regex::{GlobKind, glob_kind, glob_literal_prefix, glob_match};
 use oxidart::value::RedisType;
 
+use radixox_lib::cmd::ScanOpts;
 use radixox_lib::shared_frame::SharedFrame as Frame;
 
 const NIL: u32 = u32::MAX;
@@ -379,9 +380,7 @@ pub fn cmd_zscan(
     client_id: u64,
     key: &[u8],
     cursor: &[u8],
-    pattern: Option<&[u8]>,
-    count: Option<usize>,
-    noscores: bool,
+    opts: ScanOpts<'_>,
     out: &mut Vec<u8>,
 ) {
     use radixox_lib::shared_frame::extend_encode;
@@ -389,7 +388,7 @@ pub fn cmd_zscan(
     let mut err = None;
     let r = with_cursor(client_id, cursor, now, |from| {
         let from = from.filter(|f| f.len() >= 8).map(|from| (u64::from_be_bytes(from[..8].try_into().unwrap()), &from[8..]));
-        match art.zscan_page(key, from, count.unwrap_or(10), page_max()) {
+        match art.zscan_page(key, from, opts.count.unwrap_or(10), page_max()) {
             Ok((items, next)) => (
                 items,
                 next.map(|(s, m)| {
@@ -411,11 +410,11 @@ pub fn cmd_zscan(
     match r {
         Err(e) => extend_encode(out, &e),
         Ok((next, items)) => {
-            let items: Vec<_> = items.into_iter().filter(|(m, _)| pattern.is_none_or(|p| glob_match(p, m))).collect();
-            let mut reply = page_reply(out, next, items.len() * if noscores { 1 } else { 2 });
+            let items: Vec<_> = items.into_iter().filter(|(m, _)| opts.pattern.is_none_or(|p| glob_match(p, m))).collect();
+            let mut reply = page_reply(out, next, items.len() * if opts.bare { 1 } else { 2 });
             for (m, s) in items {
                 reply.bulk(&m);
-                if !noscores {
+                if !opts.bare {
                     reply.score(s);
                 }
             }
@@ -480,15 +479,14 @@ pub fn cmd_sscan(
     client_id: u64,
     key: &[u8],
     cursor: &[u8],
-    pattern: Option<&[u8]>,
-    count: Option<usize>,
+    opts: ScanOpts<'_>,
     out: &mut Vec<u8>,
 ) {
-    let count = count.unwrap_or(DEFAULT_COUNT);
+    let count = opts.count.unwrap_or(DEFAULT_COUNT);
     let mut wrongtype = false;
     let now = art.now;
     let r = with_cursor(client_id, cursor, now, |from| {
-        let keep = |m: &[u8]| pattern.is_none_or(|p| glob_match(p, m));
+        let keep = |m: &[u8]| opts.pattern.is_none_or(|p| glob_match(p, m));
         match art.sscan_page(key, member_pos(from), count, budget(count), page_max(), keep) {
             Ok((items, next)) => (items, next.map(encode_member_pos)),
             Err(_) => {
@@ -501,22 +499,19 @@ pub fn cmd_sscan(
 }
 
 /// HSCAN key cursor [MATCH] [COUNT] [NOVALUES] : comme [`cmd_sscan`], sur les champs.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_hscan(
     art: &mut OxidArt,
     client_id: u64,
     key: &[u8],
     cursor: &[u8],
-    pattern: Option<&[u8]>,
-    count: Option<usize>,
-    novalues: bool,
+    opts: ScanOpts<'_>,
     out: &mut Vec<u8>,
 ) {
-    let count = count.unwrap_or(DEFAULT_COUNT);
+    let count = opts.count.unwrap_or(DEFAULT_COUNT);
     let mut wrongtype = false;
     let now = art.now;
     let r = with_cursor(client_id, cursor, now, |from| {
-        let keep = |f: &[u8]| pattern.is_none_or(|p| glob_match(p, f));
+        let keep = |f: &[u8]| opts.pattern.is_none_or(|p| glob_match(p, f));
         match art.hscan_page(key, member_pos(from), count, budget(count), page_max(), keep) {
             Ok((items, next)) => (items, next.map(encode_member_pos)),
             Err(_) => {
@@ -525,9 +520,9 @@ pub fn cmd_hscan(
             }
         }
     });
-    encode_member_scan(out, r, wrongtype, if novalues { 1 } else { 2 }, |reply, (f, v)| {
+    encode_member_scan(out, r, wrongtype, if opts.bare { 1 } else { 2 }, |reply, (f, v)| {
         reply.value(&f);
-        if !novalues {
+        if !opts.bare {
             reply.value(&v);
         }
     });

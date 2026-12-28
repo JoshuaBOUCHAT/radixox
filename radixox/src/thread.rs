@@ -54,7 +54,7 @@ impl Mapping {
 
     /// Rend `[off, off + len)` inaccessible (page de garde).
     pub fn guard(&self, off: usize, len: usize) -> Result<(), Errno> {
-        debug_assert!(off % GUARD == 0 && off + len <= self.len);
+        debug_assert!(off.is_multiple_of(GUARD) && off + len <= self.len);
         // SAFETY: dans la région, alignée sur la page.
         unsafe { rustix::mm::mprotect(self.ptr.as_ptr().add(off).cast(), len, MprotectFlags::empty()) }
     }
@@ -122,7 +122,7 @@ const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 /// et tout ce que `arg` désigne restent valides et à l'adresse jusqu'à ce que `tid` soit
 /// à 0. `f` suit les règles du module (ni allocation, ni panique, ni état du métier).
 pub unsafe fn spawn(stack_top: NonNull<u8>, tid: &AtomicU32, f: extern "C" fn(*mut u8), arg: *mut u8) -> Result<(), Errno> {
-    debug_assert!(stack_top.as_ptr() as usize % 16 == 0);
+    debug_assert!((stack_top.as_ptr() as usize).is_multiple_of(16));
     #[cfg(target_arch = "x86_64")]
     {
         let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;

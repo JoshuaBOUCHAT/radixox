@@ -4,6 +4,7 @@ use crate::prelude::*;
 use core::time::Duration;
 
 use radixox_lib::shared_frame::SharedFrame as Frame;
+use oxidart::kcommand::NoSuchKey;
 use oxidart::{Hint, OxidArt, PREFETCH_BATCH, TtlResult, counter::CounterError, value::Value};
 use radixox_lib::cmd::{SetCondition, SetOpts};
 use radixox_lib::shared_byte::SharedByte;
@@ -422,7 +423,7 @@ pub fn cmd_expire_opt(
 
 pub fn cmd_expiretime(art: &mut OxidArt, key: &[u8], ms: bool) -> Frame {
     Frame::Integer(match art.expire_time(key) {
-        Err(()) => -2,
+        Err(NoSuchKey) => -2,
         Ok(None) => -1,
         Ok(Some(t)) => time_reply(t, ms),
     })

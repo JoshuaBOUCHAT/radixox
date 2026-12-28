@@ -61,7 +61,7 @@ pub struct Block {
     slots: [MaybeUninit<SharedByte>; CAP],
 }
 
-const _: () = assert!(size_of::<Block>() % 64 == 0 && size_of::<Block>() < 16 + 8 * CAP + 64);
+const _: () = assert!(size_of::<Block>().is_multiple_of(64) && size_of::<Block>() < 16 + 8 * CAP + 64);
 
 impl Block {
     /// Cases occupées `[lo, hi)`, mortes comprises.
@@ -707,7 +707,7 @@ impl List {
         }
         if n == self.len {
             let id = self.id;
-            let mut out = core::mem::replace(self, List::new());
+            let mut out = core::mem::take(self);
             self.id = id;
             out.set_id(NONE);
             return out;

@@ -406,7 +406,7 @@ impl OxidArt {
     /// plus un `glob_match` par candidat.
     #[cfg(feature = "regex")]
     pub fn patterns_matching(&self, channel: &[u8], mut f: impl FnMut(&[u8], &[u64])) {
-        const SPECIAL: [u8; 4] = [b'*', b'?', b'[', b'\\'];
+        const SPECIAL: [u8; 4] = *b"*?[\\";
         let special = |b: u8| SPECIAL.contains(&b);
         // candidat : `lit` octets du motif déjà vérifiés littéralement
         let mut cand = |k: &[u8], lit: usize, tag: Tag, val: &ValUnion| {

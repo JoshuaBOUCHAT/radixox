@@ -33,9 +33,9 @@ pub fn init() {
 fn calib() -> &'static Calib {
     // SAFETY: écrite une seule fois, avant toute lecture (`call_once` rend la main après).
     CALIB_ONCE.call_once(|| unsafe {
-        (*&raw mut CALIB).write(measure());
+        (&raw mut CALIB).cast::<Calib>().write(measure());
     });
-    unsafe { (*&raw const CALIB).assume_init_ref() }
+    unsafe { &*(&raw const CALIB).cast::<Calib>() }
 }
 
 #[cold]

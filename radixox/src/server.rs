@@ -1126,12 +1126,12 @@ pub fn main() -> Result<()> {
     // démarrage depuis `dump.rxd` suivi de la création de la base.
     let aof = if env_yes("RADIXOX_APPENDONLY", false) {
         let fsync = env("RADIXOX_APPENDFSYNC")
-            .map_or(Ok(aof::Fsync::EverySec), |v| aof::Fsync::parse(&v))
+            .map_or(Ok(aof::Fsync::EverySec), aof::Fsync::parse)
             .map_err(|e| Error::msg(format!("RADIXOX_APPENDFSYNC : {e}")))?;
         let dir = aof::aof_dir();
         let start = Instant::now();
         let damaged = env("RADIXOX_AOF_LOAD_TRUNCATED")
-            .map_or(Ok(aof::Damaged::Unsynced), |v| aof::Damaged::parse(&v))
+            .map_or(Ok(aof::Damaged::Unsynced), aof::Damaged::parse)
             .map_err(|e| Error::msg(format!("RADIXOX_AOF_LOAD_TRUNCATED : {e}")))?;
         let res = match aof::recover(&mut art, &dir, damaged)? {
             Some(res) => {
@@ -1225,7 +1225,7 @@ pub fn main() -> Result<()> {
             }
         };
         if let Some(p) = env("RADIXOX_MAXMEMORY_POLICY") {
-            cfg.maxmemory_policy = Policy::parse(&p).map_err(|e| Error::msg(format!("RADIXOX_MAXMEMORY_POLICY : {e}")))?;
+            cfg.maxmemory_policy = Policy::parse(p).map_err(|e| Error::msg(format!("RADIXOX_MAXMEMORY_POLICY : {e}")))?;
         }
         cfg.save_reserve = size("RADIXOX_SAVE_RESERVE")?.unwrap_or(0);
         let max = size("RADIXOX_MAXMEMORY")?.unwrap_or(0);
@@ -1302,7 +1302,7 @@ pub fn main() -> Result<()> {
     }
     if let Some(v) = env("RADIXOX_AUTO_AOF_REWRITE_MIN_SIZE") {
         cfg.aof_rewrite_min_size =
-            parse_size(&v).ok_or_else(|| Error::msg(format!("RADIXOX_AUTO_AOF_REWRITE_MIN_SIZE : {v:?}")))?;
+            parse_size(v).ok_or_else(|| Error::msg(format!("RADIXOX_AUTO_AOF_REWRITE_MIN_SIZE : {v:?}")))?;
     }
     if let Some(mb) = env("RADIXOX_REPL_BACKLOG_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.repl_backlog = mb << 20;

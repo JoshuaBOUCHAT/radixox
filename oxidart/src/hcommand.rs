@@ -161,7 +161,7 @@ impl HashMut<'_> {
                 match packed::set(&mut self.val.ptr, field.as_ref(), value.as_ref()) {
                     packed::Set::Added => return true,
                     packed::Set::Updated => return false,
-                    packed::Set::TooBig => self.to_tree(),
+                    packed::Set::TooBig => self.promote(),
                 }
             }
             self.tree_set(field.into_shared(), value.into_shared())
@@ -211,7 +211,7 @@ impl HashMut<'_> {
     }
 
     /// Bloc compact → arbre valart (sans retour).
-    fn to_tree(&mut self) {
+    fn promote(&mut self) {
         let root = valart().hash_create();
         let mut card = 0;
         unsafe {
@@ -285,7 +285,10 @@ impl OxidArt {
                     Tag::HashSmall => unsafe { packed::len(val.ptr) as u32 },
                     _ => unsafe { val.cont.card },
                 };
-                let root = (tag == Tag::Hash).then(|| unsafe { val.idx });
+                let root = match tag {
+                    Tag::Hash => Some(unsafe { val.idx }),
+                    _ => None,
+                };
                 self.set_raw(key, RawVal::new(tag, val), ttl, None);
                 if let Some(root) = root
                     && let Some(loc) = self.live_loc(key)

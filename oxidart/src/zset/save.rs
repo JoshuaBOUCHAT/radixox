@@ -311,7 +311,7 @@ impl ZSer {
             let intact = z.headers.get(self.idx as usize);
             z.headers.clear(self.idx as usize);
             if let ZSet::Small(s) = crate::value::zset_ref(self.idx) {
-                if intact && s.len() > 0 {
+                if intact && !s.is_empty() {
                     put_varint(out, s.len() as u64);
                     for (s, m) in s.iter() {
                         out.extend_from_slice(&decode_score(s).to_le_bytes());

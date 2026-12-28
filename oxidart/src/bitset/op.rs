@@ -154,7 +154,7 @@ pub(crate) fn bitop(op: BitOp, srcs: &[Option<&Bitset>], len_bits: u64) -> Optio
         let valid = (end - base) as usize;
         let full = valid / 64;
         if full < CW {
-            if valid % 64 != 0 {
+            if !valid.is_multiple_of(64) {
                 acc[full] &= (1u64 << (valid % 64)) - 1;
                 acc[full + 1..].fill(0);
             } else {

@@ -662,9 +662,9 @@ pub(crate) fn slab() -> &'static mut HiSlab<Bitset> {
     }
 }
 
-#[allow(static_mut_refs)]
 fn migrating() -> &'static mut Vec<u32> {
-    unsafe { &mut *&raw mut MIGRATING }
+    let p = &raw mut MIGRATING;
+    unsafe { &mut *p }
 }
 
 /// Nouveau bitset, rend son idx.

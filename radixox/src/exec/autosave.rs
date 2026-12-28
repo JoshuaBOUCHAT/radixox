@@ -48,7 +48,7 @@ pub fn rules_from_env() -> Result<Vec<Rule>, String> {
 /// `RADIXOX_STOP_WRITES_ON_BGSAVE_ERROR` (défaut : oui, comme Valkey).
 pub fn stop_writes_from_env() -> bool {
     sys::env("RADIXOX_STOP_WRITES_ON_BGSAVE_ERROR")
-        .map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "false" | "off"))
+        .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "false" | "off"))
 }
 
 fn unix_now() -> u64 {

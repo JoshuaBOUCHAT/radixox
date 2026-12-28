@@ -854,7 +854,7 @@ impl Route {
         let s = size.max(1).next_multiple_of(align);
         if s < HEAP_MIN {
             let c = class_of(s);
-            if CLASSES[c] as usize % align == 0 {
+            if (CLASSES[c] as usize).is_multiple_of(align) {
                 return Some(Route::Slab(c));
             }
         }

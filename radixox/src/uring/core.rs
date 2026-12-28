@@ -2235,7 +2235,7 @@ impl Core {
         o.sending.clear();
         o.clear_segs();
         o.sent = 0;
-        o.client = Client::new();
+        o.client = Client::accept();
         o.last_active = self.now;
         o.job_pending = false;
         o.aof_wait = false;
@@ -4645,9 +4645,9 @@ impl Core {
             assert!(!in_free[slot as usize], "slot {slot} deux fois libre");
             in_free[slot as usize] = true;
         }
-        for s in 0..n {
+        for (s, &listed_free) in in_free.iter().enumerate() {
             let (i, o) = (&self.ins[s], &self.outs[s]);
-            let expect_free = in_free[s] || s >= self.fresh as usize;
+            let expect_free = listed_free || s >= self.fresh as usize;
             assert_eq!(o.mode == Mode::Free, expect_free, "slot {s} : mode {:?}", o.mode);
             assert!(o.mode == Mode::Free || o.epoch != 0, "slot {s} ouvert sans époque");
             if o.mode == Mode::Free {

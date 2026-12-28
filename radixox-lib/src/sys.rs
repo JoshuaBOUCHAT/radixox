@@ -179,9 +179,10 @@ impl From<rustix::io::Errno> for OsError {
 /// Fin du processus avec `code` (`exit_group`, comme `_exit(2)` : rien n'est vidé ni
 /// exécuté avant).
 pub fn exit(code: i32) -> ! {
-    // SAFETY: `exit_group` ne rend pas la main.
-    unsafe { sc::syscall!(EXIT_GROUP, code as usize) };
-    loop {}
+    loop {
+        // SAFETY: `exit_group` ne rend pas la main.
+        unsafe { sc::syscall!(EXIT_GROUP, code as usize) };
+    }
 }
 
 /// `println!` sans `std` ni allocation (voir [`print`]).
@@ -197,9 +198,10 @@ macro_rules! rx_println {
 pub fn abort() -> ! {
     let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::ABORT);
     // SIGABRT ignoré ou bloqué : sortie directe, code d'un abort.
-    // SAFETY: `exit_group` ne rend pas la main.
-    unsafe { sc::syscall!(EXIT_GROUP, 134usize) };
-    loop {}
+    loop {
+        // SAFETY: `exit_group` ne rend pas la main.
+        unsafe { sc::syscall!(EXIT_GROUP, 134usize) };
+    }
 }
 
 /// Instant de l'horloge monotone (`CLOCK_MONOTONIC`, vDSO), même API que

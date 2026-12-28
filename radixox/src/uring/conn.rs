@@ -40,7 +40,7 @@ impl<T> Slots<T> {
 
     /// Cases initialisées.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.v.len()
     }
 
@@ -318,7 +318,7 @@ impl ConnOut {
             q: None,
             send_cancelled: false,
             quiet: false,
-            // Remplacé à l'accept (`Client::new` consomme un CLIENT ID).
+            // Remplacé à l'accept (`Client::accept` consomme un CLIENT ID).
             client: Client { authed: false, id: 0, name: None },
             dirty: false,
             ready: false,
@@ -676,7 +676,7 @@ impl Seg {
     }
 
     /// Octets du segment ; en tranches, ceux qui restent à envoyer.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Seg::Slices(s) => s.len(),
             s => s.bytes().len(),
