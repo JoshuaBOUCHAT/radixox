@@ -838,7 +838,7 @@ impl Server {
         if self.ring.needs_enter() {
             self.ring.submit()?;
         }
-        let end = tsc::Deadline::after(net::SPIN.min(timeout));
+        let end = tsc::Deadline::after(net::MASTER_SPIN.min(timeout));
         while !end.passed() {
             if net.pool.has_work() || self.ring.needs_enter() || !self.ring.cq_is_empty() {
                 return Ok(0);

@@ -1381,7 +1381,8 @@ sortants), ainsi que le parse et l'encodage. Version simple des threads de NET_T
   worker (le seul émetteur est toujours le même thread).
 - **Réveil** (`workers/bell.rs`) : en fin de tranche, seulement les workers qui dorment et qui ont du
   travail ; `futex_wake` s'il n'y en a qu'un et rien d'autre à soumettre, sinon un SQE
-  `FUTEX_WAKE` par worker dans l'`enter` du tour. Chaque côté tourne à vide 10 µs avant de dormir.
+  `FUTEX_WAKE` par worker dans l'`enter` du tour. Avant de dormir, un worker tourne à vide 2 µs, le
+  métier 10 (tableau ci-dessous mesuré avec 10 des deux côtés).
 - Refusé au démarrage avec `RADIXOX_SQPOLL_CPU`, `RADIXOX_SEND_ASYNC` ou `RADIXOX_RECV_ASYNC`.
 - Toute la suite d'intégration tourne aussi dans ce mode :
   `RADIXOX_IO_THREADS=2 cargo nextest run -p radixox --test '*'`.

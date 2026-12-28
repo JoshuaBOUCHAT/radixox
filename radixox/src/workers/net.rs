@@ -30,9 +30,12 @@ use crate::{thread, tsc};
 const STACK: usize = 32 << 10;
 /// Groupe de tampons, le même dans chaque anneau de worker.
 const BGID: u16 = 0;
-/// Attente à vide avant de dormir : un réveil coûte ~0,5 µs à l'autre thread et ~3 µs de
-/// latence, qu'un client qui répond aussitôt ne paie pas.
-pub const SPIN: Duration = Duration::from_micros(10);
+/// Attente à vide d'un worker avant de dormir. Mesuré (2 workers, 2026-12-28) : à 0, −12 % de
+/// débit avec 6 clients (un sommeil par requête) ; à 10 µs, même débit qu'à 2 mais 61 % de CPU
+/// par worker au lieu de 45 en pipeline 16. `MWAITX` à la place de `pause` : aucun gain.
+const SPIN: Duration = Duration::from_micros(2);
+/// Celle du métier.
+pub const MASTER_SPIN: Duration = Duration::from_micros(10);
 /// File de complétions pleine (le métier est dans une longue commande) : pause entre deux
 /// essais.
 const FULL_PAUSE_NS: i64 = 50_000;
