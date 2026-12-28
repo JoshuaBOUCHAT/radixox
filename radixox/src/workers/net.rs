@@ -5,25 +5,26 @@
 //! en vol.
 //!
 //! Les tampons de réception sont au métier, un groupe par worker : il les remet lui-même dans
-//! l'anneau que lit le noyau ([`Pool::provide`]), sans message.
+//! l'anneau que lit le noyau ([`Pool::provide`]), sans message. Le métier ne voit qu'un flux de
+//! morceaux reçus : ce contrat ne dépend pas d'io_uring.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use core::time::Duration;
 
-use rustix::fd::{FromRawFd, OwnedFd, RawFd};
+use rustix::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use rustix::io::Errno;
-use rustix::net::{RecvFlags, SendFlags};
+use rustix::net::{RecvFlags, SendFlags, sockopt};
 
 use super::bell::{Bell, Sleeper};
 use super::region::Region;
 use super::spsc::{self, Consumer, Producer};
 use crate::ring::{BufRing, Builder, Cqe, Ring, Sqe, Target, flags, transient};
-use crate::uring::{Bid, Completion, Slot};
+use crate::uring::{Bid, Completion, ECANCELED, ENOBUFS, Slot};
 use crate::{thread, tsc};
 
 /// Pile d'un worker : quelques appels imbriqués, aucun tableau.
@@ -43,10 +44,16 @@ const FULL_PAUSE_NS: i64 = 50_000;
 /// Ce que le métier demande. Les pointeurs restent valides jusqu'à la complétion de l'envoi.
 #[derive(Clone, Copy, Debug)]
 pub enum Order {
-    /// Socket accepté : installé dans `slot`, `fd` fermé, réception armée. En échec, la
+    /// Accepte sur `listener`, une connexion ou jusqu'à [`CancelAccept`](Self::CancelAccept).
+    Accept { listener: RawFd, multi: bool },
+    CancelAccept,
+    /// Socket accepté : réglé, installé dans `slot`, `fd` fermé, réception lancée. En échec, la
     /// réception finit en erreur.
     Open { slot: Slot, fd: RawFd },
-    /// Réarme la réception (elle rend des complétions jusqu'à une sans `more`).
+    /// Relance une réception finie. Lancée, elle rend des complétions avec `more` tant qu'il
+    /// n'y a ni fin du flux, ni erreur, ni [`CancelRecv`](Self::CancelRecv) : les réarmements
+    /// et le manque de tampons sont l'affaire du worker. La dernière, sans `more`, arrive
+    /// toujours, une fois.
     Recv { slot: Slot },
     /// `send` jusqu'au bout (`MSG_WAITALL`).
     Send { slot: Slot, ptr: *const u8, len: u32 },
@@ -94,6 +101,7 @@ impl Sizes {
             + Region::cost::<Thread>(1)
             + spsc::cost::<Order>(self.orders)
             + spsc::cost::<Completion>(self.done)
+            + 2 * SlotSet::cost(self.slots)
             + Region::stack_cost(STACK)
     }
 }
@@ -140,12 +148,15 @@ impl Worker {
         let ((orders, rx), (tx, done)) = unsafe {
             (spsc::new(&mut region, sizes.orders).ok_or(Errno::NOMEM)?, spsc::new(&mut region, sizes.done).ok_or(Errno::NOMEM)?)
         };
+        let starving = SlotSet::new(&mut region, sizes.slots).ok_or(Errno::NOMEM)?;
+        let cancelled = SlotSet::new(&mut region, sizes.slots).ok_or(Errno::NOMEM)?;
         let stack = region.take_stack(STACK)?;
+        let provided = bufs.tail();
         let w = Self { orders, done, dirty: false, shared, thread: state, bufs, _region: region };
         // SAFETY: `state` est à nous jusqu'à `spawn`, puis au thread jusqu'à sa sortie ; tout
         // ce qu'il touche vit dans la région. `run` suit les règles de `thread`.
         unsafe {
-            state.write(Thread { ring, rx, tx, shared, held: None, close_queued: false });
+            state.write(Thread { ring, rx, tx, shared, held: None, close_queued: false, starving, cancelled, provided, taken: 0 });
             // En cas d'échec, `Drop` de `w` trouve `tid` à 0 : il ferme seulement l'anneau.
             with_signals_blocked(|| thread::spawn(stack, &shared.as_ref().tid, run, state.as_ptr().cast()))?;
         }
@@ -309,6 +320,7 @@ const K_RECV: u64 = 1;
 const K_SEND: u64 = 2;
 /// Annulation ou fermeture : une complétion seulement en échec, sans objet (déjà fini).
 const K_QUIET: u64 = 3;
+const K_ACCEPT: u64 = 4;
 
 fn ud(kind: u64, slot: Slot) -> u64 {
     kind << 32 | slot as u64
@@ -323,6 +335,71 @@ struct Thread {
     held: Option<Completion>,
     /// Un `close` est en SQ : à exécuter avant de réutiliser son slot.
     close_queued: bool,
+    /// Réceptions arrêtées faute de tampon : relancées quand il en revient.
+    starving: SlotSet,
+    /// Réceptions que le métier annule : la prochaine fin est la bonne, on ne relance pas.
+    cancelled: SlotSet,
+    /// Queue de l'anneau de tampons, écrite par le métier : tampons donnés en tout (modulo).
+    provided: NonNull<AtomicU16>,
+    /// Tampons que le noyau a finis, en tout (modulo).
+    taken: u16,
+}
+
+/// Ensemble de slots, dans la région du worker.
+struct SlotSet {
+    words: NonNull<[u64]>,
+    len: u32,
+}
+
+impl SlotSet {
+    /// Un slot de plus que la table : une pose ratée rend sa réception en erreur.
+    const fn words(slots: u32) -> usize {
+        slots as usize / 64 + 1
+    }
+
+    fn cost(slots: u32) -> usize {
+        Region::cost::<u64>(Self::words(slots))
+    }
+
+    fn new(region: &mut Region, slots: u32) -> Option<Self> {
+        let n = Self::words(slots);
+        Some(Self { words: NonNull::slice_from_raw_parts(region.take::<u64>(n)?, n), len: 0 })
+    }
+
+    fn words_mut(&mut self) -> &mut [u64] {
+        // SAFETY: pris à zéro dans la région, qui survit au thread ; à nous seuls.
+        unsafe { self.words.as_mut() }
+    }
+
+    fn insert(&mut self, slot: Slot) {
+        let (w, bit) = (slot as usize / 64, 1 << (slot % 64));
+        let new = self.words_mut()[w] & bit == 0;
+        self.words_mut()[w] |= bit;
+        self.len += new as u32;
+    }
+
+    /// Vrai s'il y était.
+    fn remove(&mut self, slot: Slot) -> bool {
+        // cas courant : personne
+        if self.len == 0 {
+            return false;
+        }
+        let (w, bit) = (slot as usize / 64, 1 << (slot % 64));
+        let had = self.words_mut()[w] & bit != 0;
+        self.words_mut()[w] &= !bit;
+        self.len -= had as u32;
+        had
+    }
+
+    fn pop(&mut self) -> Option<Slot> {
+        if self.len == 0 {
+            return None;
+        }
+        let w = self.words_mut().iter().position(|&w| w != 0)?;
+        let slot = w as Slot * 64 + self.words_mut()[w].trailing_zeros();
+        self.remove(slot);
+        Some(slot)
+    }
 }
 
 extern "C" fn run(arg: *mut u8) {
@@ -357,10 +434,11 @@ impl Thread {
             if busy {
                 self.rx.release();
             }
+            self.feed()?;
             if self.ring.needs_enter() {
                 self.submit()?;
             }
-            busy |= self.hand_over(&mut sleeper);
+            busy |= self.hand_over(&mut sleeper)?;
             if self.held.is_some() {
                 let _ = rustix::thread::nanosleep(&rustix::time::Timespec { tv_sec: 0, tv_nsec: FULL_PAUSE_NS });
                 continue;
@@ -368,8 +446,11 @@ impl Thread {
             if busy || self.spin() {
                 continue;
             }
-            let rx = &mut self.rx;
-            match sleeper.sleep(&mut self.ring, || rx.is_empty(), |r| r.submit_and_wait(1)) {
+            let (rx, starving) = (&mut self.rx, self.starving.len > 0);
+            let (provided, taken) = (self.provided, self.taken);
+            // un tampon rendu nous réveille comme un ordre (`Pool::flush`)
+            let idle = || rx.is_empty() && !(starving && buffers_left(provided, taken));
+            match sleeper.sleep(&mut self.ring, idle, |r| r.submit_and_wait(1)) {
                 Err(e) if !transient(e) => return Err(e),
                 _ => {}
             }
@@ -382,7 +463,7 @@ impl Thread {
         loop {
             // le noyau ne finit nos opérations que dans notre `enter` : il le demande par un
             // drapeau
-            if !self.rx.is_empty() || self.ring.needs_enter() || !self.ring.cq_is_empty() {
+            if !self.rx.is_empty() || self.ring.needs_enter() || !self.ring.cq_is_empty() || self.can_feed() {
                 return true;
             }
             if end.passed() {
@@ -392,14 +473,58 @@ impl Thread {
         }
     }
 
+    /// Des réceptions attendent un tampon et il y en a un.
+    fn can_feed(&self) -> bool {
+        self.starving.len > 0 && buffers_left(self.provided, self.taken)
+    }
+
+    /// Relance les réceptions affamées si des tampons sont revenus.
+    fn feed(&mut self) -> Result<(), Errno> {
+        if self.can_feed() {
+            while let Some(slot) = self.starving.pop() {
+                self.push(&recv(slot))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Suite d'une complétion de réception ; `None` : rien à dire au métier.
+    fn received(&mut self, slot: Slot, res: i32, bid: Option<Bid>, buf_more: bool, more: bool) -> Result<Option<Completion>, Errno> {
+        if res > 0 && !buf_more {
+            self.taken = self.taken.wrapping_add(1);
+        }
+        let (mut res, mut more) = (res, more);
+        if !more {
+            let cancelled = self.cancelled.remove(slot);
+            match res {
+                e if e == -ENOBUFS && cancelled => res = -ECANCELED,
+                e if e == -ENOBUFS => {
+                    self.starving.insert(slot);
+                    return Ok(None);
+                }
+                // finie par le noyau seul (CQ pleine…)
+                1.. if !cancelled => {
+                    self.push(&recv(slot))?;
+                    more = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(Completion::Recv { slot, res, bid, buf_more, more }))
+    }
+
     /// Complétions du noyau vers le métier, réveillé s'il dort ; vrai s'il y en avait.
-    fn hand_over(&mut self, sleeper: &mut Sleeper<'_>) -> bool {
+    fn hand_over(&mut self, sleeper: &mut Sleeper<'_>) -> Result<bool, Errno> {
         let mut any = false;
         loop {
             let next = match self.held.take() {
                 Some(c) => c,
                 None => match self.ring.next_cqe() {
                     Some(cqe) => match completion(&cqe) {
+                        Some(Completion::Recv { slot, res, bid, buf_more, more }) => match self.received(slot, res, bid, buf_more, more)? {
+                            Some(c) => c,
+                            None => continue,
+                        },
                         Some(c) => c,
                         None => {
                             if cqe.user_data == ud(K_BELL, 0) {
@@ -423,12 +548,17 @@ impl Thread {
                 MASTER.ring_now();
             }
         }
-        any
+        Ok(any)
     }
 
     fn obey(&mut self, order: Order) -> Result<(), Errno> {
         const SEND: u32 = RecvFlags::WAITALL.bits() | SendFlags::NOSIGNAL.bits();
         let sqe = match order {
+            Order::Accept { listener, multi } => {
+                let sqe = if multi { Sqe::accept_multi(Target::Fd(listener)) } else { Sqe::accept(Target::Fd(listener)) };
+                sqe.user_data(ud(K_ACCEPT, 0))
+            }
+            Order::CancelAccept => quiet(Sqe::cancel(ud(K_ACCEPT, 0)), 0),
             Order::Open { slot, fd } => {
                 // La pose est immédiate, un `close` du même slot encore en SQ fermerait le
                 // nouveau socket.
@@ -436,16 +566,28 @@ impl Thread {
                     self.submit()?;
                 }
                 self.close_queued = false;
+                self.cancelled.remove(slot);
+                tune_socket(fd);
                 // En échec, la réception armée sur un slot vide finit en `EBADF`.
                 let _ = self.ring.register_files_update(slot, &[fd]);
                 // SAFETY: descripteur donné par l'ordre, fermé une fois ; la table a le sien.
                 drop(unsafe { OwnedFd::from_raw_fd(fd) });
                 recv(slot)
             }
-            Order::Recv { slot } => recv(slot),
+            Order::Recv { slot } => {
+                self.cancelled.remove(slot);
+                recv(slot)
+            }
             Order::Send { slot, ptr, len } => Sqe::send(Target::Fixed(slot), ptr, len, SEND).user_data(ud(K_SEND, slot)),
             Order::SendMsg { slot, msg } => Sqe::sendmsg(Target::Fixed(slot), msg, SEND).user_data(ud(K_SEND, slot)),
-            Order::CancelRecv { slot } => quiet(Sqe::cancel(ud(K_RECV, slot)), slot),
+            Order::CancelRecv { slot } => {
+                self.cancelled.insert(slot);
+                // Affamée, le noyau ne l'a plus : relancée pour être annulée, la fin vient de lui.
+                if self.starving.remove(slot) {
+                    self.push(&recv(slot))?;
+                }
+                quiet(Sqe::cancel(ud(K_RECV, slot)), slot)
+            }
             Order::CancelSend { slot } => quiet(Sqe::cancel(ud(K_SEND, slot)), slot),
             Order::Close { slot } => {
                 self.close_queued = true;
@@ -453,8 +595,12 @@ impl Thread {
             }
             Order::Stop => return Ok(()),
         };
+        self.push(&sqe)
+    }
+
+    fn push(&mut self, sqe: &Sqe) -> Result<(), Errno> {
         // SAFETY: tampons intacts jusqu'à la complétion (contrat d'`Order`).
-        while unsafe { self.ring.push(&sqe) }.is_err() {
+        while unsafe { self.ring.push(sqe) }.is_err() {
             self.submit()?;
         }
         Ok(())
@@ -468,6 +614,12 @@ impl Thread {
     }
 }
 
+/// Le noyau a encore un tampon à remplir.
+fn buffers_left(provided: NonNull<AtomicU16>, taken: u16) -> bool {
+    // SAFETY: anneau de tampons du worker, rendu après la fin du thread.
+    unsafe { provided.as_ref() }.load(Ordering::Acquire) != taken
+}
+
 fn recv(slot: Slot) -> Sqe {
     Sqe::recv_multi(Target::Fixed(slot), BGID).user_data(ud(K_RECV, slot))
 }
@@ -479,8 +631,27 @@ fn quiet(sqe: Sqe, slot: Slot) -> Sqe {
 fn completion(cqe: &Cqe) -> Option<Completion> {
     let (slot, res) = (cqe.user_data as Slot, cqe.res);
     match cqe.user_data >> 32 {
+        K_ACCEPT => Some(Completion::Accept { fd: res, more: cqe.more() }),
         K_RECV => Some(Completion::Recv { slot, res, bid: cqe.buffer(), buf_more: cqe.buffer_more(), more: cqe.more() }),
         K_SEND => Some(Completion::Send { slot, res }),
         _ => None,
     }
+}
+
+/// Réglages d'un socket accepté (RUNTIME_ARCH.md §4.1, §4.2).
+pub fn tune_socket(fd: RawFd) {
+    // SAFETY: fd ouvert par l'appelant pendant l'appel.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let opt = |name: &str, r: rustix::io::Result<()>| {
+        if let Err(e) = r {
+            radixox_lib::rx_eprintln!("[uring] setsockopt({name}) : {e}");
+        }
+    };
+    // Sans Nagle : le p99.99 en pipeline passait de 43 ms à ~8 ms.
+    opt("TCP_NODELAY", sockopt::set_tcp_nodelay(fd, true));
+    // Client qui ne lit plus et ne ferme pas : le noyau coupe au bout de 60 s
+    // (sinon un send resterait en vol à jamais).
+    opt("TCP_USER_TIMEOUT", sockopt::set_tcp_user_timeout(fd, 60_000));
+    opt("SO_KEEPALIVE", sockopt::set_socket_keepalive(fd, true));
+    opt("TCP_KEEPIDLE", sockopt::set_tcp_keepidle(fd, Duration::from_secs(300)));
 }

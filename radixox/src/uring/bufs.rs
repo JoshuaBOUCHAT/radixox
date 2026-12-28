@@ -133,6 +133,11 @@ impl BufPool {
         self.available[group] > 0
     }
 
+    /// Un worker n'a plus aucun tampon.
+    pub fn worker_exhausted(&self) -> bool {
+        self.available[1..].contains(&0)
+    }
+
     pub fn refs(&self, bid: Bid) -> u32 {
         self.refs[bid as usize]
     }

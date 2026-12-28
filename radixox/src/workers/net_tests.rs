@@ -13,7 +13,7 @@ use rustix::io::Errno;
 use super::bell::Sleeper;
 use super::net::{Order, Pool, Sizes};
 use crate::ring::{Builder, Ring, WaitArgs, enter};
-use crate::uring::{Bid, Completion, ECANCELED, ENOBUFS, Slot};
+use crate::uring::{Bid, Completion, ECANCELED, Slot};
 
 const BELL: u64 = 1;
 const BUF: usize = 4096;
@@ -48,6 +48,8 @@ struct Rig {
     conns: Vec<Option<Conn>>,
     listener: TcpListener,
     seen: VecDeque<Completion>,
+    /// Tampons que le noyau n'a pas finis, par worker, et fois où il n'en restait pas.
+    left: Vec<Bid>,
     starvations: u64,
 }
 
@@ -69,6 +71,7 @@ impl Rig {
             conns: (0..sizes.slots).map(|_| None).collect(),
             listener: TcpListener::bind("127.0.0.1:0").unwrap(),
             seen: VecDeque::new(),
+            left: vec![sizes.bufs; workers],
             starvations: 0,
         }
     }
@@ -101,7 +104,17 @@ impl Rig {
                 self.sleeper.rang();
             }
             let seen = &mut self.seen;
-            self.pool.poll(|c| seen.push_back(c)).unwrap();
+            let (left, per_worker, starvations) = (&mut self.left, self.per_worker, &mut self.starvations);
+            self.pool
+                .poll(|c| {
+                    if let Completion::Recv { bid: Some(bid), buf_more: false, res: 1.., .. } = c {
+                        let left = &mut left[(bid / per_worker) as usize];
+                        *left -= 1;
+                        *starvations += (*left == 0) as u64;
+                    }
+                    seen.push_back(c)
+                })
+                .unwrap();
             if let Some(c) = self.seen.pop_front() {
                 return c;
             }
@@ -124,6 +137,7 @@ impl Rig {
         if !buf_more {
             self.heads[b] = 0;
             let worker = b / self.per_worker as usize;
+            self.left[worker] += 1;
             let ptr = self.bufs[b].as_mut_ptr();
             self.pool.provide(worker, bid, ptr, BUF as u32);
         }
@@ -145,20 +159,15 @@ impl Rig {
     fn echo(&mut self, c: Completion) -> bool {
         let slot = match c {
             Completion::Recv { slot, res, bid, buf_more, more } => {
+                // une fin sans annulation : le client a fermé, rien d'autre
+                assert!(res >= 0 && more == (res > 0), "recv {slot} : {res}, more {more}");
                 if res > 0 {
                     let data = self.take(bid.unwrap(), res as usize, buf_more);
                     self.conns[slot as usize].as_mut().unwrap().out.extend(data);
                 }
                 let c = self.conns[slot as usize].as_mut().unwrap();
                 c.recv_armed = more;
-                assert!(res >= 0 || res == -ENOBUFS, "recv {slot} : {res}");
-                self.starvations += (res == -ENOBUFS) as u64;
                 c.eof = res == 0;
-                // plus de tampon : le test les rend tous aussitôt, on peut réarmer
-                if !more && !c.eof {
-                    c.recv_armed = true;
-                    self.pool.order(c.worker, Order::Recv { slot }).unwrap();
-                }
                 slot
             }
             Completion::Send { slot, res } => {
@@ -341,6 +350,72 @@ fn a_failed_open_ends_its_reception() {
     rig.pool.order(0, Order::Open { slot: out_of_table, fd }).unwrap();
     match rig.next() {
         Completion::Recv { slot, res, more: false, .. } => assert_eq!((slot, res), (out_of_table, -Errno::BADF.raw_os_error())),
+        c => panic!("{c:?}"),
+    }
+}
+
+/// Réception affamée (tampons gardés par le métier) : pas de bruit, elle s'annule, se relance,
+/// et reprend toute seule quand un tampon revient, sans octet perdu.
+#[test]
+fn a_starved_reception_waits_cancels_and_resumes() {
+    for round in 0..50 {
+        let mut rig = Rig::new(1, Sizes { bufs: 2, ..ROOMY });
+        let (mut greedy, mut hungry) = (rig.open(0, 0), rig.open(1, 0));
+        greedy.write_all(&pattern(1, 2 * BUF)).unwrap();
+        let mut held = Vec::new();
+        while held.len() < 2 {
+            match rig.next() {
+                Completion::Recv { slot: 0, res: 1.., bid: Some(bid), buf_more, more: true } => held.extend((!buf_more).then_some(bid)),
+                c => panic!("{c:?}"),
+            }
+        }
+        hungry.write_all(b"ping").unwrap();
+        if round % 2 == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rig.pool.order(0, Order::CancelRecv { slot: 1 }).unwrap();
+        match rig.next() {
+            Completion::Recv { slot: 1, res, more: false, .. } => assert_eq!(res, -ECANCELED),
+            c => panic!("{c:?}"),
+        }
+        rig.pool.order(0, Order::Recv { slot: 1 }).unwrap();
+        rig.kick();
+        std::thread::sleep(Duration::from_millis(1));
+        let quiet = rig.pool.has_work();
+        assert!(!quiet, "le manque de tampons ne concerne que le worker");
+        for bid in held {
+            let ptr = rig.bufs[bid as usize].as_mut_ptr();
+            rig.pool.provide(0, bid, ptr, BUF as u32);
+            rig.left[0] += 1;
+        }
+        match rig.next() {
+            Completion::Recv { slot: 1, res: 4, bid: Some(bid), more: true, .. } => assert_eq!(&rig.bufs[bid as usize][..4], b"ping"),
+            c => panic!("{c:?}"),
+        }
+    }
+}
+
+/// Le worker accepte : une à une, puis en continu jusqu'à l'annulation.
+#[test]
+fn accepts_one_then_many() {
+    use std::os::fd::AsRawFd;
+    let mut rig = Rig::new(1, ROOMY);
+    let (addr, listener) = (rig.listener.local_addr().unwrap(), rig.listener.as_raw_fd());
+    let _clients: Vec<_> = (0..5).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let accepted = |rig: &mut Rig, want_more: bool| match rig.next() {
+        Completion::Accept { fd, more } => {
+            assert!(fd >= 0 && more == want_more, "{fd} {more}");
+            rig.pool.order(0, Order::Open { slot: fd as Slot % 64, fd }).unwrap();
+        }
+        c => panic!("{c:?}"),
+    };
+    rig.pool.order(0, Order::Accept { listener, multi: false }).unwrap();
+    accepted(&mut rig, false);
+    rig.pool.order(0, Order::Accept { listener, multi: true }).unwrap();
+    (0..4).for_each(|_| accepted(&mut rig, true));
+    rig.pool.order(0, Order::CancelAccept).unwrap();
+    match rig.next() {
+        Completion::Accept { fd, more: false } => assert_eq!(fd, -ECANCELED),
         c => panic!("{c:?}"),
     }
 }

@@ -2318,7 +2318,9 @@ impl Core {
                 // Un tampon a pu revenir entre l'échec du noyau et ce CQE (morceau
                 // sans frame complète, rendu aussitôt) : sinon, on attend le prochain.
                 if self.outs[s].mode == Mode::Normal && !self.ins[s].broken {
-                    if !self.cfg.recv_oneshot && self.bufs.any_available(self.outs[s].io as usize) {
+                    // d'un worker, elle n'arrive pas ici : il attend lui-même
+                    debug_assert_eq!(self.outs[s].io, 0);
+                    if !self.cfg.recv_oneshot && self.bufs.any_available(0) {
                         self.arm_recv(slot);
                     } else {
                         self.starved.push(slot);
@@ -2527,15 +2529,13 @@ impl Core {
         }
         self.bufs.recycle(bid);
         self.ops.push(Op::ProvideBuf { bid });
-        let group = self.bufs.group(bid);
+        if self.bufs.group(bid) != 0 {
+            return;
+        }
         for slot in core::mem::take(&mut self.starved) {
             let o = &self.outs[slot as usize];
             if o.mode == Mode::Normal && !o.recv_armed && !self.ins[slot as usize].broken {
-                if o.io as usize == group {
-                    self.arm_recv(slot);
-                } else {
-                    self.starved.push(slot);
-                }
+                self.arm_recv(slot);
             }
         }
     }
@@ -2688,13 +2688,14 @@ impl Core {
             outs[s].ready = keep;
             keep
         });
-        if !self.starved.is_empty() {
+        if !self.starved.is_empty() || self.bufs.worker_exhausted() {
             self.release_stopped_bufs();
         }
         more && !self.ready.is_empty()
     }
 
-    /// Des connexions attendent un tampon de réception : celles qui ont du travail mais sont
+    /// Des connexions attendent un tampon de réception (ou le pourraient : un worker n'en a
+    /// plus, et ne le dit pas) : celles qui ont du travail mais sont
     /// arrêtées par leur sortie (plafond, budget global, réserve) rendent les leurs, leur
     /// entrée passe dans `rx`. Sinon des clients qui envoient sans lire les retiendraient
     /// tous, et plus personne ne serait lu (`push_span` ne le fait qu'au morceau suivant,

@@ -293,6 +293,9 @@ impl Fake {
                 let group = self.core.io_group(slot) as usize;
                 let bufs = self.core.bufs_mut();
                 let Some(at) = self.ring.iter().position(|&b| bufs.group(b) == group) else {
+                    if group > 0 {
+                        break; // le worker attend le tampon, sans rien dire
+                    }
                     peer.armed = false;
                     self.completions.push(Completion::Recv { slot, res: -ENOBUFS, bid: None, buf_more: false, more: false });
                     break;
@@ -482,7 +485,7 @@ fn io_workers_fill_in_order_and_have_their_own_buffers() {
     }
 }
 
-/// Une réception affamée dans un groupe n'est réarmée que par un tampon de ce groupe.
+/// Une connexion d'un worker sans tampon n'est servie que par un tampon de ce worker.
 #[test]
 fn a_starved_connection_waits_for_its_own_buffers() {
     let mut f = Fake::new(Config { max_conn: 64, bufs: super::min_bufs(2), buf_size: 16, io_workers: 2, ..Config::default() });
@@ -495,11 +498,10 @@ fn a_starved_connection_waits_for_its_own_buffers() {
         f.core.bufs_mut().chunk(bid, 16, false);
     }
     f.send(a, b"PING\r\n");
-    f.settle(); // au repos : aucun réarmement en boucle
+    f.settle();
     f.send(b, &b"PING\r\n".repeat(20)); // rend plusieurs tampons du worker 2
     f.settle();
     assert_eq!((f.take(a).as_str(), f.take(b).len()), ("", 20 * 7));
-    assert!(!f.peers[&a].armed);
     // un tampon du worker 1 revient (la connexion `a` reprend au premier morceau rendu)
     f.core.recycle_for_test(held[0]);
     f.settle();
@@ -3040,7 +3042,12 @@ fn big_value_is_sent_from_the_tree() {
 /// plafond de sortie, ils rendent les tampons de réception, les autres sont servis.
 #[test]
 fn clients_that_do_not_read_leave_the_buffers_to_others() {
-    let mut f = Fake::new(Config { max_conn: 16, bufs: 4, out_backpressure: 64 << 10, ..Config::default() });
+    stuck_clients(Config { bufs: 4, ..Config::default() });
+    stuck_clients(Config { bufs: super::min_bufs(1), io_workers: 1, ..Config::default() });
+}
+
+fn stuck_clients(cfg: Config) {
+    let mut f = Fake::new(Config { max_conn: 16, out_backpressure: 64 << 10, ..cfg });
     let ok = f.connect();
     let val = "x".repeat(4 << 10);
     f.send(ok, format!("SET k {val}\r\n").as_bytes());

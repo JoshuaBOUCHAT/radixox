@@ -322,6 +322,12 @@ impl BufRing {
         self.tail = self.tail.wrapping_add(1);
     }
 
+    /// Queue publiée, pour qui compte les tampons que le noyau a pris.
+    pub fn tail(&self) -> NonNull<AtomicU16> {
+        // SAFETY: anneau vivant aussi longtemps que `self`.
+        unsafe { buf_ring_tail(self.base) }.into()
+    }
+
     pub fn publish(&self) {
         // SAFETY: anneau vivant aussi longtemps que `self`.
         unsafe { buf_ring_tail(self.base) }.store(self.tail, Ordering::Release);

@@ -80,8 +80,11 @@ fn new_buf_ring(ring: &Ring, count: Bid) -> Result<BufRing> {
 /// Workers d'I/O au plus.
 const IO_THREADS_MAX: u8 = 16;
 
-/// Les sockets clients sont dans les anneaux des workers ; tout le reste (accept, fichiers,
-/// liens de réplication sortants, signaux) reste dans le nôtre.
+/// Worker qui accepte les connexions ; le métier choisit ensuite celui qui les sert.
+const ACCEPT_WORKER: usize = 0;
+
+/// Le socket d'écoute et les sockets clients sont aux workers ; tout le reste (fichiers, liens
+/// de réplication sortants, signaux) reste dans notre anneau.
 struct Net {
     pool: Pool,
     /// Anneau de chaque slot : 0 le nôtre, `w + 1` celui du worker `w`. Une copie de
@@ -98,7 +101,17 @@ impl Net {
     }
 
     /// Confie `op` au worker de sa connexion, ou la rend si elle est à nous.
-    fn delegate(&mut self, core: &mut Core, op: Op) -> Result<Option<Op>> {
+    fn delegate(&mut self, core: &mut Core, listener: RawFd, op: Op) -> Result<Option<Op>> {
+        let accept = match op {
+            Op::AcceptMulti => Some(Order::Accept { listener, multi: true }),
+            Op::AcceptOne => Some(Order::Accept { listener, multi: false }),
+            Op::CancelAccept => Some(Order::CancelAccept),
+            _ => None,
+        };
+        if let Some(order) = accept {
+            self.pool.order(ACCEPT_WORKER, order)?;
+            return Ok(None);
+        }
         let slot = match op {
             Op::Install { slot, .. } | Op::Connect { slot, .. } => {
                 self.io[slot as usize] = core.io_group(slot);
@@ -114,10 +127,7 @@ impl Net {
         };
         let Some(w) = self.io[slot as usize].checked_sub(1) else { return Ok(Some(op)) };
         let order = match op {
-            Op::Install { slot, fd } => {
-                tune_socket(fd);
-                Order::Open { slot, fd }
-            }
+            Op::Install { slot, fd } => Order::Open { slot, fd },
             Op::RecvMulti { slot } => Order::Recv { slot },
             // Tampon, en-tête et iovecs restent intacts jusqu'à la complétion (invariant du
             // cœur).
@@ -345,7 +355,7 @@ impl Server {
         let mut provided = false;
         for mut op in core::mem::take(&mut self.ops) {
             if let Some(net) = &mut self.net {
-                match net.delegate(&mut self.core, op)? {
+                match net.delegate(&mut self.core, self.listener.as_raw_fd(), op)? {
                     Some(ours) => op = ours,
                     None => continue,
                 }
@@ -357,7 +367,7 @@ impl Server {
                 Op::Install { slot, fd } => {
                     // Accept classique (§4.1) : réglages sur le fd, puis le socket
                     // passe dans la table des fichiers enregistrés et le fd est fermé.
-                    tune_socket(fd);
+                    net::tune_socket(fd);
                     self.settle_closes()?;
                     let res = self.ring.register_files_update(slot, &[fd]);
                     close(fd);
@@ -475,7 +485,7 @@ impl Server {
                             continue;
                         }
                     };
-                    tune_socket(fd);
+                    net::tune_socket(fd);
                     self.settle_closes()?;
                     let res = self.ring.register_files_update(slot, &[fd]);
                     close(fd);
@@ -953,24 +963,6 @@ fn tcp_mem_max(name: &str) -> u64 {
         .ok()
         .and_then(|s| core::str::from_utf8(&s).ok()?.split_whitespace().nth(2)?.parse().ok())
         .unwrap_or(32 << 20)
-}
-
-/// Réglages d'un socket accepté (RUNTIME_ARCH.md §4.1, §4.2).
-fn tune_socket(fd: RawFd) {
-    // SAFETY: fd ouvert par l'appelant pendant l'appel.
-    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    let opt = |name: &str, r: rustix::io::Result<()>| {
-        if let Err(e) = r {
-            rx_eprintln!("[uring] setsockopt({name}) : {e}");
-        }
-    };
-    // Sans Nagle : le p99.99 en pipeline passait de 43 ms à ~8 ms.
-    opt("TCP_NODELAY", sockopt::set_tcp_nodelay(fd, true));
-    // Client qui ne lit plus et ne ferme pas : le noyau coupe au bout de 60 s
-    // (sinon un send resterait en vol à jamais).
-    opt("TCP_USER_TIMEOUT", sockopt::set_tcp_user_timeout(fd, 60_000));
-    opt("SO_KEEPALIVE", sockopt::set_socket_keepalive(fd, true));
-    opt("TCP_KEEPIDLE", sockopt::set_tcp_keepidle(fd, Duration::from_secs(300)));
 }
 
 fn pin_cpu() {

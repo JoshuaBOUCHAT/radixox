@@ -470,11 +470,48 @@ sans anneau.
 
 ## 12. Repli epoll
 
-Un worker = un cœur partagé + une couche système. io_uring (recv multishot, `SEND`,
-`SENDMSG`) ou epoll (prêt en lecture → `read`, prêt en écriture → `writev`, rustix sans
-libc). L'interface entre les deux : « octets arrivés pour la connexion N », « N octets
-envoyés ». Passation : `epoll_ctl(DEL)` chez A, `ADD` chez B. Intérêt : io_uring souvent
-bloqué en conteneur (seccomp de Docker récent, hébergeurs). Après la v1.
+Conçu le 2026-12-28 sur les workers de RUNTIME_ARCH §6.6, rien de codé. But : tourner là où io_uring
+est interdit (seccomp de Docker) ou trop vieux (noyau < 6.12). Pas un mode rapide : un appel système
+par `recv` et par `send`.
+
+**Principe : le métier ne sait pas ce qu'il y a derrière.** Il donne des `Order`, reçoit des
+`Completion` ; le contrat (réception continue, `more` jusqu'à la dernière, un envoi en vol par
+connexion) ne parle pas d'io_uring. Sans io_uring, il y a donc toujours au moins un worker, et le
+métier n'a ni anneau ni epoll : il dort sur son futex, avec le délai du prochain timer.
+
+### 12.1 Worker réseau
+
+- **Descripteurs** : `Open` les rend non bloquants et les ajoute une fois, `EPOLLIN | EPOLLOUT |
+  EPOLLRDHUP | EPOLLET`. Un front n'est annoncé qu'une fois : deux bits par slot (lisible, inscriptible)
+  le retiennent, effacés sur `EAGAIN`. Ni `epoll_ctl` ensuite, ni réveil en boucle quand les tampons
+  manquent.
+- **Recv** : lisible, relancée et un tampon libre → `recv` à la suite dans le tampon courant. Le worker
+  lit l'anneau de tampons à la place du noyau (même mémoire, même `provide`) et remplit `bid`,
+  `buf_more`, `more` comme lui. Un `recv` par connexion et par tour, pour l'équité.
+- **Send** : essai tout de suite ; `EAGAIN` → l'ordre attend le bit inscriptible. Un envoi partiel est
+  rendu tel quel : le cœur sait déjà renvoyer la suite, iovecs compris.
+- **Annulation** : rien n'est en vol dans le noyau. L'ordre en attente est oublié, le worker produit
+  lui-même `ECANCELED`.
+- **Réveil** : epoll n'attend pas un futex. La cloche du worker devient un `eventfd` dans son epoll ;
+  même protocole (écrire, barrière, réveiller seulement s'il dort).
+- **Mémoire** : fixe, dans la région : un descripteur, un ordre d'envoi et quelques bits par slot.
+
+### 12.2 Ce que le métier fait encore dans son anneau
+
+| quoi | sans io_uring |
+|---|---|
+| liens de réplication sortants | chez les workers aussi, dans les deux modes (`Order::Connect`) |
+| fichiers (AOF, saves, renommages) | threads bloquants, même file d'ordres : un pour l'AOF, un pour les saves (une grosse écriture ne retarde pas un `fsync`) ; l'ordre de la file remplace `IO_LINK` |
+| fin du thread de fusion (futex) | il sonne la cloche du métier |
+| signaux | `signalfd` dans l'epoll du worker 0 |
+
+### 12.3 Ordre
+
+1. Liens de réplication chez les workers, sous io_uring : le métier n'a plus de socket.
+2. Worker epoll ; `workers/net_tests.rs` tourne sur les deux, puis la suite d'intégration, le métier
+   gardant son anneau pour les fichiers.
+3. Threads de fichiers et sommeil sur futex : plus d'io_uring du tout. Choix au lancement : io_uring
+   s'il s'ouvre, sinon epoll, dit dans `INFO` et au démarrage.
 
 ---
 
