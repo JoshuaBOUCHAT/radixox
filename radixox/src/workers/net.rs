@@ -13,7 +13,7 @@ use crate::prelude::*;
 
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use core::time::Duration;
 
 use rustix::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -146,6 +146,19 @@ pub(super) struct Shared {
 /// Sommeil du métier : un seul par processus.
 static MASTER: Bell = Bell::new();
 
+/// Un signal attend dans la `signalfd` confiée à un worker.
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn signalled() -> bool {
+    SIGNALLED.load(Ordering::Acquire)
+}
+
+/// Côté worker : le métier a un signal à lire.
+pub(super) fn signal_master() {
+    SIGNALLED.store(true, Ordering::Release);
+    wake_master();
+}
+
 struct Worker {
     orders: Producer<Order>,
     done: Consumer<Completion>,
@@ -154,7 +167,7 @@ struct Worker {
     shared: NonNull<Shared>,
     thread: State,
     /// Worker epoll : ce qui le réveille, à la place du futex.
-    wake: Option<RawFd>,
+    wake: Option<epoll::Handle>,
     // Rendus après `Drop`, qui a attendu la fin du thread et fermé l'anneau.
     bufs: BufRing,
     _region: Region,
@@ -177,7 +190,7 @@ impl Worker {
             Engine::Epoll => {
                 let bufs = BufRing::unregistered(sizes.bufs)?;
                 let t = Epoll::new(&mut region, sizes, &bufs, rx, tx)?;
-                let wake = t.wake_fd();
+                let wake = t.handle();
                 (State::Epoll(put(&mut region, t)?), bufs, Some(wake))
             }
         };
@@ -210,7 +223,7 @@ impl Worker {
     fn ring_now(&self) {
         match self.wake {
             None => self.shared().bell.ring_now(),
-            Some(fd) => epoll::ring(fd),
+            Some(h) => epoll::ring(h),
         }
     }
 
@@ -282,8 +295,9 @@ impl Pool {
 
     /// Montre aux workers ce qui est écrit et réveille ceux qui dorment : par des SQE dans
     /// l'`enter` qui suit s'il y en a un à faire ou s'ils sont plusieurs, sinon tout de suite.
-    /// L'appelant **doit** soumettre `ring` ensuite : un réveil n'est dû qu'une fois.
-    pub fn flush(&mut self, ring: &mut Ring) {
+    /// L'appelant **doit** soumettre `ring` ensuite : un réveil n'est dû qu'une fois. Sans
+    /// anneau, toujours tout de suite.
+    pub fn flush(&mut self, mut ring: Option<&mut Ring>) {
         // Celui qu'il ne reste qu'à réveiller, gardé tant qu'on ne sait pas s'il est seul.
         let mut alone: Option<&Bell> = None;
         for w in &mut self.workers {
@@ -297,10 +311,10 @@ impl Pool {
             if !bell.must_ring() {
                 continue;
             }
-            if w.wake.is_some() {
+            let Some(ring) = ring.as_deref_mut().filter(|_| w.wake.is_none()) else {
                 w.ring_now();
                 continue;
-            }
+            };
             if alone.is_none() && ring.sq_is_empty() {
                 alone = Some(bell);
                 continue;
@@ -338,6 +352,22 @@ impl Pool {
     /// Des complétions attendent, ou un worker s'est arrêté : [`poll`](Self::poll) les rend.
     pub fn has_work(&mut self) -> bool {
         self.workers.iter_mut().any(|w| !w.done.is_empty() || w.check().is_err())
+    }
+
+    /// Un worker epoll surveille les signaux d'arrêt ([`signalled`]).
+    pub fn watch_signals(&self, signals: BorrowedFd) -> Result<(), Errno> {
+        let h = self.workers.iter().find_map(|w| w.wake).ok_or(Errno::NOSYS)?;
+        epoll::watch_signals(h, signals)
+    }
+
+    /// Sommeil du métier sans anneau, si `idle` le confirme une fois annoncé : jusqu'à ce
+    /// qu'un thread le réveille, ou `timeout`.
+    pub fn sleep(idle: impl FnOnce() -> bool, timeout: Duration) {
+        MASTER.announce();
+        if idle() {
+            MASTER.wait(Some(timeout));
+        }
+        MASTER.awake();
     }
 
     /// Sommeil du métier dans son anneau, réveillé aussi par les workers.

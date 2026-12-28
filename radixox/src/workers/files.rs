@@ -221,7 +221,7 @@ extern "C" fn run(arg: *mut u8) {
         let Some(FileOrder { user_data, call }) = t.rx.pop() else {
             bell.announce();
             if t.rx.is_empty() {
-                bell.wait();
+                bell.wait(None);
             }
             bell.awake();
             continue;

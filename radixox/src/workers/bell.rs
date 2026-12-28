@@ -6,6 +6,9 @@
 //! deux au moins voit l'autre.
 
 use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::time::Duration;
+
+use rustix::time::Timespec;
 
 use crate::ring::{self, Ring, Sqe, flags};
 
@@ -44,9 +47,10 @@ impl Bell {
     }
 
     /// Dort sur le mot jusqu'à un réveil, après [`announce`](Self::announce) ; peut revenir
-    /// sans raison.
-    pub fn wait(&self) {
-        let _ = rustix::thread::futex::wait(&self.0, rustix::thread::futex::Flags::PRIVATE, ASLEEP, None);
+    /// sans raison, ou après `timeout`.
+    pub fn wait(&self, timeout: Option<Duration>) {
+        let timeout = timeout.and_then(|t| Timespec::try_from(t).ok());
+        let _ = rustix::thread::futex::wait(&self.0, rustix::thread::futex::Flags::PRIVATE, ASLEEP, timeout.as_ref());
     }
 
     pub fn awake(&self) {

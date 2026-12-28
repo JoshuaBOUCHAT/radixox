@@ -52,7 +52,7 @@ data that must survive anything**:
 
 - no `MULTI`/`EXEC`, no Lua, no cluster, no TLS, no ACLs (one password), RESP2 only;
 - replication is asynchronous, the failover is manual;
-- Linux ≥ 6.12 only, with io_uring allowed (see [Deployment](#deployment)).
+- Linux only; io_uring needs 6.12, otherwise epoll (see [Deployment](#deployment)).
 
 ## Quick start
 
@@ -619,7 +619,7 @@ Environment variables (`CONFIG SET` for `maxmemory`, `maxmemory-policy` and
 | `RADIXOX_REPL_BACKLOG_MB` | `64` | backlog for partial resyncs (unset: at most 1/16 of `maxmemory`, 1/64 on a server without replicas) |
 | `RADIXOX_REPL_ALLOW_SMALLER` | `no` | accept a primary whose `maxmemory` is larger than this replica's |
 | `RADIXOX_IO_THREADS` / `RADIXOX_IO_CPUS` | `0` / unset | network threads (0 to 16) that receive and send for the data thread; use at least 2, one alone only moves the bottleneck. CPUs: one per thread, e.g. `1,2` (unset: any CPU but the one in `RADIXOX_CPU_PIN`). About 400 KB each, allocated at startup. Not with `RADIXOX_SQPOLL_CPU`, `RADIXOX_SEND_ASYNC` or `RADIXOX_RECV_ASYNC` |
-| `RADIXOX_IO_ENGINE` | `io_uring` | `epoll`: the network threads use epoll instead of io_uring. Needs `RADIXOX_IO_THREADS`. The data thread still uses io_uring for files, so this does not yet run where io_uring is blocked |
+| `RADIXOX_IO_ENGINE` | automatic | `io_uring`: refuse to start without it. `epoll`: no io_uring at all, at least one network thread, files on our own threads. Unset: io_uring if it opens, else `epoll` with a warning |
 | `RADIXOX_SEND_ASYNC` | off | sends on kernel io-wq workers: more throughput without pipelining when cores are free |
 | `RADIXOX_IOWQ_WORKERS` / `RADIXOX_IOWQ_CPUS` | `1` / unset | how many io-wq workers, and on which CPUs |
 | `RADIXOX_FILE_CPUS` | unset | dump and AOF writes on io-wq workers (or on the threads below) pinned there |
@@ -641,10 +641,10 @@ described in [`RUNTIME_ARCH.md`](RUNTIME_ARCH.md), [`MEMORY_ARCH.md`](MEMORY_ARC
 
 ## Deployment
 
-- **Linux 6.12+** with io_uring. There is no epoll fallback: the server says so at startup
-  if io_uring is unavailable. `kernel.io_uring_disabled` must be `0`.
-- **Containers**: the default seccomp profiles of Docker and containerd block io_uring.
-  Allow `io_uring_setup`, `io_uring_enter` and `io_uring_register`.
+- **Linux 6.12+** with io_uring. Without it (older kernel, `kernel.io_uring_disabled`), the
+  server falls back to epoll and says so at startup (`io_engine` in `INFO`).
+- **Containers**: the default seccomp profiles of Docker and containerd block io_uring, hence
+  epoll. To use io_uring, allow `io_uring_setup`, `io_uring_enter` and `io_uring_register`.
 - Listens on `127.0.0.1` by default, and warns if it is exposed without a password. No TLS:
   put a TLS proxy in front.
 - `panic = "abort"` in release: client input is bounds-checked so that it can never cause

@@ -98,8 +98,7 @@ fn conflicting_or_invalid_settings_are_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Workers sous epoll : gros et petits échanges, réponses intactes ; sans worker, refusé au
-/// démarrage.
+/// Workers sous epoll : gros et petits échanges, réponses intactes.
 #[test]
 fn epoll_engine_serves_like_io_uring() {
     let port = common::free_port();
@@ -114,11 +113,92 @@ fn epoll_engine_serves_like_io_uring() {
         let got: Vec<Vec<u8>> = p.query(c).unwrap();
         assert!(got.len() == 5 && got.iter().all(|g| *g == val), "client {i}");
     }
-    let out = std::process::Command::new(common::server_bin())
-        .env("RADIXOX_PORT", common::free_port().to_string())
-        .env("RADIXOX_IO_ENGINE", "epoll")
-        .env_remove("RADIXOX_IO_THREADS")
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
+}
+
+/// Comme le profil seccomp de Docker : les trois appels d'io_uring rendent `EPERM`.
+fn forbid_io_uring(c: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    #[repr(C)]
+    struct Ins(u16, u8, u8, u32);
+    #[repr(C)]
+    struct Prog(u16, *const Ins);
+    unsafe extern "C" {
+        fn prctl(op: i32, a: usize, b: usize, c: usize, d: usize) -> i32;
+    }
+    const NO_NEW_PRIVS: i32 = 38;
+    const SET_SECCOMP: i32 = 22;
+    const FILTER: usize = 2;
+    // SAFETY: seulement des appels système entre `fork` et `exec`.
+    unsafe {
+        c.pre_exec(|| {
+            let code = [
+                Ins(0x20, 0, 0, 0),             // A = numéro de l'appel
+                Ins(0x35, 0, 2, 425),           // < io_uring_setup : permis
+                Ins(0x25, 1, 0, 427),           // > io_uring_register : permis
+                Ins(0x06, 0, 0, 0x0005_0000 | 1), // EPERM
+                Ins(0x06, 0, 0, 0x7fff_0000),   // permis
+            ];
+            let prog = Prog(code.len() as u16, code.as_ptr());
+            if prctl(NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(SET_SECCOMP, FILTER, &raw const prog as usize, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Là où io_uring est interdit : repli tout seul, AOF et save compris, arrêt propre sur signal
+/// et reprise. Demandé par son nom, io_uring est une erreur, pas un repli.
+#[test]
+fn without_io_uring_the_server_falls_back_to_epoll() {
+    let dir = std::env::temp_dir().join(format!("radixox-nouring-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = common::free_port();
+    let command = |engine: &str| {
+        let mut c = Command::new(common::server_bin());
+        c.env("RADIXOX_PORT", port.to_string()).env("RADIXOX_DIR", &dir).env("RADIXOX_APPENDONLY", "yes");
+        c.env("RADIXOX_APPENDFSYNC", "always").env("RADIXOX_IO_ENGINE", engine).env_remove("RADIXOX_IO_THREADS");
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+        forbid_io_uring(&mut c);
+        c
+    };
+    for round in 0..2 {
+        let mut server = command("").spawn_tied().unwrap();
+        let t = std::time::Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(t.elapsed() < Duration::from_secs(5), "ne démarre pas");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut c = common::conn(port);
+        assert_eq!((info(&mut c, "io_engine"), info(&mut c, "io_threads")), ("epoll".into(), "1".into()));
+        if round == 0 {
+            for i in 0..200 {
+                let _: () = redis::cmd("SET").arg(i).arg(vec![b'v'; 100 * i]).query(&mut c).unwrap();
+            }
+            let _: String = redis::cmd("BGSAVE").query(&mut c).unwrap();
+            let t = std::time::Instant::now();
+            while info(&mut c, "rdb_bgsave_in_progress") != "0" {
+                assert!(t.elapsed() < Duration::from_secs(20), "BGSAVE sans fin");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(info(&mut c, "rdb_last_bgsave_status"), "ok");
+        }
+        for i in 0..200 {
+            let n: usize = redis::cmd("STRLEN").arg(i).query(&mut c).unwrap();
+            assert_eq!(n, 100 * i, "tour {round}");
+        }
+        assert!(Command::new("kill").arg(server.id().to_string()).status().unwrap().success());
+        let t = std::time::Instant::now();
+        let code = loop {
+            if let Some(s) = server.try_wait().unwrap() {
+                break s.code();
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "ne s'arrête pas");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(code, Some(0), "arrêt propre");
+    }
+    assert!(!command("io_uring").status().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
 }

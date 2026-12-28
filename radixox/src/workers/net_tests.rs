@@ -88,7 +88,7 @@ impl Rig {
 
     /// Montre les ordres et réveille.
     fn kick(&mut self) {
-        self.pool.flush(&mut self.ring);
+        self.pool.flush(Some(&mut self.ring));
         if self.ring.needs_enter() {
             self.ring.submit().unwrap();
         }
@@ -473,7 +473,7 @@ fn stopping_waits_for_what_is_in_flight(engine: Engine) {
         std::thread::sleep(Duration::from_millis(1));
         rig.pool.order(0, Order::CancelRecv { slot: 0 }).unwrap();
         rig.pool.order(1, Order::CancelRecv { slot: 1 }).unwrap();
-        rig.pool.flush(&mut rig.ring);
+        rig.pool.flush(Some(&mut rig.ring));
         let start = Instant::now();
         drop(rig);
         assert!(start.elapsed() < Duration::from_secs(1), "arrêt en {:?}", start.elapsed());

@@ -207,15 +207,40 @@ fn io_threads() -> Result<u8> {
     }
 }
 
-/// `RADIXOX_IO_ENGINE` : `io_uring` (défaut) ou `epoll`, pour les workers d'I/O. L'anneau du
-/// métier (fichiers, signaux) reste io_uring.
-fn io_engine(workers: u8) -> Result<Engine> {
+/// Moteur d'E/S et nombre de workers réseau. `RADIXOX_IO_ENGINE` : `io_uring`, `epoll` (pas
+/// d'io_uring du tout : au moins un worker, fichiers sur des threads), ou absent : io_uring
+/// s'il s'ouvre, sinon epoll.
+fn io_engine(workers: u8) -> Result<(Engine, u8)> {
+    let epoll = (Engine::Epoll, workers.max(1));
+    // réglages de l'anneau : les ignorer en silence tromperait
+    let ring_only = ["RADIXOX_SQPOLL_CPU", "RADIXOX_SEND_ASYNC", "RADIXOX_RECV_ASYNC"].into_iter().find(|k| env(k).is_some_and(|v| !v.trim().is_empty()));
     match env("RADIXOX_IO_ENGINE").map(str::trim) {
-        None | Some("" | "io_uring") => Ok(Engine::Uring),
-        Some("epoll") if workers > 0 => Ok(Engine::Epoll),
-        Some("epoll") => Err(Error::msg("RADIXOX_IO_ENGINE=epoll : il faut des workers (RADIXOX_IO_THREADS)".to_string())),
+        Some("io_uring") => probe_ring().map(|()| (Engine::Uring, workers)),
+        Some("epoll") => match ring_only {
+            Some(k) => Err(Error::msg(format!("RADIXOX_IO_ENGINE=epoll et {k} : l'un ou l'autre"))),
+            None => Ok(epoll),
+        },
+        None | Some("") => match probe_ring() {
+            Ok(()) => Ok((Engine::Uring, workers)),
+            Err(e) if ring_only.is_some() => Err(e),
+            Err(e) => {
+                rx_eprintln!("WARNING: {e}");
+                rx_eprintln!("WARNING: repli sur epoll (RADIXOX_IO_ENGINE=io_uring pour refuser de démarrer ainsi)");
+                Ok(epoll)
+            }
+        },
         Some(v) => Err(Error::msg(format!("RADIXOX_IO_ENGINE : {v:?} (attendu io_uring ou epoll)"))),
     }
+}
+
+/// io_uring s'ouvre et sait faire ce qu'on lui demande (noyau 6.12).
+fn probe_ring() -> Result<()> {
+    let ring = build_ring(None)?;
+    let bufs = new_buf_ring(&ring, 1)?;
+    // l'anneau d'abord : le noyau lit les tampons
+    drop(ring);
+    drop(bufs);
+    Ok(())
 }
 
 /// CPU des workers : `RADIXOX_IO_CPUS` (« 1,2 » : un par worker, en boucle) ; sinon, si le
@@ -256,8 +281,12 @@ struct Server {
     files: Option<Files>,
     /// Sommeil dans l'anneau, réveillé aussi par nos threads.
     sleeper: Option<Sleeper<'static>>,
-    ring: Ring,
-    bufring: BufRing,
+    /// `None` : io_uring interdit ou refusé. Workers epoll pour le réseau, threads pour les
+    /// fichiers, sommeil sur futex (NET_THREADS_DESIGN.md §12).
+    ring: Option<Ring>,
+    bufring: Option<BufRing>,
+    /// Sans anneau : fin de la fusion d'un BGSAVE attendue (mot, valeur, save).
+    merge_wait: Option<(usize, u32, u32)>,
     /// CQE récoltées (réutilisé d'un tour à l'autre).
     cqes: Vec<Cqe>,
     core: Core,
@@ -326,6 +355,17 @@ impl Signals {
             return Err(Error::from(sys::OsError(-r as i32)));
         }
         Ok(Some(Self { fd: r as RawFd, buf: Box::new([0; 128]), save }))
+    }
+
+    fn fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: `signalfd` ouverte pour la vie du serveur.
+        unsafe { BorrowedFd::borrow_raw(self.fd) }
+    }
+
+    /// Retire le signal annoncé : débloqué ensuite, il tuerait le processus.
+    fn read(&mut self) {
+        // SAFETY: comme dans `fd`.
+        let _ = rustix::io::read(unsafe { BorrowedFd::borrow_raw(self.fd) }, &mut self.buf[..]);
     }
 
     fn read_sqe(&mut self) -> Sqe {
@@ -430,10 +470,7 @@ impl Server {
                 Op::Install { slot, fd } => {
                     // Accept classique (§4.1) : réglages sur le fd, puis le socket
                     // passe dans la table des fichiers enregistrés et le fd est fermé.
-                    net::tune_socket(fd);
-                    self.settle_closes()?;
-                    let res = self.ring.register_files_update(slot, &[fd]);
-                    close(fd);
+                    let res = self.install(slot, fd)?;
                     if let Err(e) = res {
                         rx_eprintln!("[uring] installation du slot {slot} : {e}");
                         // Le cœur attend la fin du recv chaîné : on la simule.
@@ -502,6 +539,10 @@ impl Server {
                     let sqe = Sqe::write(Target::Fd(fd), ptr, len, off).user_data(user_data);
                     // Sinon la copie dans le cache de pages se fait dans notre `enter`.
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
+                }
+                Op::FutexWait { addr, val, save } if self.ring.is_none() => {
+                    self.merge_wait = Some((addr, val, save));
+                    continue;
                 }
                 Op::FutexWait { addr, val, save } => Sqe::futex_wait(addr as *const u32, val).user_data(ud(K_FILE, save)),
                 Op::FileSync { fd, save } if self.files.is_some() => {
@@ -575,10 +616,7 @@ impl Server {
                         net.connect(self.core.io_group(slot), Order::Connect { slot, fd, addr: ptr, len })?;
                         continue;
                     }
-                    net::tune_socket(fd);
-                    self.settle_closes()?;
-                    let res = self.ring.register_files_update(slot, &[fd]);
-                    close(fd);
+                    let res = self.install(slot, fd)?;
                     if let Err(e) = res {
                         self.connects.remove(&slot);
                         self.core.complete(Completion::Connect { slot, res: -e.raw_os_error() });
@@ -615,12 +653,12 @@ impl Server {
             self.push_sqe(&sqe)?;
         }
         if provided {
-            self.bufring.publish();
+            self.bufring.iter().for_each(BufRing::publish);
         }
         // Les ordres du tour d'un coup, et un réveil par worker qui dort : chaque appelant
         // soumet l'anneau ensuite.
         if let Some(net) = &mut self.net {
-            net.pool.flush(&mut self.ring);
+            net.pool.flush(self.ring.as_mut());
         }
         self.files.iter_mut().flat_map(Files::each).for_each(FileThread::flush);
         Ok(())
@@ -646,7 +684,7 @@ impl Server {
         let (ptr, len) = (bufs.ptr(bid), bufs.size());
         match (bufs.group(bid).checked_sub(1), &mut self.net) {
             (Some(w), Some(net)) => net.pool.provide(w, bid, ptr, len),
-            _ => self.bufring.push(bid, ptr, len),
+            _ => self.bufring.iter_mut().for_each(|b| b.push(bid, ptr, len)),
         }
     }
 
@@ -655,7 +693,7 @@ impl Server {
         for bid in 0..self.core.bufs_mut().count() {
             self.provide(bid);
         }
-        self.bufring.publish();
+        self.bufring.iter().for_each(BufRing::publish);
     }
 
     /// Écriture de fichier : sous `maxmemory` en `O_DIRECT` (rien dans le cache de pages,
@@ -688,7 +726,10 @@ impl Server {
     /// Soumet et récolte sans attendre (`GETEVENTS` ajouté quand des complétions attendent,
     /// `Ring::submit`). Avec des workers, souvent rien : le réseau n'y passe plus.
     fn enter(&self) -> ring::Result<usize> {
-        if self.net.is_some() && !self.ring.needs_enter() { Ok(0) } else { self.ring.submit() }
+        match &self.ring {
+            Some(r) if self.net.is_none() || r.needs_enter() => r.submit(),
+            _ => Ok(0),
+        }
     }
 
     /// Soumet la SQ sans attendre ; un échec passager laisse les SQE en file.
@@ -704,7 +745,7 @@ impl Server {
     /// finie puis accept dans la même récolte) fermerait la nouvelle connexion.
     fn settle_closes(&mut self) -> Result<()> {
         if self.close_queued {
-            while !self.ring.sq_is_empty() {
+            while self.ring.as_ref().is_some_and(|r| !r.sq_is_empty()) {
                 self.submit()?;
             }
             self.close_queued = false;
@@ -712,24 +753,37 @@ impl Server {
         Ok(())
     }
 
-    /// Place pour `n` SQE consécutives (une chaîne liée) sans soumission entre.
-    fn reserve_sqes(&mut self, n: usize) -> Result<()> {
-        loop {
-            let free = self.ring.sq_capacity() - self.ring.sq_len();
-            if free >= n {
-                return Ok(());
-            }
-            self.submit()?;
-        }
+    /// Règle `fd`, le met dans la table de l'anneau et le ferme.
+    fn install(&mut self, slot: Slot, fd: RawFd) -> Result<ring::Result<()>> {
+        net::tune_socket(fd);
+        self.settle_closes()?;
+        let res = self.ring.as_ref().map_or(Err(Errno::NOSYS), |r| r.register_files_update(slot, &[fd]).map(drop));
+        close(fd);
+        Ok(res)
     }
 
-    fn push_sqe(&mut self, sqe: &Sqe) -> Result<()> {
-        // SAFETY: les tampons visés (envoi, fds) vivent jusqu'au CQE.
-        while unsafe { self.ring.push(sqe) }.is_err() {
-            // SQ pleine en plein tour : on soumet et on continue (§16).
+    /// Place pour `n` SQE consécutives (une chaîne liée) sans soumission entre.
+    fn reserve_sqes(&mut self, n: usize) -> Result<()> {
+        while self.ring.as_ref().is_some_and(|r| r.sq_capacity() - r.sq_len() < n) {
             self.submit()?;
         }
         Ok(())
+    }
+
+    fn push_sqe(&mut self, sqe: &Sqe) -> Result<()> {
+        loop {
+            // Sans anneau, rien n'arrive ici : tout est parti chez un thread avant.
+            let Some(ring) = &mut self.ring else {
+                debug_assert!(false, "SQE sans anneau");
+                return Ok(());
+            };
+            // SAFETY: les tampons visés (envoi, fds) vivent jusqu'au CQE.
+            if unsafe { ring.push(sqe) }.is_ok() {
+                return Ok(());
+            }
+            // SQ pleine en plein tour : on soumet et on continue (§16).
+            self.submit()?;
+        }
     }
 
     /// Récolte les CQE et les passe au cœur ; rend leur nombre. Erreur : un worker d'I/O s'est
@@ -739,7 +793,9 @@ impl Server {
         // Recopiés d'abord : `complete` peut vouloir soumettre (rien ici, mais
         // le cœur ne doit pas dépendre de l'ordre des emprunts).
         let mut cqes = core::mem::take(&mut self.cqes);
-        self.ring.harvest(&mut cqes);
+        if let Some(ring) = &mut self.ring {
+            ring.harvest(&mut cqes);
+        }
         for cqe in cqes.drain(..) {
             any += 1;
             let (kind, slot, res) = ((cqe.user_data >> 32) & KIND_BITS, cqe.user_data as u32, cqe.res);
@@ -788,6 +844,22 @@ impl Server {
             };
             any += net.pool.poll(complete).map_err(|e| Error::new(Some(e.into()), format!("worker d'I/O arrêté : {e}")))?;
         }
+        if let Some((addr, val, save)) = self.merge_wait {
+            // SAFETY: le mot reste à l'adresse jusqu'à la complétion (invariant du BGSAVE).
+            let word = unsafe { &*(addr as *const core::sync::atomic::AtomicU32) };
+            if word.load(core::sync::atomic::Ordering::Acquire) != val {
+                self.merge_wait = None;
+                self.file_done(ud(K_FILE, save), 0);
+                any += 1;
+            }
+        }
+        if self.ring.is_none()
+            && net::signalled()
+            && let Some(sig) = self.signals.as_mut().filter(|_| self.stop.is_none())
+        {
+            sig.read();
+            self.stop = Some(sig.save);
+        }
         while let Some(d) = self.files.as_mut().and_then(Files::poll) {
             self.file_done(d.user_data, d.res);
             any += 1;
@@ -824,7 +896,10 @@ impl Server {
             if !self.core.fs_pending() && !self.core.aof_op_in_flight() {
                 break;
             }
-            let res = if self.sleeper.is_some() { self.wait() } else { self.ring.submit_and_wait(1) };
+            let res = match &self.ring {
+                Some(r) if self.sleeper.is_none() => r.submit_and_wait(1),
+                _ => self.wait(),
+            };
             if let Err(e) = res
                 && !transient(e)
             {
@@ -843,8 +918,13 @@ impl Server {
 
     fn run(&mut self) -> Result<()> {
         if let Some(sig) = self.signals.as_mut() {
-            let sqe = sig.read_sqe();
-            self.push_sqe(&sqe)?;
+            match &self.net {
+                Some(net) if self.ring.is_none() => net.pool.watch_signals(sig.fd())?,
+                _ => {
+                    let sqe = sig.read_sqe();
+                    self.push_sqe(&sqe)?;
+                }
+            }
         }
         loop {
             // Deux horloges par tour : murale pour le TTL, monotone pour les timers.
@@ -900,7 +980,7 @@ impl Server {
             if self.core.quiet() && self.core.has_background() {
                 // Les réponses du tour partent avant : le travail de fond peut
                 // durer jusqu'à IDLE_WORK_MAX.
-                if !self.ring.sq_is_empty() {
+                if self.ring.as_ref().is_some_and(|r| !r.sq_is_empty()) {
                     self.submit()?;
                 }
                 self.idle_work();
@@ -945,17 +1025,38 @@ impl Server {
         if threads_have_work(&mut self.net, &mut self.files) {
             return true;
         }
-        if self.sqpoll { !self.ring.cq_is_empty() } else { self.ring.taskrun() }
+        self.ring.as_ref().is_some_and(|r| if self.sqpoll { !r.cq_is_empty() } else { r.taskrun() })
+    }
+
+    /// Sans anneau : attend un de nos threads, au plus jusqu'à la prochaine échéance.
+    fn wait_on_futex(&mut self) {
+        let mut timeout = self.core.next_deadline().map_or(Duration::from_secs(1), |t| t.saturating_duration_since(Instant::now()));
+        if self.merge_wait.is_some() {
+            timeout = timeout.min(MERGE_POLL);
+        }
+        let (net, files) = (&mut self.net, &mut self.files);
+        let end = tsc::Deadline::after(net::MASTER_SPIN.min(timeout));
+        while !end.passed() {
+            if threads_have_work(net, files) {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        Pool::sleep(|| !threads_have_work(net, files), timeout);
     }
 
     /// Soumet et attend au moins une complétion, au plus jusqu'à la prochaine
     /// échéance de timer.
     fn wait(&mut self) -> ring::Result<usize> {
+        let Some(ring) = &mut self.ring else {
+            self.wait_on_futex();
+            return Ok(0);
+        };
         if self.sqpoll && !self.spin.is_zero() {
             let budget = self.core.next_deadline().map_or(self.spin, |t| t.saturating_duration_since(Instant::now()).min(self.spin));
             let end = tsc::Deadline::after(budget);
             while !end.passed() {
-                if !self.ring.cq_is_empty() || threads_have_work(&mut self.net, &mut self.files) {
+                if !ring.cq_is_empty() || threads_have_work(&mut self.net, &mut self.files) {
                     return Ok(0);
                 }
                 core::hint::spin_loop();
@@ -973,35 +1074,39 @@ impl Server {
         }
         // Le thread noyau s'est endormi (`sq_thread_idle` sans SQE) : le réveiller
         // pour qu'il prenne ce qu'on vient d'écrire (barrière dans `need_wakeup`).
-        if self.sqpoll && self.ring.need_wakeup() {
+        if self.sqpoll && ring.need_wakeup() {
             flags |= ring::enter::SQ_WAKEUP;
         }
         let Some(sleeper) = &mut self.sleeper else {
-            return self.ring.enter(self.ring.sq_len() as u32, want, flags, &mut args);
+            return ring.enter(ring.sq_len() as u32, want, flags, &mut args);
         };
         // Les réveils des workers partent avant l'attente active, sinon ils la passeraient à
         // dormir. Un worker qui répond pendant ce temps n'a pas à nous réveiller.
-        if self.net.is_some() && self.ring.needs_enter() {
-            self.ring.submit()?;
+        if self.net.is_some() && ring.needs_enter() {
+            ring.submit()?;
         }
         let end = tsc::Deadline::after(net::MASTER_SPIN.min(timeout));
         // Réseau dans notre anneau : le noyau attend aussi bien que nous.
         while self.net.is_some() && !end.passed() {
-            if threads_have_work(&mut self.net, &mut self.files) || self.ring.needs_enter() || !self.ring.cq_is_empty() {
+            if threads_have_work(&mut self.net, &mut self.files) || ring.needs_enter() || !ring.cq_is_empty() {
                 return Ok(0);
             }
             core::hint::spin_loop();
         }
         let (net, files) = (&mut self.net, &mut self.files);
         sleeper
-            .sleep(&mut self.ring, || !threads_have_work(net, files), |r| r.enter(r.sq_len() as u32, want, flags, &mut args))
+            .sleep(ring, || !threads_have_work(net, files), |r| r.enter(r.sq_len() as u32, want, flags, &mut args))
             .map(|()| 0)
     }
 }
 
-/// Un de nos threads a répondu, ou un worker s'est arrêté.
+/// Sans anneau, délai entre deux regards sur la fin de la fusion (elle dure des secondes, et
+/// son thread ne connaît pas le métier).
+const MERGE_POLL: Duration = Duration::from_millis(10);
+
+/// Un signal attend, un de nos threads a répondu, ou un worker s'est arrêté.
 fn threads_have_work(net: &mut Option<Net>, files: &mut Option<Files>) -> bool {
-    net.as_mut().is_some_and(|n| n.pool.has_work()) || files.iter_mut().flat_map(Files::each).any(|t| t.has_work())
+    net::signalled() || net.as_mut().is_some_and(|n| n.pool.has_work()) || files.iter_mut().flat_map(Files::each).any(|t| t.has_work())
 }
 
 /// Étape d'une suite de fichiers, pour un thread.
@@ -1428,10 +1533,9 @@ pub fn main() -> Result<()> {
         None
     };
 
-    let io_workers = io_threads()?;
-    let engine = io_engine(io_workers)?;
+    let (engine, io_workers) = io_engine(io_threads()?)?;
     let sqpoll = sqpoll_from_env();
-    let ring = build_ring(sqpoll)?;
+    let ring = if engine == Engine::Uring { Some(build_ring(sqpoll)?) } else { None };
     if let Some((cpu, idle)) = sqpoll {
         rx_println!("SQPOLL : thread noyau sur le CPU {cpu}, endormi après {idle} ms sans travail");
     }
@@ -1552,13 +1656,13 @@ pub fn main() -> Result<()> {
     }
     cfg.max_conn = raise_nofile(cfg.max_conn);
     // Avec des workers, aucun socket dans cet anneau : ni table, ni tampons.
-    if io_workers == 0 {
+    if let Some(ring) = ring.as_ref().filter(|_| io_workers == 0) {
         ring.register_files_sparse(cfg.max_conn)?;
     }
-    let no_iowait = ring.feature_no_iowait();
-    let (send_async, recv_async, file_async) = setup_iowq(&ring)?;
+    let no_iowait = ring.as_ref().is_some_and(Ring::feature_no_iowait);
+    let (send_async, recv_async, file_async) = ring.as_ref().map_or(Ok((false, false, false)), setup_iowq)?;
     // Avec des workers, notre anneau ne voit plus passer que leurs réveils : rien à grouper.
-    let min_wait = if io_workers > 0 { MinWait::Off } else { min_wait(&ring) };
+    let min_wait = ring.as_ref().filter(|_| io_workers == 0).map_or(MinWait::Off, min_wait);
     if let Some(mb) = env("RADIXOX_AOF_MAX_PENDING_MB").and_then(|v| v.parse::<u64>().ok()) {
         cfg.aof_max_pending = mb.max(1) << 20;
     }
@@ -1602,7 +1706,7 @@ pub fn main() -> Result<()> {
             Some(net)
         }
     };
-    let files = if file_threads() {
+    let files = if file_threads() || ring.is_none() {
         let mut files = Files::start(aof_on)?;
         place(files.each().map(|t| t.tid()).collect::<Vec<_>>().into_iter(), "RADIXOX_FILE_CPUS", &all_cpus);
         rx_println!("fichiers : {} thread(s)", files.each().count());
@@ -1617,14 +1721,15 @@ pub fn main() -> Result<()> {
         core.set_aof(stream, writer);
     }
     replicate_from_env(&mut core)?;
-    let bufring = new_buf_ring(&ring, if net.is_some() { 0 } else { core.bufs_mut().count() })?;
+    let bufs = if net.is_some() { 0 } else { core.bufs_mut().count() };
+    let bufring = ring.as_ref().map(|r| new_buf_ring(r, bufs)).transpose()?;
     let listener = listen(bind, port, rcvbuf, sndbuf, backlog).map_err(|e| e.ctx(&addr))?;
-    rx_println!("RadixOx RESP Server (io_uring loop) listening on {addr}");
+    rx_println!("RadixOx RESP Server ({} loop) listening on {addr}", engine.name());
 
     // Avec l'AOF, le flux suffit à l'arrêt : pas de save par défaut.
     let signals = Signals::install(core.autosave_on() && !aof_on, aof_on)?;
-    let sleeper = (net.is_some() || files.is_some()).then(|| Pool::sleeper(ud(K_BELL, 0)));
-    let mut server = Server { net, files, sleeper, ring, bufring, cqes: Vec::new(), core, listener, ops: Vec::new(), no_iowait, send_async, recv_async, file_async, min_wait, sqpoll: sqpoll.is_some(),
+    let sleeper = (ring.is_some() && (net.is_some() || files.is_some())).then(|| Pool::sleeper(ud(K_BELL, 0)));
+    let mut server = Server { net, files, sleeper, ring, bufring, merge_wait: None, cqes: Vec::new(), core, listener, ops: Vec::new(), no_iowait, send_async, recv_async, file_async, min_wait, sqpoll: sqpoll.is_some(),
         spin: Duration::from_micros(env("RADIXOX_SQPOLL_SPIN_US").and_then(|v| v.parse().ok()).unwrap_or(1000)),
         signals,
         connects: Default::default(),

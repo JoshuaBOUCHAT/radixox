@@ -16,7 +16,7 @@ use rustix::io::Errno;
 use rustix::net::{RecvFlags, SendFlags, SocketFlags, sockopt};
 
 use super::bell::Bell;
-use super::net::{FULL_PAUSE_NS, Order, SPIN, Sizes, tune_socket, wake_master};
+use super::net::{FULL_PAUSE_NS, Order, SPIN, Sizes, signal_master, tune_socket, wake_master};
 use super::region::Region;
 use super::slots::SlotSet;
 use super::spsc::{Consumer, Producer};
@@ -35,6 +35,7 @@ const SEND_MAX: u32 = 1 << 30;
 /// Étiquettes d'événements qui ne sont pas des slots.
 const WAKE: u64 = u64::MAX;
 const LISTENER: u64 = u64::MAX - 1;
+const SIGNAL: u64 = u64::MAX - 2;
 
 /// Bits d'une connexion. Le noyau a annoncé des octets, la fin ou une erreur.
 const READABLE: u32 = 1 << 0;
@@ -121,10 +122,25 @@ fn ended(slot: Slot, res: i32) -> Completion {
     Completion::Recv { slot, res, bid: None, buf_more: false, more: false }
 }
 
-/// Descripteur qui réveille le worker.
-pub fn ring(wake: RawFd) {
+/// Ce que le métier touche d'un worker : son epoll et l'`eventfd` qui le réveille, fermés
+/// après la fin du thread.
+#[derive(Clone, Copy)]
+pub struct Handle {
+    ep: RawFd,
+    wake: RawFd,
+}
+
+/// Le worker surveille aussi `signals` (`signalfd`) : [`signalled`](super::net::signalled).
+pub fn watch_signals(h: Handle, signals: BorrowedFd) -> Result<(), Errno> {
+    // SAFETY: epoll du worker, ouvert (contrat de `Handle`).
+    let ep = unsafe { BorrowedFd::borrow_raw(h.ep) };
+    epoll::add(ep, signals, EventData::new_u64(SIGNAL), EventFlags::IN | EventFlags::ET)
+}
+
+/// Réveille le worker.
+pub fn ring(h: Handle) {
     // SAFETY: `eventfd` du worker, fermé après la fin du thread.
-    let _ = rustix::io::write(unsafe { BorrowedFd::borrow_raw(wake) }, &1u64.to_ne_bytes());
+    let _ = rustix::io::write(unsafe { BorrowedFd::borrow_raw(h.wake) }, &1u64.to_ne_bytes());
 }
 
 impl Epoll {
@@ -158,8 +174,8 @@ impl Epoll {
         })
     }
 
-    pub fn wake_fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
+    pub fn handle(&self) -> Handle {
+        Handle { ep: self.ep.as_raw_fd(), wake: self.wake.as_raw_fd() }
     }
 
     /// Rend `Ok` sur [`Order::Stop`].
@@ -229,6 +245,7 @@ impl Epoll {
             match data.u64() {
                 WAKE => {}
                 LISTENER => self.knocked = true,
+                SIGNAL => signal_master(),
                 slot => {
                     let slot = slot as Slot;
                     let c = self.conn(slot);

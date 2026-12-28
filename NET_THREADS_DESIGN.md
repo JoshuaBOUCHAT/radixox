@@ -470,7 +470,7 @@ sans anneau.
 
 ## 12. Repli epoll
 
-Conçu le 2026-12-28 sur les workers de RUNTIME_ARCH §6.6 ; étapes 1 et 2 faites le même jour. But : tourner là où io_uring
+Conçu le 2026-12-28 sur les workers de RUNTIME_ARCH §6.6 ; étapes 1 à 3 faites le même jour. But : tourner là où io_uring
 est interdit (seccomp de Docker) ou trop vieux (noyau < 6.12). Pas un mode rapide : un appel système
 par `recv` et par `send`.
 
@@ -505,8 +505,8 @@ io_uring sans pipeline, 1,98 M/s contre 2,02 en pipeline 16 ; CPU des workers à
 |---|---|
 | liens de réplication sortants | fait : chez les workers, dans les deux modes (`Order::Connect`) |
 | fichiers (AOF, saves, renommages) | threads bloquants, même file d'ordres : un pour l'AOF, un pour les saves (une grosse écriture ne retarde pas un `fsync`) ; l'ordre de la file remplace `IO_LINK` |
-| fin du thread de fusion (futex) | il sonne la cloche du métier |
-| signaux | `signalfd` dans l'epoll du worker 0 |
+| fin du thread de fusion (futex) | le métier regarde toutes les 10 ms (`MERGE_POLL`) : la fusion dure des secondes |
+| signaux | `signalfd` dans l'epoll du worker 0, qui sonne le métier (`signal_master`) |
 
 **Threads de fichiers** (`workers/files.rs`, ✅ 2026-12-28, `RADIXOX_FILE_THREADS=yes`, aussi avec
 io_uring) : un pour les saves et les suites de fichiers, un pour l'AOF s'il est activé au démarrage.
@@ -523,6 +523,19 @@ travail du métier, ne dit rien du disque), 2 passages, ms :
 | io-wq (`RADIXOX_FILE_CPUS`) | 0,46–0,51 | 1,08–1,14 | 0,60–0,62 | 1,28–1,37 |
 | threads | 0,44–0,48 | 1,02–1,05 | 0,47–0,49 | 1,17–1,22 |
 
+**L'AOF n'y est presque pour rien** : ces chiffres `everysec` contiennent une réécriture automatique
+(400 Mo venaient d'être chargés). Même charge ensuite, 2 passages, p99 / p99.9 en ms :
+
+| | sans AOF | `everysec` sans réécriture | `everysec` avec réécriture |
+|---|---|---|---|
+| anneau seul | 0,21 / 0,38 | 0,21–0,24 / 0,63–0,65 | 1,96–1,98 / 2,22–2,53 |
+| anneau + threads de fichiers | 0,21 / 0,34–0,40 | 0,21 / 0,34–0,37 | 0,29–0,30 / 0,78–1,10 |
+| epoll (1 worker) | 0,26–0,27 / 0,78–0,94 | 0,25–0,26 / 0,69–1,11 | 0,36–0,40 / 1,15–1,70 |
+
+**À investiguer** : (1) une pause d'environ 13,5 ms avec l'AOF, 22 à 30 pendant une réécriture, la même
+dans les trois modes (p99.99 ; absente sans AOF) : c'est le métier ou le cœur, pas les E/S ; (2) le
+p99.9 pendant la réécriture (parcours, compression) ; (3) la queue d'epoll avec un seul worker.
+
 À refaire sur un vrai disque au repos avant de changer le défaut (le SSD était pris ce jour-là), avec
 `always` et une save pendant l'AOF.
 
@@ -536,7 +549,7 @@ Linux (`io_submit`, fin sur `eventfd`). `FileOrder` y gagnera une lecture ; à p
 1. ✅ (2026-12-28) Liens de réplication chez les workers, sous io_uring : le métier n'a plus de socket.
 2. ✅ (2026-12-28, `RADIXOX_IO_ENGINE=epoll`) Worker epoll (`workers/epoll.rs`) ; `workers/net_tests.rs` tourne sur les deux, puis la suite d'intégration, le métier
    gardant son anneau pour les fichiers.
-3. Threads de fichiers ✅ ; reste le sommeil sur futex, les signaux et la fin de la fusion : plus d'io_uring du tout. Choix au lancement : io_uring
+3. ✅ (2026-12-28) Threads de fichiers, sommeil sur futex, signaux, fin de la fusion : plus d'io_uring du tout. Choix au lancement : io_uring
    s'il s'ouvre, sinon epoll, dit dans `INFO` et au démarrage.
 
 ---
