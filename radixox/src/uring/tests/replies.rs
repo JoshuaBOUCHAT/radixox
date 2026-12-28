@@ -70,17 +70,49 @@ fn a_big_value_leaves_in_one_send() {
     }
 }
 
+/// Workers d'I/O : les grandes valeurs d'une réponse à plusieurs partent de l'arbre, sans
+/// borne (la réponse dépasse le tampon ordinaire), et une commande normale suit.
+#[test]
+fn io_workers_send_many_values_from_the_tree() {
+    let cfg = Config { max_conn: 8, io_workers: 1, bufs: crate::uring::min_bufs(1), ..Config::default() };
+    let mut f = Fake::new(cfg);
+    let c = f.connect();
+    let (big, small) = ("b".repeat(4 << 10), "s".repeat(1000));
+    for i in 0..100 {
+        run(&mut f, c, &["RPUSH", "l", if i % 2 == 0 { &big } else { &small }]);
+        run(&mut f, c, &["HSET", "h", &format!("f{i}"), &big]);
+    }
+    f.peers.get_mut(&c).unwrap().stalled = true;
+    f.send(c, &[cmd(&["LRANGE", "l", "0", "-1"]), cmd(&["PING"])].concat());
+    f.settle();
+    let vals: Vec<Option<&String>> = (0..100).map(|i| Some(if i % 2 == 0 { &big } else { &small })).collect();
+    let copied = f.core.copied_out_of(c);
+    assert!(copied < 100, "{copied} o hors des tranches");
+    let real = f.core.real_out_of(c);
+    assert!((50 * 1000..80 * 1000).contains(&real), "{real} o recopiés, 50 petites valeurs");
+    unstall(&mut f, c);
+    f.settle();
+    assert!(f.take(c) == array(&vals) + "+PONG\r\n");
+    assert_eq!(run(&mut f, c, &["HGETALL", "h"]).len(), 5 + 1 + 100 * bulk(Some(&big)).len() + (0..100).map(|i| bulk(Some(&format!("f{i}"))).len()).sum::<usize>());
+}
+
 /// MGET, HMGET (petit Hash et grand), GETRANGE de toutes tailles, en pipeline avec d'autres
 /// commandes : mêmes octets que la réponse recopiée, envois entiers ou coupés en deux ; à la
 /// fin, toute la place de sortie est rendue.
 #[test]
 fn sliced_replies_match_the_model() {
-    for seed in 1..=12u64 {
+    let io = |cfg| Config { io_workers: 1, bufs: crate::uring::min_bufs(1), ..cfg };
+    for seed in 1..=24u64 {
         let mut rng = Rng(seed * 0x9e37_79b9);
-        let mut f = Fake::new(bounded());
+        // avec des workers d'I/O : tranches dès 1 Kio, bornées ou non
+        let mut f = Fake::new(match seed % 3 {
+            0 => bounded(),
+            1 => io(bounded()),
+            _ => io(Config { max_conn: 16, out_backpressure: 64 << 10, ..Config::default() }),
+        });
         f.sends = if seed % 2 == 0 { Sends::Half } else { Sends::Full };
         let c = f.connect();
-        let sizes = [0, 5, 100, REF_MIN as u64 - 1, REF_MIN as u64, 3000, 5000, 20_000];
+        let sizes = [0, 5, 100, REF_MIN as u64 - 1, REF_MIN as u64, 1023, 1024, 3000, 5000, 20_000];
         let mut model: Vec<(String, Option<String>)> = Vec::new();
         for i in 0..60 {
             let v = (i % 10 != 9).then(|| {

@@ -87,6 +87,13 @@ pub fn set_io_workers(on: bool) {
     set_big_reply();
 }
 
+/// Avec des workers d'I/O, pour une réponse à un client : une valeur dès [`BIG_REPLY_IO`]
+/// part de l'arbre, seule ou parmi d'autres (`slices::Reply`).
+#[inline(always)]
+fn by_ref() -> bool {
+    IO_WORKERS.get() && tail_on()
+}
+
 fn set_big_reply() {
     BIG_REPLY_MIN.set(match (IO_WORKERS.get(), STRICT.get()) {
         (true, _) => BIG_REPLY_IO,

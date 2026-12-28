@@ -6,13 +6,16 @@
 //!
 //! Qui recompose (le noyau par iovec, ou une recopie dans le tampon d'envoi) est le choix de
 //! l'envoi, tranche par tranche.
+//!
+//! Sans `maxmemory`, avec des workers d'I/O : mêmes tranches, mais le tampon grandit pendant
+//! la construction (rien ne pointe encore dedans) au lieu d'annuler la réponse.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::mem::{MaybeUninit, size_of};
 
-use super::{BIG_REPLY_MAXMEM, Tail, put_tail, tail_on};
+use super::{BIG_REPLY_IO, BIG_REPLY_MAXMEM, Tail, put_tail, tail_on};
 use crate::mono::Mono;
 use radixox_lib::shared_byte::SharedByte;
 
@@ -30,8 +33,11 @@ struct Desc {
 pub const DESC: usize = size_of::<Desc>();
 
 pub struct Slices {
-    /// Jamais lu comme des `Desc` au-delà des `refs` derniers ; ne grandit jamais.
+    /// Jamais lu comme des `Desc` au-delà des `refs` derniers ; ne grandit que si `grows`.
     buf: Vec<MaybeUninit<Desc>>,
+    /// Sans borne : un tampon trop petit est agrandi, jamais une réponse annulée (sauf si ses
+    /// octets recopiés dépassent un `u32`).
+    grows: bool,
     /// Octets recopiés, depuis le début de `buf`.
     copied: usize,
     /// Descripteurs, depuis la fin de `buf`.
@@ -55,7 +61,14 @@ impl Slices {
         let mut buf = Vec::with_capacity(cap / DESC);
         // SAFETY: des `MaybeUninit` n'ont pas besoin d'être écrits.
         unsafe { buf.set_len(cap / DESC) };
-        Self { buf, copied: 0, refs: 0, pinned: 0, full: false, at: 0, off: 0, left: 0 }
+        Self { buf, copied: 0, refs: 0, pinned: 0, full: false, at: 0, off: 0, left: 0, grows: false }
+    }
+
+    /// Tampon qui grandit au besoin, `cap` octets pour commencer.
+    pub fn growing(cap: usize) -> Self {
+        let mut s = Self::new(cap);
+        s.grows = true;
+        s
     }
 
     /// Place entre les deux bouts.
@@ -65,11 +78,21 @@ impl Slices {
 
     /// `n` octets à prendre ; `false` : ils ne tiennent pas, la réponse est annulée.
     fn take(&mut self, n: usize) -> bool {
-        if !self.full && n > self.room() {
+        if !self.full && n > self.room() && !self.grow(n) {
             self.release();
             self.full = true;
         }
         !self.full
+    }
+
+    /// Double le tampon, au moins de quoi prendre `n` octets de plus ; `false` : il est borné.
+    #[cold]
+    fn grow(&mut self, n: usize) -> bool {
+        if !self.grows || self.copied + n > u32::MAX as usize {
+            return false;
+        }
+        self.resize((2 * self.buf.len()).max((self.copied + n).div_ceil(DESC) + self.refs));
+        true
     }
 
     /// Recopie `b`.
@@ -94,9 +117,10 @@ impl Slices {
         self.push(b"\r\n");
     }
 
-    /// Bulk string : `v` référencée à partir de [`REF_MIN`], recopiée en dessous.
+    /// Bulk string : `v` référencée à partir de [`REF_MIN`] ([`BIG_REPLY_IO`] sans borne),
+    /// recopiée en dessous.
     pub fn push_value(&mut self, v: &SharedByte) {
-        if v.len() < REF_MIN {
+        if v.len() < if self.grows { BIG_REPLY_IO } else { REF_MIN } {
             return self.push_bulk(v);
         }
         self.push_header(v.len());
@@ -147,14 +171,21 @@ impl Slices {
         if self.full || self.at + self.off > 0 || used * SHRINK > self.buf.len() {
             return;
         }
-        let mut buf = Vec::<MaybeUninit<Desc>>::with_capacity(used);
+        self.resize(used);
+    }
+
+    /// Même contenu dans un tampon de `len` descripteurs, assez grand pour lui. Avant tout
+    /// envoi : rien ne pointe encore dedans.
+    fn resize(&mut self, len: usize) {
+        debug_assert!(self.at + self.off == 0 && self.copied.div_ceil(DESC) + self.refs <= len);
+        let mut buf = Vec::<MaybeUninit<Desc>>::with_capacity(len);
         // SAFETY: mêmes octets aux deux bouts du nouveau tampon, assez grand pour les deux ;
         // les descripteurs changent de place, l'ancien tampon ne les relâche pas (`MaybeUninit`).
         unsafe {
-            buf.set_len(used);
+            buf.set_len(len);
             let (from, to) = (self.buf.as_ptr(), buf.as_mut_ptr());
             core::ptr::copy_nonoverlapping(from.cast::<u8>(), to.cast::<u8>(), self.copied);
-            core::ptr::copy_nonoverlapping(from.add(self.buf.len() - self.refs), to.add(used - self.refs), self.refs);
+            core::ptr::copy_nonoverlapping(from.add(self.buf.len() - self.refs), to.add(len - self.refs), self.refs);
         }
         self.buf = buf;
     }
@@ -271,6 +302,8 @@ pub const ITEM_MAX: usize = REF_MIN + 16;
 pub const ITEM_MIN: usize = 6;
 /// Un tampon rempli à moins de `1 / SHRINK` est rendu et sa réponse recopiée au plus juste.
 const SHRINK: usize = 4;
+/// Tampon sans borne au départ, en plus de ce qui y passe tout de suite.
+const GROW_START: usize = 1 << 10;
 
 static BUF: Mono<Cell<usize>> = Mono::new(Cell::new(BUF_MAX));
 static REFS: Mono<Cell<usize>> = Mono::new(Cell::new(usize::MAX));
@@ -343,12 +376,15 @@ impl Fits {
 }
 
 /// Réponse en construction. Sans `maxmemory` : tout va dans `out`. Avec : dans `out` jusqu'à
-/// [`BIG_REPLY_MAXMEM`] (le cas courant), puis en tranches ([`Slices`]).
+/// [`BIG_REPLY_MAXMEM`] (le cas courant), puis en tranches ([`Slices`]). Avec des workers
+/// d'I/O, en tranches dès la première valeur de [`BIG_REPLY_IO`] octets.
 pub struct Reply<'a> {
     out: &'a mut Vec<u8>,
     start: usize,
     /// `out` ne grandit pas au-delà : sans borne, `usize::MAX` ; en tranches, 0.
     limit: usize,
+    /// Une valeur de cette taille fait passer la réponse en tranches.
+    ref_min: usize,
     /// Taille du tampon de tranches, s'il en faut un : ce que la commande a réservé.
     cap: usize,
     slices: Option<Box<Slices>>,
@@ -359,7 +395,8 @@ impl<'a> Reply<'a> {
     pub fn new(out: &'a mut Vec<u8>, cap: usize) -> Self {
         let start = out.len();
         let limit = if bounded() { start + BIG_REPLY_MAXMEM } else { usize::MAX };
-        Self { start, limit, out, cap: cap.max(BUF_MIN), slices: None }
+        let ref_min = if super::by_ref() { BIG_REPLY_IO } else { usize::MAX };
+        Self { start, limit, ref_min, out, cap: cap.max(BUF_MIN), slices: None }
     }
 
     /// Collection entière de `n` éléments, lue d'une seule exécution (atomique). Sa taille
@@ -391,7 +428,7 @@ impl<'a> Reply<'a> {
 
     #[cold]
     fn spill(&mut self) {
-        let mut s = Box::new(Slices::new(self.cap));
+        let mut s = Box::new(if bounded() { Slices::new(self.cap) } else { Slices::growing(self.out.len() - self.start + GROW_START) });
         s.push(&self.out[self.start..]);
         self.out.truncate(self.start);
         self.slices = Some(s);
@@ -432,7 +469,11 @@ impl<'a> Reply<'a> {
     /// est en tranches.
     #[inline]
     pub fn value(&mut self, v: &SharedByte) {
-        if self.in_out(v.len() + 24) {
+        if v.len() >= self.ref_min {
+            if self.slices.is_none() {
+                self.spill();
+            }
+        } else if self.in_out(v.len() + 24) {
             return radixox_lib::shared_frame::encode_bulk(self.out, v);
         }
         self.slices().push_value(v);
@@ -470,7 +511,8 @@ impl<'a> Reply<'a> {
     /// Trop grosse : inutile de continuer, `finish` répondra l'erreur.
     #[inline]
     pub fn over(&self) -> bool {
-        self.slices.as_ref().is_some_and(|s| s.is_full() || s.pinned() > REFS.get())
+        // sans borne : la limite de sortie du client ferme la connexion, comme sans tranches
+        self.slices.as_ref().is_some_and(|s| s.is_full() || !s.grows && s.pinned() > REFS.get())
     }
 
     pub fn finish(mut self) {
@@ -519,7 +561,7 @@ static ROOM: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 static NEED: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 
 fn refuse_or_ask(out: &mut Vec<u8>) {
-    if ROOM.get() {
+    if ROOM.get() || !bounded() {
         too_big(out);
     } else {
         NEED.set(true);
@@ -566,6 +608,29 @@ mod tests {
         v.extend_from_slice(b);
         v.extend_from_slice(b"\r\n");
         v
+    }
+
+    /// Sans borne : mêmes octets qu'une réponse recopiée, valeurs tenues puis rendues.
+    #[test]
+    fn growing_keeps_everything() {
+        let small = SharedByte::from_slice(&[b's'; BIG_REPLY_IO - 1]);
+        let big = SharedByte::from_slice(&[b'b'; BIG_REPLY_IO]);
+        let mut s = Slices::growing(0);
+        let mut want = Vec::new();
+        for i in 0..300 {
+            let v = if i % 3 == 0 { &small } else { &big };
+            s.push_value(v);
+            want.extend_from_slice(&bulk(v));
+        }
+        assert!(!s.is_full());
+        assert_eq!(s.pinned(), 200 * BIG_REPLY_IO);
+        assert_eq!(s.len(), want.len());
+        assert!(read(&s) == want);
+        s.shrink();
+        s.advance(want.len() / 2);
+        assert!(read(&s) == want[want.len() / 2..]);
+        drop(s);
+        assert_eq!((small.rc(), big.rc()), (1, 1));
     }
 
     #[test]
