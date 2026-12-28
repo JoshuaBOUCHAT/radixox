@@ -499,7 +499,9 @@ fn bgsave_keeps_big_values_overwritten_during_the_save() {
     let send = |head: &str, tag: &str| {
         use std::io::{Read, Write};
         let mut buf = String::from(head);
-        for i in 0..N {
+        // de la fin vers le début : la save parcourt les clés dans l'ordre, des écrasements
+        // dans le même ordre peuvent rester derrière elle et ne rien lui prendre
+        for i in (0..N).rev() {
             buf.push_str(&format!("SET b:{i:04} {}\r\n", val(i, tag)));
         }
         let mut w = raw.try_clone().unwrap();
