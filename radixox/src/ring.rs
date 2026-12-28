@@ -39,6 +39,10 @@ const CQE_F_BUF_MORE: u32 = 1 << 4;
 const CQE_BUFFER_SHIFT: u32 = 16;
 const RECV_MULTISHOT: u16 = 1 << 1;
 const ACCEPT_MULTISHOT: u16 = 1 << 0;
+/// `FUTEX2_SIZE_U32`.
+const FUTEX2_SIZE_U32: i32 = 2;
+/// `FUTEX2_PRIVATE`.
+const FUTEX2_PRIVATE: i32 = 128;
 /// `IORING_FSYNC_DATASYNC`.
 pub const FSYNC_DATASYNC: u32 = 1;
 
@@ -200,11 +204,23 @@ impl Sqe {
     /// `addr` est réveillé, ou tout de suite (`-EAGAIN`) s'il ne vaut plus `val`. Futex
     /// partagé (pas `FUTEX2_PRIVATE`) : réveillable par le noyau (`CLONE_CHILD_CLEARTID`).
     pub fn futex_wait(addr: *const u32, val: u32) -> Self {
-        /// `FUTEX2_SIZE_U32`.
-        const SIZE_U32: i32 = 2;
+        Self::futex(IoringOp::FutexWait, addr, val, FUTEX2_SIZE_U32)
+    }
+
+    /// Comme [`Self::futex_wait`], réveillé par ce processus seulement (moins cher).
+    pub fn futex_wait_private(addr: *const u32, val: u32) -> Self {
+        Self::futex(IoringOp::FutexWait, addr, val, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE)
+    }
+
+    /// Réveille au plus `n` attentes privées sur `addr` ; `res` : combien.
+    pub fn futex_wake(addr: *const u32, n: u32) -> Self {
+        Self::futex(IoringOp::FutexWake, addr, n, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE)
+    }
+
+    fn futex(op: IoringOp, addr: *const u32, val: u32, futex_flags: i32) -> Self {
         /// `FUTEX_BITSET_MATCH_ANY`.
         const MATCH_ANY: u64 = u32::MAX as u64;
-        Self { addr: addr as u64, off: val as u64, addr3: MATCH_ANY, ..Self::new(IoringOp::FutexWait, Target::Fd(SIZE_U32)) }
+        Self { addr: addr as u64, off: val as u64, addr3: MATCH_ANY, ..Self::new(op, Target::Fd(futex_flags)) }
     }
 
     /// Ajoute des drapeaux `IOSQE_*` ([`flags`]).
@@ -369,6 +385,13 @@ impl Builder {
 
     pub fn taskrun_flag(&mut self) -> &mut Self {
         self.p.flags |= IoringSetupFlags::TASKRUN_FLAG;
+        self
+    }
+
+    /// Anneau créé désactivé : le thread qui l'active ([`Ring::enable`]) en devient le seul
+    /// émetteur. Un thread en prépare ainsi un pour un autre.
+    pub fn disabled(&mut self) -> &mut Self {
+        self.p.flags |= IoringSetupFlags::R_DISABLED;
         self
     }
 
@@ -588,6 +611,20 @@ impl Ring {
         self.head == unsafe { (*self.cq_tail).load(Ordering::Acquire) }
     }
 
+    /// Prochaine CQE, rendue au noyau ; sans allouer.
+    pub fn next_cqe(&mut self) -> Option<Cqe> {
+        if self.cq_is_empty() {
+            return None;
+        }
+        // SAFETY: entrée publiée par le noyau (Acquire dans `cq_is_empty`), rendue après copie.
+        unsafe {
+            let c = *self.cqes.add((self.head & self.cq_mask) as usize);
+            self.head = self.head.wrapping_add(1);
+            (*self.cq_head).store(self.head, Ordering::Release);
+            Some(c)
+        }
+    }
+
     /// Recopie toutes les CQE disponibles dans `out` et les rend au noyau.
     pub fn harvest(&mut self, out: &mut Vec<Cqe>) {
         // SAFETY: entrées `[head, tail)` publiées par le noyau (Acquire sur `tail`) ;
@@ -608,6 +645,12 @@ impl Ring {
     /// `arg` pointe sur `nr_args` éléments du type que demande `op`.
     unsafe fn register(&self, op: IoringRegisterOp, arg: *const core::ffi::c_void, nr_args: u32) -> Result<u32> {
         unsafe { rustix::io_uring::io_uring_register(&self.fd, op, arg, nr_args) }
+    }
+
+    /// Active un anneau créé par [`Builder::disabled`], pour le thread appelant.
+    pub fn enable(&self) -> Result<()> {
+        // SAFETY: opération sans argument.
+        unsafe { self.register(IoringRegisterOp::RegisterEnableRings, core::ptr::null(), 0).map(drop) }
     }
 
     /// Table de `nr` fichiers enregistrés, vide (`IORING_RSRC_REGISTER_SPARSE`).

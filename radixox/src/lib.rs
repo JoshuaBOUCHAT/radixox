@@ -30,5 +30,6 @@ pub mod server;
 pub mod thread;
 pub mod tsc;
 pub mod uring;
+pub mod workers;
 
 pub use error::{Error, Result};
