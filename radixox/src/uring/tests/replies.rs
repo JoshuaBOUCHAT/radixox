@@ -401,8 +401,16 @@ fn refused_pops_remove_nothing() {
         run(&mut f, c, &["ZADD", "z"].into_iter().chain(refs.flat_map(|m| ["1", m])).collect::<Vec<_>>());
     }
     run(&mut f, c, &["EXPIRE", "s", "1000"]);
-    let before = members(&run(&mut f, c, &["SMEMBERS", "s"]));
-    assert_eq!(before.len(), 3000);
+    // l'ensemble entier ne tient pas dans une réponse : vérifié par lots
+    let all_there = |f: &mut Fake| {
+        (0..15).all(|lot| {
+            let m: Vec<String> = (lot * 200..lot * 200 + 200).map(member).collect();
+            let got = run(f, c, &["SMISMEMBER", "s"].into_iter().chain(m.iter().map(String::as_str)).collect::<Vec<_>>());
+            got == format!("*200\r\n{}", ":1\r\n".repeat(200))
+        }) && run(f, c, &["SCARD", "s"]) == ":3000\r\n"
+    };
+    assert!(all_there(&mut f));
+    assert_eq!(run(&mut f, c, &["SMEMBERS", "s"]), std::str::from_utf8(TOO_BIG).unwrap());
     let refused = std::str::from_utf8(TOO_BIG).unwrap();
     for cmd in [["SPOP", "s"], ["LPOP", "l"], ["RPOP", "l"], ["ZPOPMIN", "z"], ["ZPOPMAX", "z"]] {
         for n in ["2900", "99999"] {
@@ -410,8 +418,7 @@ fn refused_pops_remove_nothing() {
             assert!(got == refused, "{cmd:?} {n} : {} o", got.len());
         }
     }
-    let after = members(&run(&mut f, c, &["SMEMBERS", "s"]));
-    assert!(before == after);
+    assert!(all_there(&mut f));
     assert_ne!(run(&mut f, c, &["TTL", "s"]), ":-1\r\n");
     assert_eq!(run(&mut f, c, &["LLEN", "l"]), ":3000\r\n");
     assert_eq!(run(&mut f, c, &["ZCARD", "z"]), ":3000\r\n");
@@ -473,8 +480,8 @@ fn small_replies_do_not_starve_a_big_one() {
     assert!(served > 0, "la grosse réponse attend encore : {} o réservés", f.core.out_reserved_for_test());
 }
 
-/// Collections aux éléments de toutes tailles, sous et au-delà du seuil de mise en flux :
-/// réponses entières et exactes, envois entiers ou coupés, et toute la place rendue.
+/// Collections aux éléments de toutes tailles, avec et sans place à réserver : réponses entières
+/// et exactes, envois entiers ou coupés, et toute la place rendue.
 #[test]
 fn collections_with_big_elements_are_whole() {
     for (n, sends) in [(12, Sends::Full), (12, Sends::Half), (200, Sends::Half), (700, Sends::Full), (700, Sends::Half)] {
@@ -526,5 +533,46 @@ fn collections_with_big_elements_are_whole() {
         assert!(pairs.len() == n && pairs.iter().enumerate().all(|(i, (k, v))| *k == i && **v == vals[i]), "HGETALL de {n}");
         advance(&mut f, 50);
         assert_eq!(f.core.out_reserved_for_test(), 0, "réserve de sortie pas rendue ({n})");
+    }
+}
+
+/// Atomicité : la réponse est celle de l'instant où la commande s'exécute, quoi qu'il arrive
+/// à la collection pendant qu'un client lent la reçoit.
+#[test]
+fn a_slow_reader_gets_the_collection_of_one_instant() {
+    const N: usize = 3000;
+    for strict in [true, false] {
+        let mut f = Fake::new(if strict { bounded() } else { Config { max_conn: 8, ..Config::default() } });
+        let (c, slow) = (f.connect(), f.connect());
+        for i in 0..N {
+            let (n, v) = (format!("{i:05}"), format!("{i:05}{}", "x".repeat(if i % 100 == 0 { 5000 } else { 40 })));
+            f.send(c, &[cmd(&["RPUSH", "l", &v]), cmd(&["SADD", "s", &v]), cmd(&["HSET", "h", &n, &v]), cmd(&["ZADD", "z", &n, &n]), cmd(&["SET", &format!("key{n}"), "v"])].concat());
+            f.settle();
+        }
+        f.take(c);
+        for args in [&["LRANGE", "l", "0", "-1"][..], &["SMEMBERS", "s"], &["HGETALL", "h"], &["ZRANGE", "z", "0", "-1", "WITHSCORES"], &["KEYS", "key*"]] {
+            let want = run(&mut f, c, args);
+            assert!(want.starts_with('*'), "{args:?} : {}", &want[..want.len().min(80)]);
+            f.sends = Sends::Half;
+            f.peers.get_mut(&slow).unwrap().stalled = true;
+            f.send(slow, &cmd(args));
+            f.settle();
+            // pendant ce temps, tout change
+            run(&mut f, c, &["LSET", "l", "1500", "autre"]);
+            run(&mut f, c, &["SREM", "s", &format!("01500{}", "x".repeat(5000))]);
+            run(&mut f, c, &["HSET", "h", "01500", "autre"]);
+            run(&mut f, c, &["ZADD", "z", "-1", "01500"]);
+            run(&mut f, c, &["DEL", "key01500"]);
+            unstall(&mut f, slow);
+            advance(&mut f, 50);
+            f.settle();
+            assert!(f.take(slow) == want, "{args:?} (maxmemory : {strict})");
+            // remis comme avant
+            let v = format!("01500{}", "x".repeat(5000));
+            for back in [&["LSET", "l", "1500", &v][..], &["SADD", "s", &v], &["HSET", "h", "01500", &v], &["ZADD", "z", "1500", "01500"], &["SET", "key01500", "v"]] {
+                run(&mut f, c, back);
+            }
+            f.sends = Sends::Full;
+        }
     }
 }

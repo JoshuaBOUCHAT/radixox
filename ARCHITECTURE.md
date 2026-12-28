@@ -78,7 +78,8 @@ erreur, RUNTIME_ARCH §16).
   chaque série de commandes connues en machines à états entrelacées, lecture pure, puis
   exécution dans l'ordre sur les emplacements trouvés ; RUNTIME_ARCH §8bis), une
   connexion servie d'un bloc, réponses envoyées entre tranches de 2048 commandes ;
-- KEYS, UNLINK `prefix*`, FLUSHDB, BGSAVE : jobs à curseur synchrones avancés d'une
+- Toute commande est atomique, ou refusée (2026-12-28) : les lectures, KEYS compris, d'un coup.
+- UNLINK `prefix*`, FLUSHDB (libération), BGSAVE : jobs à curseur synchrones avancés d'une
   tranche par tour ; une commande longue parque seulement sa connexion ;
 - Pub/Sub : registre canal → abonnés dans le cœur, limites de sortie des abonnés.
   **Prochain chantier (2026-11-15)** : ROOTS_DESIGN.md (racines réservées, Pub/Sub et
@@ -104,7 +105,7 @@ Conséquences :
 ### 1.2 Jamais bloquant
 
 Toute commande peut prendre du temps, aucune ne bloque les autres : les travaux longs
-(KEYS, UNLINK, save, libérations lourdes) sont des jobs à curseur avancés d'une tranche
+(UNLINK, save, libérations lourdes) sont des jobs à curseur avancés d'une tranche
 par tour ; la connexion qui attend est parquée, les autres continuent. Plus tard : seuil
 « devient un job » pour toute commande lourde, et verrou de lecture par clé pour
 l'atomicité (RUNTIME_ARCH §8.1).

@@ -285,6 +285,14 @@ impl OxidArt {
         Ok(res)
     }
 
+    /// SMEMBERS, membres prêtés à `f`.
+    pub fn smembers_with(&mut self, key: &[u8], f: impl FnMut(&SharedByte)) -> Result<(), RedisType> {
+        if let Some(set) = self.set_view(key)? {
+            set.for_each(f);
+        }
+        Ok(())
+    }
+
     pub fn cmd_sismember(&mut self, key: &[u8], member: impl AsRef<[u8]>) -> Result<bool, RedisType> {
         Ok(self.set_view(key)?.is_some_and(|s| s.contains(member.as_ref())))
     }

@@ -51,41 +51,21 @@ pub fn hmget_reply(art: &mut OxidArt, key: &[u8], fields: &[&[u8]], out: &mut Ve
 
 /// HGETALL (`keys` et `vals`), HKEYS (`keys`), HVALS (`vals`).
 pub fn hgetall_reply(art: &mut OxidArt, key: &[u8], keys: bool, vals: bool, out: &mut Vec<u8>) {
-    use radixox_lib::shared_frame::{encode_array_len, encode_bulk};
     match art.hash_ref(key) {
         Err(_) => out.extend_from_slice(WRONGTYPE),
         Ok(None) => out.extend_from_slice(b"*0\r\n"),
         Ok(Some(h)) => {
             let n = h.len() as usize * (keys as usize + vals as usize);
-            if super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, keys, vals, n)) {
-                return;
-            }
-            if super::slices::bounded() {
-                // d'un bloc si elle tient sans réserve, sinon en flux
-                let mut reply = super::slices::Reply::new(out, 0);
-                reply.array(n);
-                h.for_each_val(|k, v| {
-                    if keys {
-                        reply.field(k);
-                    }
-                    if vals {
-                        reply.field(v);
-                    }
-                });
-                if !reply.finish_if_fits() {
-                    super::force_stream(super::jobs::RangeJob::hash_stream(key, keys, vals, n));
-                }
-                return;
-            }
-            encode_array_len(out, n);
-            h.for_each(|k, v| {
+            let Some(mut reply) = super::slices::Reply::whole(out, n) else { return };
+            h.for_each_val(|k, v| {
                 if keys {
-                    encode_bulk(out, k);
+                    reply.field(k);
                 }
                 if vals {
-                    encode_bulk(out, v);
+                    reply.field(v);
                 }
             });
+            reply.finish_whole();
         }
     }
 }
@@ -111,12 +91,6 @@ pub fn cmd_hget(art: &mut OxidArt, key: &[u8], field: &[u8]) -> Frame {
 }
 
 pub fn cmd_hgetall(art: &mut OxidArt, key: &[u8]) -> Frame {
-    if let Ok(n) = art.cmd_hlen(key)
-        && let n = n as usize * (true as usize + true as usize)
-        && super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, true, true, n))
-    {
-        return Frame::Null;
-    }
     match art.cmd_hgetall(key) {
         Ok(fields) => Frame::Array(fields.into_iter().map(Frame::BulkString).collect()),
         Err(_) => {
@@ -153,12 +127,6 @@ pub fn cmd_hlen(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_hkeys(art: &mut OxidArt, key: &[u8]) -> Frame {
-    if let Ok(n) = art.cmd_hlen(key)
-        && let n = n as usize * (true as usize + false as usize)
-        && super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, true, false, n))
-    {
-        return Frame::Null;
-    }
     match art.cmd_hkeys(key) {
         Ok(keys) => Frame::Array(keys.into_iter().map(Frame::BulkString).collect()),
         Err(_) => {
@@ -168,12 +136,6 @@ pub fn cmd_hkeys(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_hvals(art: &mut OxidArt, key: &[u8]) -> Frame {
-    if let Ok(n) = art.cmd_hlen(key)
-        && let n = n as usize * (false as usize + true as usize)
-        && super::defer_stream(n, || super::jobs::RangeJob::hash_stream(key, false, true, n))
-    {
-        return Frame::Null;
-    }
     match art.cmd_hvals(key) {
         Ok(vals) => Frame::Array(vals.into_iter().map(Frame::BulkString).collect()),
         Err(_) => {

@@ -29,7 +29,7 @@ use radixox_lib::shared_byte::SharedByte;
 use radixox_lib::shared_frame::{SharedFrame as Frame, extend_encode};
 
 use crate::exec::client::Client;
-use crate::exec::jobs::{FREE_BUDGET, FlushJob, KEYS_BUDGET, KeysJob, RangeJob, Step, UnlinkJob};
+use crate::exec::jobs::{FREE_BUDGET, FlushJob, Step, UnlinkJob};
 use crate::exec::autosave::{Persistence, Rule};
 use crate::exec::aof::{AofOp, AofWriter, ReplId, new_replid};
 use crate::exec::journal::{self, Cursor, Stream};
@@ -272,7 +272,7 @@ impl Default for Config {
             amac: 16,
             amac_pf: 2,
             idle_timeout: None,
-            job_budget: KEYS_BUDGET.min(FREE_BUDGET),
+            job_budget: FREE_BUDGET,
             save_rules: Vec::new(),
             stop_writes_on_bgsave_error: true,
             journal: false,
@@ -725,7 +725,7 @@ enum After {
     Close,
     Background(FlushJob),
     /// Commande longue : la connexion est parquée, le job répondra (§7).
-    Park(ConnJob),
+    Park(UnlinkJob),
     /// BGSAVE / SAVE / LASTSAVE / INFO : dépendent de l'état du serveur (save
     /// en cours, dernière save).
     BgSave,
@@ -883,65 +883,13 @@ fn encode_sub_reply(out: &mut Vec<u8>, kind: &[u8], channel: Option<&[u8]>, coun
     out.extend_from_slice(b"\r\n");
 }
 
-/// Job qui répond à une connexion parquée (RUNTIME_ARCH.md §7, §8).
-enum ConnJob {
-    Keys(KeysJob),
-    Unlink(UnlinkJob),
-    /// LRANGE / ZRANGE géants, par tranches.
-    Range(Box<RangeJob>),
-}
-
-impl ConnJob {
-    /// Réponse écrite tranche par tranche dans la sortie (sous `maxmemory`).
-    fn is_stream(&self) -> bool {
-        match self {
-            ConnJob::Keys(k) => k.is_stream(),
-            ConnJob::Range(r) => r.is_stream(),
-            ConnJob::Unlink(_) => false,
-        }
-    }
-
-    fn started(&self) -> bool {
-        match self {
-            ConnJob::Keys(k) => k.started(),
-            ConnJob::Range(r) => r.started(),
-            ConnJob::Unlink(_) => false,
-        }
-    }
-
-    fn step_stream(&mut self, art: &mut OxidArt, out: &mut ConnOut, max: usize, budget: usize) -> Step {
-        match self {
-            ConnJob::Keys(k) => k.step_stream(art, out, max, budget),
-            ConnJob::Range(r) => r.step_stream(art, out, max),
-            ConnJob::Unlink(_) => unreachable!(),
-        }
-    }
-
-    fn step(&mut self, art: &mut OxidArt, budget: usize) -> Step {
-        match self {
-            ConnJob::Keys(job) => job.step(art, budget),
-            ConnJob::Unlink(job) => job.step(art, budget),
-            ConnJob::Range(job) => job.step(art, crate::exec::jobs::RANGE_BUDGET.max(budget)),
-        }
-    }
-
-    fn respond(&mut self, out: &mut Vec<u8>) {
-        match self {
-            ConnJob::Keys(job) => out.extend_from_slice(job.response()),
-            ConnJob::Unlink(job) => extend_encode(out, &Frame::Integer(job.count() as i64)),
-            ConnJob::Range(job) => out.extend_from_slice(job.response()),
-        }
-    }
-}
-
 /// Après cette commande, plus rien de sa connexion dans la fenêtre : barrière
 /// (§2.1) ou commande qui peut parquer la connexion.
 fn stops_window(cmd: &Cmd<'_>) -> bool {
     cmd.is_barrier()
         || matches!(
             cmd,
-            Cmd::Keys(_)
-                | Cmd::Unlink(_)
+            Cmd::Unlink(_)
                 | Cmd::BgSave
                 | Cmd::BgSaveReserve(_)
                 | Cmd::BgRewriteAof
@@ -1079,13 +1027,11 @@ pub struct Core {
     out_waits_seen: u64,
     /// Tampons alignés des écritures `O_DIRECT` en vol, comptés dans `used_memory`.
     file_cache: u64,
-    /// Lectures en flux arrêtées par le plafond de sortie ou faute de réserve.
-    stream_wait: Vec<(Slot, u32, ConnJob)>,
     /// Recv arrêtés faute de tampon, réarmés quand un tampon revient.
     starved: Vec<Slot>,
     jobs: alloc::collections::VecDeque<FlushJob>,
     /// Jobs des connexions parquées, avec l'époque de leur parquage.
-    conn_jobs: alloc::collections::VecDeque<(Slot, u32, ConnJob)>,
+    conn_jobs: alloc::collections::VecDeque<(Slot, u32, UnlinkJob)>,
     turn: u64,
     /// Commandes exécutées depuis le démarrage (`total_commands_processed`).
     cmds_total: u64,
@@ -1221,7 +1167,6 @@ impl Core {
             out_res_waits: core::cell::Cell::new(0),
             out_big_wait: core::cell::Cell::new(0),
             out_waits_seen: 0,
-            stream_wait: Vec::new(),
             file_cache: 0,
             starved: Vec::new(),
             jobs: Default::default(),
@@ -3288,9 +3233,6 @@ impl Core {
     /// Rend la réserve de sortie quand plus rien n'attend ni n'est en vol.
     fn release_out(&mut self, slot: Slot) {
         let now = self.now;
-        if !self.stream_wait.is_empty() {
-            self.stream_kick();
-        }
         let o = &mut self.outs[slot as usize];
         o.out_progress = now;
         if o.out_res > 0 && o.pending_out() == 0 && !o.send_in_flight() {
@@ -3388,7 +3330,6 @@ impl Core {
         }
         self.out_over = total > self.cfg.output_budget;
         self.out_stalled_check();
-        self.stream_kick();
         let st = &mut self.out_stats;
         (st.total, st.max, st.input) = (total, max, input);
         st.paused = if self.out_over { with_out } else { 0 };
@@ -3639,7 +3580,7 @@ impl Core {
         if !self.live(slot) {
             match after {
                 After::Background(job) if !job.is_done() => self.jobs.push_back(job),
-                After::Park(ConnJob::Unlink(job)) => self.jobs.push_back(job.into()),
+                After::Park(job) => self.jobs.push_back(job.into()),
                 _ => {}
             }
             // rien ne part plus d'une connexion coupée
@@ -4034,7 +3975,7 @@ impl Core {
 
     /// Parque la connexion : son job répondra. Ses morceaux en attente sont
     /// recopiés dans `rx` (rien ne retient l'anneau pendant le parquage).
-    fn park(&mut self, slot: Slot, job: ConnJob) {
+    fn park(&mut self, slot: Slot, job: UnlinkJob) {
         let s = slot as usize;
         // L'époque reste celle de l'accept : une connexion a au plus un job, et les
         // registres qui la gardent (`throttled`, SHUTDOWN) doivent la reconnaître après.
@@ -4377,73 +4318,12 @@ impl Core {
             return false;
         }
         let Some((slot, epoch, mut job)) = self.conn_jobs.pop_front() else { return false };
-        if job.is_stream() {
-            self.stream_step(slot, epoch, job);
-            return true;
-        }
         if job.step(&mut self.art, self.cfg.job_budget) == Step::More {
             self.conn_jobs.push_back((slot, epoch, job));
         } else {
             self.unpark(slot, epoch, job);
         }
         true
-    }
-
-    /// Tranche d'une lecture en flux (MEMORY_ARCH.md §10.6) : seulement si la sortie de la
-    /// connexion est sous son plafond et qu'elle tient (ou obtient) sa réserve ; sinon le
-    /// job attend dans `stream_wait`, relancé par la fin d'un envoi ou le relevé.
-    fn stream_step(&mut self, slot: Slot, epoch: u32, mut job: ConnJob) {
-        let s = slot as usize;
-        let o = &self.outs[s];
-        if o.epoch != epoch || !o.job_pending || !matches!(o.mode, Mode::Normal | Mode::Closing) {
-            return;
-        }
-        let cap = self.cfg.out_backpressure;
-        if o.pending_out() >= cap || !self.out_res_free(slot) {
-            self.stream_wait.push((slot, epoch, job));
-            return;
-        }
-        self.reserve_out(slot);
-        let first = !job.started();
-        let start = self.outs[s].out_pos();
-        let step = job.step_stream(&mut self.art, &mut self.outs[s], cap, self.cfg.job_budget);
-        if !job.started() {
-            // passe de comptage de KEYS : rien d'écrit
-            self.conn_jobs.push_back((slot, epoch, job));
-            return;
-        }
-        if first {
-            // `appendfsync always` : rien de la réponse ne part avant le fsync qui couvre ce
-            // qu'elle a pu lire (comme `unpark`)
-            if let (Some(durable), Some(j)) = (self.aof.as_ref().and_then(|w| w.release_upto()), &self.journal)
-                && j.end_mark() > durable
-            {
-                let o = &mut self.outs[s];
-                o.holds.push_back((start, j.end_mark()));
-                if o.holds.len() == 1 {
-                    self.held.push(slot);
-                }
-            }
-        }
-        let o = &mut self.outs[s];
-        if !o.dirty {
-            o.dirty = true;
-            self.dirty.push(slot);
-        }
-        if step == Step::Done {
-            self.unpark(slot, epoch, job);
-        } else {
-            self.conn_jobs.push_back((slot, epoch, job));
-        }
-    }
-
-    /// Relance les lectures en flux en attente (un envoi a fini, relevé).
-    fn stream_kick(&mut self) {
-        if !self.stream_wait.is_empty() {
-            for w in self.stream_wait.drain(..) {
-                self.conn_jobs.push_back(w);
-            }
-        }
     }
 
     /// Des libérations par tranches peuvent avancer : gelées pendant une save (ses
@@ -4483,7 +4363,7 @@ impl Core {
     /// Le job a fini : sa réponse part, la connexion reprend (ce qu'elle a reçu
     /// entre-temps est exécuté aux tours suivants). Époque différente : la
     /// connexion n'est plus celle qui attendait, la réponse est jetée.
-    fn unpark(&mut self, slot: Slot, epoch: u32, job: ConnJob) {
+    fn unpark(&mut self, slot: Slot, epoch: u32, job: UnlinkJob) {
         let s = slot as usize;
         let o = &mut self.outs[s];
         if o.epoch != epoch || !o.job_pending || !matches!(o.mode, Mode::Normal | Mode::Closing) {
@@ -4495,22 +4375,7 @@ impl Core {
             (Some(durable), Some(j)) => Some(j.end_mark()).filter(|&mark| mark > durable),
             _ => None,
         };
-        let hold = hold.filter(|_| !job.is_stream());
-        match job {
-            // en flux : déjà écrite tranche par tranche, hold compris
-            job if job.is_stream() => {}
-            // Grosse réponse partie de son tampon, sans copie dans `out` : segment
-            // de la file, à sa place dans le flux.
-            ConnJob::Keys(keys) => {
-                let (b, at) = keys.into_response();
-                o.push_seg(Seg::Big(b, at));
-            }
-            ConnJob::Range(r) => {
-                let (b, at) = r.into_response();
-                o.push_seg(Seg::Big(b, at));
-            }
-            mut job => job.respond(&mut o.out),
-        }
+        extend_encode(&mut o.out, &Frame::Integer(job.count() as i64));
         if let Some(mark) = hold {
             o.holds.push_back((start, mark));
             if o.holds.len() == 1 {
@@ -4808,11 +4673,10 @@ impl Core {
                 assert!(i.spans.is_empty(), "slot {s} parqué (AOF) : l'anneau ne doit pas être retenu");
                 assert!(self.aof_waiting.contains(&(s as Slot)), "slot {s} parqué (AOF) hors liste");
             }
-            // coupée : sa lecture en flux est abandonnée avant la fermeture
             if o.job_pending && self.live(s as Slot) {
                 assert!(i.spans.is_empty(), "slot {s} parqué : l'anneau ne doit pas être retenu");
                 assert!(
-                    self.conn_jobs.iter().chain(&self.stream_wait).any(|&(js, je, _)| js as usize == s && je == o.epoch),
+                    self.conn_jobs.iter().any(|&(js, je, _)| js as usize == s && je == o.epoch),
                     "slot {s} parqué sans job"
                 );
             }
@@ -5096,21 +4960,12 @@ fn runtime(cmd: Cmd<'_>, art: &mut OxidArt, o: &mut ConnOut, job_budget: usize) 
             extend_encode(&mut o.out, &resp_ok());
             After::Close
         }
-        // Une première tranche tout de suite : un petit KEYS ou un UNLINK de clés
-        // exactes répond sans parquer la connexion.
-        Cmd::Keys(pattern) => {
-            let mut job = KeysJob::new(pattern);
-            if job.step(art, job_budget) == Step::Done {
-                ConnJob::Keys(job).respond(&mut o.out);
-                return After::Continue;
-            }
-            // sous `maxmemory` : en flux, la réponse n'est jamais tenue entière
-            After::Park(ConnJob::Keys(if crate::exec::strict() { job.into_stream() } else { job }))
-        }
+        // Une première tranche tout de suite : un UNLINK de clés exactes répond sans parquer
+        // la connexion.
         Cmd::Unlink(keys) => {
-            let mut job = ConnJob::Unlink(UnlinkJob::start(art, &keys));
+            let mut job = UnlinkJob::start(art, &keys);
             if job.step(art, job_budget) == Step::Done {
-                job.respond(&mut o.out);
+                extend_encode(&mut o.out, &Frame::Integer(job.count() as i64));
                 return After::Continue;
             }
             After::Park(job)

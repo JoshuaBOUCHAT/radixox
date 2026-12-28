@@ -42,11 +42,6 @@ pub fn cmd_zrange(
         Ok(None) => return Frame::Array(Vec::new()),
         Err(t) => return wrongtype(t),
     };
-    // grande plage : par tranches (le cœur parque la connexion)
-    if hi - lo >= super::jobs::range_job_min() {
-        super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
-        return Frame::Null;
-    }
     match art.zrange_at(key, lo, hi, rev, with_scores) {
         Ok(result) => Frame::Array(result.into_iter().map(Frame::BulkString).collect()),
         Err(t) => wrongtype(t),
@@ -71,25 +66,12 @@ pub fn zrange_reply(
         Ok(None) => return encode_array_len(out, 0),
         Err(t) => return extend_encode(out, &wrongtype(t)),
     };
-    if hi - lo >= super::jobs::range_job_min() {
-        super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
-        return;
-    }
     let n = (hi - lo) * if with_scores { 2 } else { 1 };
-    if super::slices::bounded() && hi > lo {
-        // d'un bloc si elle tient sans réserve, sinon en flux
-        let mut reply = super::slices::Reply::new(out, 0);
-        reply.array(n);
-        art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, &mut reply);
-        if !reply.finish_if_fits() {
-            super::defer(super::jobs::RangeJob::zset(key, lo, hi, rev, with_scores));
-        }
-        return;
-    }
-    encode_array_len(out, n);
+    let Some(mut reply) = super::slices::Reply::whole(out, n) else { return };
     if hi > lo {
-        art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, oxidart::zset::RespEmit(out));
+        art.zrange_part(key, if rev { hi - 1 } else { lo }, hi - lo, rev, with_scores, &mut reply);
     }
+    reply.finish_whole();
 }
 
 pub fn cmd_zscore(art: &mut OxidArt, key: &[u8], member: &[u8]) -> Frame {

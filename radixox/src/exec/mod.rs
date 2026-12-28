@@ -54,38 +54,6 @@ use string::{
     cmd_type_hinted,
 };
 
-// ── Lectures de plage géantes : job (§ commandes bornées) ──────────────────
-
-/// Lecture de plage trop grande pour une seule fois : le job préparé par l'exécution
-/// (qui n'a rien répondu), repris par le cœur, qui parque la connexion.
-static DEFERRED: Mono<Cell<Option<Box<jobs::RangeJob>>>> = Mono::new(Cell::new(None));
-
-pub(crate) fn defer(job: jobs::RangeJob) {
-    let job = if strict() { job.into_stream() } else { job };
-    DEFERRED.set(Some(Box::new(job)));
-}
-
-/// Lecture de collection à passer en flux (sous `maxmemory`, au-delà de
-/// [`jobs::STREAM_MIN`] éléments) : job laissé au cœur, rien écrit. `true` : déférée.
-pub(crate) fn defer_stream(n: usize, job: impl FnOnce() -> jobs::RangeJob) -> bool {
-    if !strict() || n < jobs::STREAM_MIN {
-        return false;
-    }
-    DEFERRED.set(Some(Box::new(job())));
-    true
-}
-
-/// Collection de peu d'éléments, mais trop gros pour une réponse d'un bloc ([`slices::Reply::fits`],
-/// [`slices::Fits`]) : en flux.
-pub(crate) fn force_stream(job: jobs::RangeJob) {
-    DEFERRED.set(Some(Box::new(job)));
-}
-
-/// Job laissé par la dernière commande exécutée (LRANGE, ZRANGE et variantes).
-pub fn take_deferred() -> Option<Box<jobs::RangeJob>> {
-    DEFERRED.take()
-}
-
 /// À partir de cette taille, une réponse faite d'une seule valeur ne passe pas par le tampon
 /// de sortie : seul son en-tête `$len\r\n` y est écrit, la valeur part ensuite directement
 /// depuis l'arbre (clone du `SharedByte`, sans copie), RUNTIME_ARCH.md §6.2 quater.
@@ -99,7 +67,7 @@ static BIG_REPLY_MIN: Mono<Cell<usize>> = Mono::new(Cell::new(BIG_REPLY));
 static STRICT: Mono<Cell<bool>> = Mono::new(Cell::new(false));
 
 /// Sortie stricte (`maxmemory` posé, MEMORY_ARCH.md §10.6) : grandes valeurs sans copie
-/// dès [`BIG_REPLY_MAXMEM`], lectures de collections en flux.
+/// dès [`BIG_REPLY_MAXMEM`], réponses bornées.
 pub fn set_strict(on: bool) {
     STRICT.set(on);
     if on {
@@ -126,6 +94,8 @@ pub enum Tail {
     Part { val: SharedByte, from: usize, len: usize },
     /// Réponse entière, en tranches : rien dans `out`.
     Slices(Box<slices::Slices>),
+    /// Réponse entière, à partir de cette position du tampon (KEYS).
+    Big(radixox_lib::big_buf::BigBuf, usize),
 }
 
 impl Tail {
@@ -177,23 +147,6 @@ fn encode_reply(out: &mut Vec<u8>, frame: Frame) {
     }
 }
 
-/// Réponse d'une lecture de collection (LRANGE, SMEMBERS) : sous `maxmemory`, gros éléments
-/// tenus par clone ; déjà vérifiée, elle tient sans réserve ([`slices::small`]).
-fn array_reply(out: &mut Vec<u8>, frame: Frame) {
-    let Frame::Array(items) = &frame else { return encode_reply(out, frame) };
-    if !slices::bounded() {
-        return encode_reply(out, frame);
-    }
-    let mut reply = slices::Reply::new(out, 0);
-    reply.array(items.len());
-    for f in items {
-        if let Frame::BulkString(b) = f {
-            reply.value(b);
-        }
-    }
-    reply.finish();
-}
-
 // ── Exécution vers le tampon de sortie ──────────────────────────────────────
 
 /// Commande dont l'exécution dépend du runtime réseau (fermeture, Pub/Sub,
@@ -229,7 +182,6 @@ pub fn execute_into<'a>(
         | Cmd::PSubscribe(_)
         | Cmd::PUnsubscribe(_)
         | Cmd::Pubsub(_)
-        | Cmd::Keys(_)
         | Cmd::Unlink(_)
         | Cmd::FlushDb
         | Cmd::BgSave
@@ -315,12 +267,16 @@ pub fn execute_into<'a>(
             hash::hmget_reply(art, key, &fields, out);
             return Executed::Done;
         }
+        Cmd::Keys(pattern) => {
+            jobs::keys_reply(art, &pattern, out);
+            return Executed::Done;
+        }
         Cmd::LRange { key, start, stop } => {
-            array_reply(out, list::cmd_lrange(art, key, start, stop));
+            list::lrange_reply(art, key, start, stop, out);
             return Executed::Done;
         }
         Cmd::SMembers(key) => {
-            array_reply(out, sset::cmd_smembers(art, key));
+            sset::smembers_reply(art, key, out);
             return Executed::Done;
         }
         Cmd::HGetAll(key) => {
@@ -584,11 +540,11 @@ pub fn execute_hinted(cmd: Cmd<'_>, art: &mut OxidArt, keys: &[&[u8]], hints: &[
             return;
         }
         Cmd::LRange { key, start, stop } => {
-            array_reply(out, art.with_hint(key, h, |art| list::cmd_lrange(art, key, start, stop)));
+            art.with_hint(key, h, |art| list::lrange_reply(art, key, start, stop, out));
             return;
         }
         Cmd::SMembers(key) => {
-            array_reply(out, art.with_hint(key, h, |art| sset::cmd_smembers(art, key)));
+            art.with_hint(key, h, |art| sset::smembers_reply(art, key, out));
             return;
         }
         Cmd::HGetAll(key) => {
@@ -991,10 +947,30 @@ pub fn reply_need(cmd: &Cmd<'_>) -> usize {
         Cmd::LPos { count: Some(n), .. } => whole(if *n == 0 { u64::MAX } else { *n }),
         Cmd::KRange { count, .. } => whole(*count as u64),
         Cmd::ZSetOp { dest: None, .. } => whole(u64::MAX),
+        Cmd::Keys(_) => room(),
         // page de `page_max` octets, en éléments puis encodée
         Cmd::Scan { .. } | Cmd::SScan { .. } | Cmd::HScan { .. } | Cmd::ZScan { .. } => work_max(),
         _ => 0,
     }
+}
+
+/// Place d'une collection relue en entier ([`slices::with_room`]).
+pub fn room() -> usize {
+    slices::reserve_for(slices::buf_max(), 0)
+}
+
+/// Lecture d'une collection entière ([`slices::Reply::whole`]), à refaire si elle demande de
+/// la place.
+pub fn reread<'a>(cmd: &Cmd<'a>) -> Option<Cmd<'a>> {
+    Some(match *cmd {
+        Cmd::HGetAll(k) => Cmd::HGetAll(k),
+        Cmd::HKeys(k) => Cmd::HKeys(k),
+        Cmd::HVals(k) => Cmd::HVals(k),
+        Cmd::SMembers(k) => Cmd::SMembers(k),
+        Cmd::LRange { key, start, stop } => Cmd::LRange { key, start, stop },
+        Cmd::ZRange { key, range, rev, limit, with_scores } => Cmd::ZRange { key, range, rev, limit, with_scores },
+        _ => return None,
+    })
 }
 
 /// Entier en bulk string (GET/MGET d'une valeur Int), sans allocation.

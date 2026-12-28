@@ -595,30 +595,19 @@ fn flushdb_frees_in_background() {
     assert_eq!(f.core.art.len(), 0);
 }
 
-/// KEYS long : la connexion est parquée, les autres sont servies pendant ce
-/// temps ; la réponse arrive ensuite, puis les commandes envoyées derrière.
+/// KEYS est atomique : répondu dans le tour, en entier.
 #[test]
-fn long_keys_parks_without_blocking_others() {
+fn keys_is_answered_in_one_go() {
     let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
     let a = f.connect();
-    let b = f.connect();
     let sets: String = (0..3000).map(|i| format!("SET k{i:04} v\r\n")).collect();
     f.send(a, sets.as_bytes());
     f.settle();
     f.take(a);
     f.send(a, b"KEYS k*\r\nPING after\r\n");
-    f.step();
-    f.step();
-    assert!(f.peers[&a].received.is_empty(), "KEYS ne répond pas d'un coup : connexion parquée");
-    f.send(b, b"PING\r\n");
-    f.step();
-    f.step();
-    f.apply_ops();
-    assert_eq!(f.take(b), "+PONG\r\n", "servie pendant le KEYS");
     f.settle();
-    let got = f.take(a);
-    assert!(got.starts_with("*3000\r\n$5\r\nk0000\r\n"), "{}", &got[..40]);
-    assert!(got.ends_with("$5\r\nk2999\r\n$5\r\nafter\r\n"));
+    let want: String = (0..3000).map(|i| format!("$5\r\nk{i:04}\r\n")).collect();
+    assert_eq!(f.take(a), format!("*3000\r\n{want}$5\r\nafter\r\n"));
 }
 
 /// Grosse réponse de KEYS envoyée depuis son tampon (sans copie dans `out`),
@@ -666,26 +655,26 @@ fn big_keys_waits_for_send_in_flight() {
     assert!(got.ends_with("$5\r\nk2999\r\n$5\r\nafter\r\n"));
 }
 
-/// Au repos, le travail de fond avance sans attendre les tours : le KEYS
+/// Au repos, le travail de fond avance sans attendre les tours : l'UNLINK
 /// répond au tour suivant. La passe s'arrête dès qu'un client a quelque chose
-/// à recevoir : la réponse part avant que le second KEYS ne reprenne.
+/// à recevoir : la réponse part avant que le second UNLINK ne reprenne.
 #[test]
 fn idle_work_runs_jobs_until_someone_waits() {
-    let mut f = Fake::new(Config { max_conn: 8, ..Config::default() });
+    let mut f = Fake::new(Config { max_conn: 8, job_budget: 1, ..Config::default() });
     f.idle_work = true;
     let a = f.connect();
     let b = f.connect();
-    let sets: String = (0..3000).map(|i| format!("SET k{i:04} v\r\n")).collect();
+    let sets: String = ["k", "l", "m"].iter().flat_map(|p| (0..3000).map(move |i| format!("SET {p}{i:04} v\r\n"))).collect();
     f.send(a, sets.as_bytes());
     f.settle();
     f.take(a);
-    f.send(a, b"KEYS k*\r\n");
+    f.send(a, b"UNLINK k*\r\n");
     f.step();
     f.apply_ops();
-    assert!(f.take(a).starts_with("*3000\r\n"), "KEYS fini pendant le repos");
+    assert_eq!(f.take(a), ":3000\r\n", "UNLINK fini pendant le repos");
 
-    f.send(a, b"KEYS k*\r\n");
-    f.send(b, b"KEYS k*\r\n");
+    f.send(a, b"UNLINK l*\r\n");
+    f.send(b, b"UNLINK m*\r\n");
     f.step();
     f.apply_ops();
     let (ra, rb) = (f.take(a), f.take(b));
@@ -693,7 +682,7 @@ fn idle_work_runs_jobs_until_someone_waits() {
     assert!(f.core.has_background());
     f.settle();
     let rest = f.take(a) + &f.take(b);
-    assert!(rest.starts_with("*3000\r\n"));
+    assert_eq!(rest, ":3000\r\n");
 }
 
 /// UNLINK préfixe* : parqué, compte exact, clés invisibles ; une commande
@@ -1315,11 +1304,6 @@ pub(super) fn oracle(stream: &[u8]) -> Vec<u8> {
         pos += n;
         match execute_into(cmd, &mut art, &mut client, &mut out) {
             Executed::Done => {}
-            Executed::Runtime(radixox_lib::cmd::Cmd::Keys(p)) => {
-                let mut job = crate::exec::jobs::KeysJob::new(p);
-                while job.step(&mut art, usize::MAX) == crate::exec::jobs::Step::More {}
-                out.extend_from_slice(job.response());
-            }
             Executed::Runtime(radixox_lib::cmd::Cmd::Unlink(keys)) => {
                 let mut job = crate::exec::jobs::UnlinkJob::start(&mut art, &keys);
                 while job.step(&mut art, usize::MAX) == crate::exec::jobs::Step::More {}

@@ -314,6 +314,11 @@ pub fn reserve_for(buf: usize, work: usize) -> usize {
     if buf + work <= BUF_MIN + BIG_REPLY_MAXMEM { 0 } else { buf + (buf / SHRINK).max(work) }
 }
 
+/// Octets d'une bulk string de `len` octets, hors contenu : `$len\r\n` et `\r\n`.
+fn bulk_frame(len: usize) -> usize {
+    5 + len.checked_ilog10().map_or(1, |l| l as usize + 1)
+}
+
 /// Une réponse de ces éléments (longueurs) tient, sans rien construire.
 #[derive(Default)]
 pub struct Fits {
@@ -323,14 +328,13 @@ pub struct Fits {
 
 impl Fits {
     pub fn add(&mut self, len: usize) {
-        // en-tête `$len\r\n` et `\r\n` final : 24 octets au plus
-        self.own += 24 + if len < REF_MIN { len } else { DESC };
+        self.own += bulk_frame(len) + if len < REF_MIN { len } else { DESC };
         self.refs += if len < REF_MIN { 0 } else { len };
     }
 
-    /// Tient dans le tampon ordinaire, sans rien réserver.
-    pub fn ok_unreserved(&self) -> bool {
-        self.own + 32 <= BUF_MIN && self.refs <= REFS.get()
+    /// Élément recopié quelle que soit sa taille.
+    pub fn add_copied(&mut self, len: usize) {
+        self.own += bulk_frame(len) + len;
     }
 
     pub fn ok(&self) -> bool {
@@ -356,6 +360,21 @@ impl<'a> Reply<'a> {
         let start = out.len();
         let limit = if bounded() { start + BIG_REPLY_MAXMEM } else { usize::MAX };
         Self { start, limit, out, cap: cap.max(BUF_MIN), slices: None }
+    }
+
+    /// Collection entière de `n` éléments, lue d'une seule exécution (atomique). Sa taille
+    /// n'est pas connue avant d'exécuter : premier essai dans le tampon ordinaire, sans rien
+    /// réserver ; s'il est trop petit, le cœur réserve la place et la relit en entier
+    /// ([`with_room`]). `None` : elle ne peut pas tenir (déjà répondu).
+    pub fn whole(out: &'a mut Vec<u8>, n: usize) -> Option<Self> {
+        let cap = if ROOM.get() { BUF.get() } else { BUF_MIN };
+        if bounded() && n.saturating_mul(ITEM_MIN) > cap {
+            refuse_or_ask(out);
+            return None;
+        }
+        let mut r = Self::new(out, cap);
+        r.array(n);
+        Some(r)
     }
 
     /// Dans `out`, s'il reste de la place pour `n` octets ; sinon passe en tranches.
@@ -461,13 +480,14 @@ impl<'a> Reply<'a> {
         self.put();
     }
 
-    /// [`finish`](Self::finish) sans refus : `false`, rien d'écrit, si la réponse ne tient pas.
-    pub fn finish_if_fits(mut self) -> bool {
-        let fits = !self.over();
-        if fits {
+    /// Fin d'une réponse [`whole`](Self::whole) : ne tient pas sans réserve, rien d'écrit et
+    /// demande de place ([`take_need`]) ; ne tient pas du tout, refus.
+    pub fn finish_whole(mut self) {
+        if !self.over() {
             self.put();
+        } else {
+            refuse_or_ask(self.out);
         }
-        fits
     }
 
     fn put(&mut self) {
@@ -493,11 +513,36 @@ impl oxidart::zset::ZEmit for &mut Reply<'_> {
     }
 }
 
-/// Ces éléments tiennent dans une réponse d'un bloc, sans réserve.
-pub fn small(items: &[SharedByte]) -> bool {
-    let mut f = Fits::default();
-    items.iter().for_each(|v| f.add(v.len()));
-    f.ok_unreserved()
+/// La place d'un tampon entier est réservée pour la commande en cours.
+static ROOM: Mono<Cell<bool>> = Mono::new(Cell::new(false));
+/// La dernière lecture de collection n'a rien répondu : il lui faut cette place.
+static NEED: Mono<Cell<bool>> = Mono::new(Cell::new(false));
+
+fn refuse_or_ask(out: &mut Vec<u8>) {
+    if ROOM.get() {
+        too_big(out);
+    } else {
+        NEED.set(true);
+    }
+}
+
+/// `f` avec la place d'un tampon entier.
+pub fn with_room<R>(f: impl FnOnce() -> R) -> R {
+    ROOM.set(true);
+    let r = f();
+    ROOM.set(false);
+    r
+}
+
+/// La dernière lecture attend de la place ([`take_need`] la prend).
+#[inline]
+pub fn needs() -> bool {
+    NEED.get()
+}
+
+/// La commande n'a rien répondu et attend de la place : à relire entière dans [`with_room`].
+pub fn take_need() -> bool {
+    NEED.replace(false)
 }
 
 /// Réponse refusée, si rien n'a été fait.

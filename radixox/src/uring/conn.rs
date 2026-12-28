@@ -444,6 +444,7 @@ impl ConnOut {
             Tail::Value(v) => Seg::Shared(v),
             Tail::Part { val, from, len } => Seg::Part(val, from, len),
             Tail::Slices(s) => return self.push_seg(Seg::Slices(s)),
+            Tail::Big(b, at) => return self.push_seg(Seg::Big(b, at)),
         });
         self.out.extend_from_slice(b"\r\n");
     }
@@ -658,7 +659,7 @@ pub enum Seg {
     Part(SharedByte, usize, usize),
     /// Réponse en tranches (DURABILITY_DESIGN.md §17.7).
     Slices(Box<Slices>),
-    /// Grosse réponse d'un job (KEYS, LRANGE…) : tampon, début de la réponse dedans
+    /// Grosse réponse de KEYS : tampon, début de la réponse dedans
     /// (MEMORY_ARCH.md §18.11).
     Big(radixox_lib::big_buf::BigBuf, usize),
 }
@@ -685,23 +686,5 @@ impl Seg {
     /// Part par iovec, jamais recopié.
     fn by_iovec(&self) -> bool {
         matches!(self, Seg::Slices(_)) || self.len() >= COPY_MAX
-    }
-}
-
-impl crate::exec::jobs::StreamOut for ConnOut {
-    fn buf(&mut self) -> &mut Vec<u8> {
-        &mut self.out
-    }
-
-    fn value(&mut self, v: &SharedByte) {
-        if v.len() < COPY_MAX {
-            return radixox_lib::shared_frame::encode_bulk(&mut self.out, v);
-        }
-        self.out.extend_from_slice(format!("${}\r\n", v.len()).as_bytes());
-        self.push_tail(Tail::Value(v.clone()));
-    }
-
-    fn pending(&self) -> usize {
-        self.pending_out()
     }
 }

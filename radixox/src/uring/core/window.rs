@@ -31,7 +31,7 @@ use crate::exec::journal::{self, Stream};
 use super::super::bufs::BufPool;
 use super::super::conn::{ConnIn, ConnOut, RxBuf, Slots};
 use super::{
-    After, Batch, Config, ConnJob, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round, repl,
+    After, Batch, Config, Core, Fixed, MAXMEM_SCAN, Slot, Window, aof_misconf, block, evict_round, repl,
     journal_finish, misconf, produced_key, run_cmd, stops_window, takes_no_room, write_cost, growth_cost,
 };
 #[cfg(radixox_gc_debug)]
@@ -672,7 +672,11 @@ impl Exec<'_> {
                     amac.cut(k);
                     self.exec_normal(at, cmd, gate, out);
                 } else if hinted {
-                    self.exec_hinted(at, cmd, &amac, k, gate, out);
+                    if let Some(cmd) = self.exec_hinted(At { ..at }, cmd, &amac, k, gate, out) {
+                        self.art.end_window();
+                        amac.cut(k);
+                        self.exec_with_room(at, cmd, gate, out);
+                    }
                 } else {
                     self.exec_normal(at, cmd, gate, out);
                 }
@@ -701,9 +705,10 @@ impl Exec<'_> {
         }
     }
 
-    /// Chemin AMAC : frame d'une série, indices calculés par la descente.
+    /// Chemin AMAC : frame d'une série, indices calculés par la descente. Rend la commande si
+    /// rien n'est répondu : il lui faut de la place ([`Self::exec_with_room`]).
     #[inline]
-    fn exec_hinted(&mut self, at: At<'_>, cmd: Cmd<'_>, amac: &Amac<'_>, k: usize, gate: &Gate, out: &mut Outcome) {
+    fn exec_hinted<'f>(&mut self, at: At<'_>, cmd: Cmd<'f>, amac: &Amac<'_>, k: usize, gate: &Gate, out: &mut Outcome) -> Option<Cmd<'f>> {
         let At { slot, raw, end } = at;
         amac.prefetch_ahead(self.art, k, self.cfg.amac_pf);
         debug_assert!(!out.aof_stopped(slot));
@@ -713,11 +718,7 @@ impl Exec<'_> {
             self.persist.note_writes(weight);
         }
         let plan = self.journal.is_some().then(|| (journal::plan(&cmd), o.out.len()));
-        let range = matches!(
-            cmd,
-            Cmd::LRange { .. } | Cmd::ZRange { .. } | Cmd::HGetAll(_) | Cmd::HKeys(_) | Cmd::HVals(_) | Cmd::SMembers(_)
-        );
-        let before = o.out.len();
+        let again = if crate::exec::strict() { crate::exec::reread(&cmd) } else { None };
         let ((), tail) = crate::exec::with_big_tail(|| {
             let touch = amac.touch(k);
             if let Some(t) = touch {
@@ -728,8 +729,8 @@ impl Exec<'_> {
                 oxidart::ZTouch::NONE.set_finger();
             }
         });
-        if range && park_deferred_range(o, slot, before, end, out) {
-            return;
+        if again.is_some() && crate::exec::slices::take_need() {
+            return again;
         }
         if let (Some(stream), Some((plan, start))) = (self.journal.as_mut(), plan) {
             journal_finish(stream, plan, start, gate.release_upto, self.held, slot, o, tail.as_ref().and_then(|t| t.value()), raw, self.art.now);
@@ -741,11 +742,30 @@ impl Exec<'_> {
             out.park_stops.push((slot, end.unwrap_or(0)));
         }
         out.afters.push((slot, After::Continue));
+        None
     }
 
     /// Chemin normal : vérifications d'écriture, `run_cmd`, puis service des clients
     /// bloqués sur la clé produite.
     fn exec_normal(&mut self, at: At<'_>, cmd: Cmd<'_>, gate: &Gate, out: &mut Outcome) {
+        let again = if crate::exec::strict() { crate::exec::reread(&cmd) } else { None };
+        self.exec_reserved(At { ..at }, cmd, 0, gate, out);
+        if let Some(cmd) = again
+            && crate::exec::slices::take_need()
+        {
+            self.exec_with_room(at, cmd, gate, out);
+        }
+    }
+
+    /// Lecture d'une collection qui n'a pas tenu dans le tampon ordinaire : relue en entier,
+    /// d'une seule exécution, place d'un tampon entier réservée. Trop grosse encore : refusée.
+    #[cold]
+    fn exec_with_room(&mut self, at: At<'_>, cmd: Cmd<'_>, gate: &Gate, out: &mut Outcome) {
+        crate::exec::slices::with_room(|| self.exec_reserved(at, cmd, crate::exec::room(), gate, out));
+    }
+
+    /// `room` : place à réserver en plus de celle de la commande ([`crate::exec::reply_need`]).
+    fn exec_reserved(&mut self, at: At<'_>, cmd: Cmd<'_>, room: usize, gate: &Gate, out: &mut Outcome) {
         let slot = at.slot;
         // Réplica avec AOF : les blocs reçus attendent aussi le disque.
         if gate.over_cap && !gate.loading && matches!(cmd, Cmd::RxBlock(_)) {
@@ -776,7 +796,7 @@ impl Exec<'_> {
                 }
             }
         }
-        let extra = if crate::exec::strict() { crate::exec::reply_need(&cmd) as u64 } else { 0 };
+        let extra = if crate::exec::strict() { crate::exec::reply_need(&cmd).max(room) as u64 } else { 0 };
         // jamais plus que ce que le budget peut donner : elle attendrait sans fin
         let extra = extra.min((self.cfg.output_budget as u64).saturating_sub(self.cfg.out_unit()));
         if extra > 0 && !self.reserve_reply(slot, extra) {
@@ -806,10 +826,6 @@ impl Exec<'_> {
             }
             _ => None,
         };
-        let range = matches!(
-            cmd,
-            Cmd::LRange { .. } | Cmd::ZRange { .. } | Cmd::HGetAll(_) | Cmd::HKeys(_) | Cmd::HVals(_) | Cmd::SMembers(_)
-        );
         let before = o.out.len();
         let (mut after, tail) = if let Some((_, _, vals)) = &hand_off {
             // longueur après le push, avant le service (comme Redis)
@@ -831,7 +847,8 @@ impl Exec<'_> {
             o.out_res -= back;
             o.out_extra -= back;
         }
-        if range && park_deferred_range(o, slot, before, end, out) {
+        if crate::exec::slices::needs() {
+            // rien d'écrit : relue avec sa place (`exec_with_room`)
             return;
         }
         if let After::Block(b) = after {
@@ -1190,19 +1207,6 @@ const NODE_COVER: u64 = OxidArt::NODE_BYTES;
 pub(super) const MEM_WAIT_MAX: Duration = Duration::from_millis(200);
 /// Réveil des écrivains en attente du GC.
 pub(super) const MEM_WAIT_POLL: Duration = Duration::from_millis(1);
-
-/// LRANGE / ZRANGE trop longue pour la fenêtre : réponse effacée, la connexion est
-/// parquée sur le job de plage. `true` : la frame est traitée.
-#[inline]
-fn park_deferred_range(o: &mut ConnOut, slot: Slot, before: usize, end: Option<u32>, out: &mut Outcome) -> bool {
-    let Some(job) = crate::exec::take_deferred() else {
-        return false;
-    };
-    o.out.truncate(before);
-    out.park_stops.push((slot, end.unwrap_or(0)));
-    out.afters.push((slot, After::Park(ConnJob::Range(job))));
-    true
-}
 
 /// Plafond de sortie (`out` et segments en file) : les frames suivantes de la connexion
 /// attendent.

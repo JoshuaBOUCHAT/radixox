@@ -34,7 +34,7 @@ commande déjà présente ou un oubli ne doit pas surprendre.
   tailles et flottants vérifiés.
 - **Jamais bloquant** : une commande sur une valeur géante (opérations d'ensembles,
   `COPY`, `SORT`, `HRANDFIELD` avec un grand `count`…) ne fige pas la boucle. Écritures :
-  détacher puis libérer par tranches ; lectures : par tranches, non atomiques entre
+  détacher puis libérer par tranches ; lectures (**d'un coup ou refusées depuis le 2026-12-28**) : par tranches, non atomiques entre
   tranches (mémoire `project_bounded_commands`, jobs de `exec/jobs.rs`).
 - **`no_std`** : la lib `radixox` est `#![no_std]` + `alloc` (`crate::prelude`, `rustix`,
   `radixox_lib::sys`). Vérifier `cargo build -p radixox --lib --no-default-features`.

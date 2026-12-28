@@ -859,7 +859,7 @@ est résident après coup ; pour refuser avant, il faut compter avant que les pa
   | commande | aujourd'hui | borné ? |
   |---|---|---|
   | `GET` & co. d'une grande valeur | envoyée depuis l'arbre (§6.2 quater) | oui, sans mémoire |
-  | `LRANGE`, `ZRANGE` (et variantes) | job par tranches au-delà de 8 192 éléments | oui |
+  | `LRANGE`, `ZRANGE` (et variantes) | job par tranches au-delà de 8 192 éléments (**remplacé le 2026-12-28**, DURABILITY_DESIGN §17.7) | oui |
   | `KEYS`, `SCAN`, `ZSCAN` | `BigBuf` sous la limite / pages | oui |
   | écritures (`Z*STORE` compris) | réservation avant exécution | oui (estimation pour `Z*STORE`) |
   | `HGETALL`, `HKEYS`, `HVALS`, `SMEMBERS` | réponse entière dans `out` en une commande | **non** : une grosse collection dépasse le plafond de sortie le temps d'une commande |
@@ -995,7 +995,8 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   400 clients qui demandent des `GET` de 100 Ko sans lire, 141 → 19 Mio ; la connexion
   d'administration servie. `INFO` : `output_reserved`, `output_reserve_unit`,
   `output_reserve_waits`.
-- **Lectures de collections en flux (étape 2b, même jour)** : sous `maxmemory`, `HGETALL`,
+- **Lectures de collections en flux (étape 2b, même jour ; supprimé le 2026-12-28 : pas atomique ;
+  lecture d'un coup ou refus, DURABILITY_DESIGN §17.7)** : sous `maxmemory`, `HGETALL`,
   `HKEYS`, `HVALS`, `SMEMBERS`, `LRANGE` / `ZRANGE` (et variantes) au-delà de 256 éléments
   partent en flux (`RangeJob` en mode `stream`) : `*N` d'abord, puis des
   tranches de 16 éléments écrites dans `out` tant qu'il est sous le plafond (64 Kio) et que
@@ -1006,7 +1007,8 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   `maxmemory` : inchangé (réponse entière, plages géantes en `BigBuf`). Mesuré
   (10 clients qui lisent en même temps une collection de 100 000 éléments, 48 Mo) :
   `HGETALL` 97 → 41 Mio, `SMEMBERS` 132 → 42 Mio, `ZRANGE 0 -1` 146 → 28 Mio.
-- **Sorties hors tirage (étape 2c, même jour)** : `KEYS` en flux sous `maxmemory` (une
+- **Sorties hors tirage (étape 2c, même jour)** : `KEYS` en flux sous `maxmemory`, supprimé lui aussi le
+  2026-12-28 (une
   passe compte, la suivante émet `*N` puis les clés par tranches ; disparues → nil,
   apparues → pas émises ; avant, la réponse entière dans un `BigBuf` : 30 `KEYS *` sur
   400 000 clés = 118 Mio pour 48 Mo, après 36 Mio). Pub/Sub : limite dure d'un abonné

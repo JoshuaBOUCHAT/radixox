@@ -91,24 +91,27 @@ pub fn cmd_llen(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_lrange(art: &mut OxidArt, key: &[u8], start: i64, stop: i64) -> Frame {
-    // grande plage : par tranches (le cœur parque la connexion)
-    if let Ok(Some((a, b))) = art.lrange_span(key, start, stop)
-        && (b - a) as usize >= super::jobs::range_job_min()
-    {
-        super::defer(super::jobs::RangeJob::list(key, a, b));
-        return Frame::Null;
-    }
     match art.cmd_lrange(key, start, stop) {
-        // gros éléments : en flux
-        Ok(v) if super::slices::bounded() && !super::slices::small(&v) => {
-            if let Ok(Some((a, b))) = art.lrange_span(key, start, stop) {
-                super::defer(super::jobs::RangeJob::list(key, a, b));
-            }
-            Frame::Null
-        }
         Ok(v) => Frame::Array(v.into_iter().map(Frame::BulkString).collect()),
         Err(t) => wrongtype(t),
     }
+}
+
+/// LRANGE encodé dans `out`, d'une seule lecture.
+pub fn lrange_reply(art: &mut OxidArt, key: &[u8], start: i64, stop: i64, out: &mut Vec<u8>) {
+    use radixox_lib::shared_frame::{encode_array_len, extend_encode};
+    let (a, b) = match art.lrange_span(key, start, stop) {
+        Ok(Some(span)) => span,
+        Ok(None) => return encode_array_len(out, 0),
+        Err(t) => return extend_encode(out, &wrongtype(t)),
+    };
+    let n = b - a + 1;
+    let Some(mut reply) = super::slices::Reply::whole(out, n as usize) else { return };
+    art.lrange_part(key, a, n, |v| {
+        reply.value(v);
+        !reply.over()
+    });
+    reply.finish_whole();
 }
 
 pub fn cmd_lindex(art: &mut OxidArt, key: &[u8], index: i64) -> Frame {

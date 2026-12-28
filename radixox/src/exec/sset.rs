@@ -51,23 +51,25 @@ pub fn cmd_scard(art: &mut OxidArt, key: &[u8]) -> Frame {
 }
 
 pub fn cmd_smembers(art: &mut OxidArt, key: &[u8]) -> Frame {
-    if let Ok(n) = art.cmd_scard(key)
-        && super::defer_stream(n as usize, || super::jobs::RangeJob::set_stream(key, n as usize))
-    {
-        return Frame::Null;
-    }
     match art.cmd_smembers(key) {
-        // gros membres : en flux
-        Ok(members) if super::slices::bounded() && !super::slices::small(&members) => {
-            super::force_stream(super::jobs::RangeJob::set_stream(key, members.len()));
-            Frame::Null
-        }
         Ok(members) => Frame::Array(members.into_iter().map(Frame::BulkString).collect()),
         Err(redis_type) => Frame::Error(format!(
             "WRONGTYPE Operation against a key holding the wrong kind of value (expected set, got {})",
             redis_type.as_str()
         )),
     }
+}
+
+/// SMEMBERS encodé dans `out`, d'une seule lecture.
+pub fn smembers_reply(art: &mut OxidArt, key: &[u8], out: &mut Vec<u8>) {
+    let n = match art.cmd_scard(key) {
+        Ok(n) => n as usize,
+        // même erreur que la commande
+        Err(_) => return radixox_lib::shared_frame::extend_encode(out, &cmd_smembers(art, key)),
+    };
+    let Some(mut reply) = super::slices::Reply::whole(out, n) else { return };
+    let _ = art.smembers_with(key, |m| reply.value(m));
+    reply.finish_whole();
 }
 
 pub fn cmd_spop(art: &mut OxidArt, key: &[u8], count: Option<u64>) -> Frame {

@@ -1030,7 +1030,7 @@ fn mget_and_hmget_replies_stay_under_the_limit() {
     assert_eq!(read_big("hmget_ok", &setup, &repeat(&["HMGET", "h"], "f", 1000), 12), [served; 12]);
 }
 
-/// Collections aux gros éléments, peu nombreux (réponse d'un bloc) ou nombreux (flux) :
+/// Collections aux gros éléments, peu nombreux ou nombreux :
 /// tenus par clone, pas recopiés pour chaque client.
 #[test]
 fn collections_of_big_elements_are_not_copied() {
@@ -1136,9 +1136,13 @@ fn large_replies_on_a_full_server_stay_under_the_limit() {
         (vec!["ZPOPMIN", "z", "100000"], true),
         (vec!["LPOP", "l", "100000"], true),
         (vec!["SPOP", "s", "100000"], true),
-        (vec!["HGETALL", "h"], false),
-        (vec!["ZRANGE", "z", "0", "-1"], false),
-        (vec!["KEYS", "*"], false),
+        (vec!["HGETALL", "h"], true),
+        (vec!["SMEMBERS", "s"], true),
+        (vec!["ZRANGE", "z", "0", "-1"], true),
+        (vec!["ZRANGE", "z", "0", "20000"], false),
+        (vec!["LRANGE", "l", "0", "20000"], false),
+        (vec!["KEYS", "*"], true),
+        (vec!["KEYS", "key12*"], false),
     ];
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -1279,16 +1283,16 @@ fn subscriptions_are_bounded_on_a_full_server() {
 }
 
 /// Sous `maxmemory`, HGETALL / HKEYS / HVALS / SMEMBERS / ZRANGE / LRANGE d'une grande
-/// collection partent en flux (MEMORY_ARCH.md §10.6) : réponses complètes et exactes, dans
-/// l'ordre du pipeline, et sortie tenue sous la réserve de la connexion.
+/// collection sont lues d'un coup : complètes et exactes, dans l'ordre du pipeline, et la
+/// place de sortie est rendue ; trop grosse pour le tampon (1 Mio à 64 Mio) : refusée.
 #[test]
-fn big_collections_are_streamed_whole() {
+fn big_collections_are_whole_or_refused() {
     #[allow(non_snake_case)]
     let PORT = common::free_port();
-    let dir = test_dir("streamwhole");
+    let dir = test_dir("collwhole");
     let server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
     let mut c = common::conn(PORT);
-    let n = 20_000usize;
+    let n = 10_000usize;
     let val = |i: usize| format!("{i:08}{}", "v".repeat(40));
     fill(&mut c, n / 1000, |p, i| {
         p.cmd("HSET").arg("h").arg(format!("f{i:07}")).arg(val(i));
@@ -1325,62 +1329,21 @@ fn big_collections_are_streamed_whole() {
     assert_eq!(pong, "PONG");
     let m = info(&mut c);
     assert!(num(&m, "output_reserved") <= num(&m, "output_reserve_unit"));
+    fill(&mut c, 40, |p, i| {
+        p.cmd("HSET").arg("h").arg(format!("g{i:07}")).arg("v");
+    });
+    let e = redis::cmd("HGETALL").arg("h").query::<HashMap<String, String>>(&mut c).unwrap_err();
+    assert!(e.to_string().contains("reply too large"), "{e}");
+    let len: usize = redis::cmd("HLEN").arg("h").query(&mut c).unwrap();
+    assert_eq!(len, n + 40_000, "la connexion sert toujours");
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Flux arrêté (le client ne lit pas) pendant que la collection est supprimée : l'en-tête
-/// est parti, le reste est complété par des nil.
+/// Sous `maxmemory`, KEYS d'un coup : réponse exacte, motif et préfixe, dans l'ordre du
+/// pipeline ; au-delà d'un million de clés à examiner, refusé, un préfixe précis passe.
 #[test]
-fn a_stream_cut_short_is_padded_with_nils() {
-    use std::io::{Read, Write};
-    #[allow(non_snake_case)]
-    let PORT = common::free_port();
-    let dir = test_dir("streampad");
-    let _server = spawn(PORT, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
-    let mut c = common::conn(PORT);
-    let n = 20_000usize;
-    let val = "v".repeat(100);
-    fill(&mut c, n / 1000, |p, i| {
-        p.cmd("HSET").arg("h").arg(format!("f{i:07}")).arg(&val);
-    });
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
-    s.write_all(b"*2\r\n$7\r\nHGETALL\r\n$1\r\nh\r\n").unwrap();
-    // ~2,5 Mo de réponse : le flux s'arrête sur le plafond de sortie (64 Kio) et les
-    // tampons noyau, la clé disparaît entre-temps
-    std::thread::sleep(Duration::from_millis(200));
-    let _: i64 = redis::cmd("DEL").arg("h").query(&mut c).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut got = Vec::new();
-    let mut buf = vec![0u8; 1 << 16];
-    let tail = "$-1\r\n";
-    loop {
-        let k = s.read(&mut buf).unwrap();
-        assert!(k > 0, "fermée avant la fin");
-        got.extend_from_slice(&buf[..k]);
-        // fin : 2n éléments lus
-        let text = String::from_utf8_lossy(&got);
-        let elems = text.matches("\r\n$").count() + text.starts_with('$') as usize;
-        if text.starts_with(&format!("*{}\r\n", 2 * n)) && elems >= 2 * n && got.ends_with(b"\r\n") {
-            let nils = text.matches(tail).count();
-            let full = text.matches(val.as_str()).count();
-            assert!(nils > 0, "la suppression doit couper le flux");
-            assert!(full > 0, "le début doit être parti");
-            assert_eq!(nils + 2 * full, 2 * n, "{nils} nil, {full} paires");
-            break;
-        }
-    }
-    // la connexion reste utilisable
-    s.write_all(b"PING\r\n").unwrap();
-    let k = s.read(&mut buf).unwrap();
-    assert_eq!(&buf[..k], b"+PONG\r\n");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Sous `maxmemory`, KEYS part en flux (une passe compte, la suivante émet) : réponse
-/// exacte, motif et préfixe, dans l'ordre du pipeline.
-#[test]
-fn keys_is_streamed_whole() {
+fn keys_is_whole_or_refused() {
     #[allow(non_snake_case)]
     let PORT = common::free_port();
     let dir = test_dir("keysstream");
@@ -1412,6 +1375,15 @@ fn keys_is_streamed_whole() {
     assert!(fives.iter().all(|k| k.ends_with('5')));
     assert_eq!(pong, "PONG");
     let _ = std::fs::remove_dir_all(&dir);
+
+    let port = common::free_port();
+    common::start_server(port);
+    blast(port, 1_000_100, |i| vec!["SET".into(), format!("k{i:07}"), "v".into()]);
+    let mut c = common::conn(port);
+    let e = redis::cmd("KEYS").arg("*zz").query::<Vec<String>>(&mut c).unwrap_err();
+    assert!(e.to_string().contains("too many keys"), "{e}");
+    let few: Vec<String> = redis::cmd("KEYS").arg("k000001*").query(&mut c).unwrap();
+    assert_eq!(few.len(), 10);
 }
 
 /// Sous `maxmemory`, un abonné qui ne lit pas est fermé dès qu'il tient un seizième du

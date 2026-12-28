@@ -165,9 +165,8 @@ the server, 3 alternated runs, 2026-10-29):
   replication backlog, allocator, and the kernel's socket buffers, reserved at their worst
   case), and an `-OOM` comes before the memory is used, not after. Under `maxmemory`, each
   connection producing replies reserves its share of the output budget first, a client that
-  stops reading is closed when others wait, and replies over 256 elements (`HGETALL`,
-  `HKEYS`, `HVALS`, `SMEMBERS`, `LRANGE`, `ZRANGE` and variants, and `KEYS`) are streamed in
-  slices: not atomic, and an element removed meanwhile comes back as a nil. A Pub/Sub
+  stops reading is closed when others wait, and a reply that does not fit is refused
+  before anything is sent. A Pub/Sub
   subscriber is closed once it holds a sixteenth of the output budget. AOF and snapshot
   files are written with `O_DIRECT` and read without keeping their page cache, which the
   cgroup would count; free memory still resident is returned to the kernel before the
@@ -546,8 +545,10 @@ default 5 s wait.
 | Replication | `REPLICATE` `REPLICAOF NO ONE` `WAIT` `DEBUG DIGEST` |
 | Server | `PING` `ECHO` `AUTH` `HELLO` `CLIENT` `COMMAND` `CONFIG` (`maxmemory`, policy, save reserve) `INFO` `DBSIZE` `FLUSHDB` `FLUSHALL` `TIME` `SELECT 0` `SHUTDOWN` `QUIT` |
 
-`KEYS`, `UNLINK prefix*`, `FLUSHDB` and large deletions run in slices between other
-commands, so no command blocks the server. Inline commands (telnet, `nc`) work.
+Every command is atomic: it reads or writes everything in one go, or it is refused (`SCAN` and its
+family, made of several calls, are the exception). `KEYS` is refused beyond 1 million keys to examine
+(about 25 ms): use a longer prefix or `SCAN`. `UNLINK prefix*`, `FLUSHDB` and large deletions take
+effect at once; only the freeing of memory runs in slices. Inline commands (telnet, `nc`) work.
 
 Replies match Redis 7 / Valkey, error messages included. Known differences: on a server full
 under `maxmemory`, `RENAME` and setting a TTL on a key that has none can answer `-OOM`, because
@@ -561,8 +562,9 @@ Under `maxmemory`, the memory of a reply is reserved before the command runs. A 
 for it (many keys in one `MGET`, `SRANDMEMBER` with a count in the millions, `LPOP` of a whole long
 list…) is refused with `-ERR reply too large under maxmemory`, and nothing is removed: split the
 command. The limit is 1 MiB of copied data at 64 MiB and 16 MiB from 1 GiB; values of 512 bytes or more
-are sent without a copy and count only against a quarter of `maxmemory`. `HGETALL`, `SMEMBERS`,
-`LRANGE`, `ZRANGE` and `KEYS` are streamed and never refused; `SCAN` pages may be shorter than `COUNT`.
+are sent without a copy and count only against a quarter of `maxmemory`. The same goes
+for `HGETALL`, `SMEMBERS`, `LRANGE`, `ZRANGE` and `KEYS`: past the limit, use `HSCAN`, `SSCAN`, `SCAN` or
+a shorter range. `SCAN` pages may be shorter than `COUNT`.
 
 ## Persistence
 

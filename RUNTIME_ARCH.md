@@ -1478,6 +1478,10 @@ refcount dans des lignes froides.
 
 ### 8.1 Jamais bloquant (2026-10-19)
 
+> **Révisé le 2026-12-28 (utilisateur)** : une commande est atomique, ou refusée. Les lectures (`KEYS`,
+> `HGETALL`, `LRANGE`…) ne sont plus jamais découpées ; restent en tranches les libérations (`UNLINK`,
+> `FLUSHDB`) et la save (DURABILITY_DESIGN §17.7).
+
 Ce qu'on reproche à Redis n'est pas d'être 5 % plus lent : c'est le p99 qui explose quand
 un KEYS, un DEL de gros hash ou un HGETALL de 1 M de champs fige tout le serveur (d'où
 UNLINK, lazyfree, SCAN chez Redis). Principe : **toute commande peut prendre du temps,
