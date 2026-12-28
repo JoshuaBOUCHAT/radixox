@@ -27,7 +27,9 @@ use crate::ring::{self, BufRing, Cqe, Ring, Sqe, Target, WaitArgs, flags as sqf,
 use crate::tsc;
 use crate::uring::{self, Bid, Completion, Config, Core, Op, Slot};
 use crate::workers::bell::Sleeper;
+use crate::workers::files::{Call, FileDone, FileOrder, FileThread};
 use crate::workers::net::{self, Engine, Order, Pool};
+use crate::workers::spsc::Full;
 
 /// Configuration de démarrage (`/proc/self/environ`, lu une fois).
 fn env(name: &str) -> Option<&'static str> {
@@ -89,14 +91,13 @@ struct Net {
     /// Anneau de chaque slot : 0 le nôtre, `w + 1` celui du worker `w`. Une copie de
     /// [`Core::io_group`] : un `Close` arrive ici quand le cœur a peut-être déjà resservi le slot.
     io: Vec<u8>,
-    sleeper: Sleeper<'static>,
 }
 
 impl Net {
     fn start(workers: u8, cfg: &Config, engine: Engine) -> Result<Self> {
         let pool = Pool::start(workers as usize, net::Sizes::new(cfg.max_conn, cfg.bufs), engine)
             .map_err(|e| Error::new(Some(e.into()), format!("workers d'I/O : {e}")))?;
-        Ok(Self { pool, io: vec![0; cfg.max_conn as usize], sleeper: Pool::sleeper(ud(K_BELL, 0)) })
+        Ok(Self { pool, io: vec![0; cfg.max_conn as usize] })
     }
 
     /// Confie `op` au worker de sa connexion, ou la rend si elle est à nous.
@@ -153,6 +154,41 @@ impl Net {
     }
 }
 
+/// Threads de fichiers (`workers/files.rs`) à la place d'io-wq.
+struct Files {
+    /// Saves et tout le reste : une grosse écriture n'y retarde pas un fsync de l'AOF.
+    main: FileThread,
+    /// Journal seul, si l'AOF est activé.
+    journal: Option<FileThread>,
+}
+
+impl Files {
+    fn start(aof: bool) -> Result<Self> {
+        let start = || FileThread::start().map_err(|e| Error::new(Some(e.into()), format!("thread de fichiers : {e}")));
+        Ok(Self { main: start()?, journal: if aof { Some(start()?) } else { None } })
+    }
+
+    fn each(&mut self) -> impl Iterator<Item = &mut FileThread> {
+        core::iter::once(&mut self.main).chain(&mut self.journal)
+    }
+
+    fn poll(&mut self) -> Option<FileDone> {
+        self.each().find_map(FileThread::poll)
+    }
+
+    /// File pleine : l'ordre est rendu.
+    fn order(&mut self, user_data: u64, call: Call) -> core::result::Result<(), Full<FileOrder>> {
+        let journal = matches!((user_data >> 32) & KIND_BITS, K_JWRITE | K_JSYNC);
+        let t = self.journal.as_mut().filter(|_| journal).unwrap_or(&mut self.main);
+        t.order(FileOrder { user_data, call })
+    }
+}
+
+/// `RADIXOX_FILE_THREADS=yes` : fichiers sur nos threads au lieu d'io_uring.
+fn file_threads() -> bool {
+    env_yes("RADIXOX_FILE_THREADS", false)
+}
+
 /// `RADIXOX_IO_THREADS` : nombre de workers d'I/O (0 par défaut).
 fn io_threads() -> Result<u8> {
     let Some(v) = env("RADIXOX_IO_THREADS").map(str::trim).filter(|v| !v.is_empty()) else { return Ok(0) };
@@ -185,12 +221,17 @@ fn io_engine(workers: u8) -> Result<Engine> {
 /// CPU des workers : `RADIXOX_IO_CPUS` (« 1,2 » : un par worker, en boucle) ; sinon, si le
 /// métier est épinglé, tous les autres CPU de `all` (le masque d'avant), jamais le sien.
 fn place_workers(pool: &Pool, workers: u8, all: &rustix::thread::CpuSet) {
+    place((0..workers as usize).map(|w| pool.tid(w)), "RADIXOX_IO_CPUS", all)
+}
+
+/// Un CPU de la liste `var` par thread de `tids`.
+fn place(tids: impl Iterator<Item = i32>, var: &str, all: &rustix::thread::CpuSet) {
     use rustix::thread::{CpuSet, Pid, sched_setaffinity};
-    let given: Vec<usize> = env("RADIXOX_IO_CPUS")
+    let given: Vec<usize> = env(var)
         .map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).filter(|&c| c < CpuSet::MAX_CPU).collect())
         .unwrap_or_default();
     let pinned = env("RADIXOX_CPU_PIN").and_then(|v| v.parse::<usize>().ok()).filter(|&c| c < CpuSet::MAX_CPU);
-    for w in 0..workers as usize {
+    for (w, tid) in tids.enumerate() {
         let mut set = CpuSet::new();
         if !given.is_empty() {
             set.set(given[w % given.len()]);
@@ -200,8 +241,8 @@ fn place_workers(pool: &Pool, workers: u8, all: &rustix::thread::CpuSet) {
         } else {
             return;
         }
-        if let Err(e) = sched_setaffinity(Pid::from_raw(pool.tid(w)), &set) {
-            rx_eprintln!("[io] affinité du worker {w} : {e}");
+        if let Err(e) = sched_setaffinity(Pid::from_raw(tid), &set) {
+            rx_eprintln!("[io] {var}, affinité du thread {w} : {e}");
         }
     }
 }
@@ -211,6 +252,10 @@ fn place_workers(pool: &Pool, workers: u8, all: &rustix::thread::CpuSet) {
 struct Server {
     /// Workers d'I/O, s'il y en a : avant `core`, leur fin attend les opérations en vol.
     net: Option<Net>,
+    /// Threads de fichiers, s'il y en a ; avant `core` aussi.
+    files: Option<Files>,
+    /// Sommeil dans l'anneau, réveillé aussi par nos threads.
+    sleeper: Option<Sleeper<'static>>,
     ring: Ring,
     bufring: BufRing,
     /// CQE récoltées (réutilisé d'un tour à l'autre).
@@ -439,20 +484,31 @@ impl Server {
                     let buf = self.core.pending_file_write(save, lane);
                     let (ptr, len) = (buf.as_ptr(), buf.len());
                     let user_data = ud(K_FILE_W | (lane as u64) << 8, save);
-                    let sqe = if crate::exec::strict()
+                    let write = if crate::exec::strict()
                         // SAFETY: tampon du BGSAVE (`BgSave::writing`) : aligné, zéros après la
                         // fin jusqu'au bloc, intact jusqu'au CQE.
                         && let Some((p, n, at)) = unsafe { self.direct.prepare_padded(user_data, fd, off, ptr, len) }
                     {
                         self.core.file_cache_add(self.direct.held(user_data));
-                        Sqe::write(Target::Fd(fd), p, n, at).user_data(user_data)
+                        (p, n, at)
                     } else {
                         self.file_write(user_data, fd, off, (ptr, len))
                     };
+                    let (ptr, len, off) = write;
+                    if self.files.is_some() {
+                        self.call(user_data, Call::Write { fd, ptr, len, off, link: false });
+                        continue;
+                    }
+                    let sqe = Sqe::write(Target::Fd(fd), ptr, len, off).user_data(user_data);
                     // Sinon la copie dans le cache de pages se fait dans notre `enter`.
                     if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe }
                 }
                 Op::FutexWait { addr, val, save } => Sqe::futex_wait(addr as *const u32, val).user_data(ud(K_FILE, save)),
+                Op::FileSync { fd, save } if self.files.is_some() => {
+                    let end = self.direct.take_end(fd);
+                    self.call(ud(K_FILE, save), Call::Sync { fd, data: true, end });
+                    continue;
+                }
                 Op::FileSync { fd, save } => {
                     let sqe = Sqe::fsync(Target::Fd(fd), ring::FSYNC_DATASYNC).user_data(ud(K_FILE, save));
                     match self.direct.take_end(fd) {
@@ -471,7 +527,13 @@ impl Server {
                 Op::JournalWrite { fd, off, writer, link } => {
                     // Le tampon reste intact jusqu'au CQE (invariant de l'écrivain).
                     let buf = self.core.pending_journal_write(writer);
-                    let sqe = self.file_write(ud(K_JWRITE, writer), fd, off, (buf.as_ptr(), buf.len()));
+                    let user_data = ud(K_JWRITE, writer);
+                    let (ptr, len, off) = self.file_write(user_data, fd, off, (buf.as_ptr(), buf.len()));
+                    if self.files.is_some() {
+                        self.call(user_data, Call::Write { fd, ptr, len, off, link });
+                        continue;
+                    }
+                    let sqe = Sqe::write(Target::Fd(fd), ptr, len, off).user_data(user_data);
                     let sqe = if self.file_async { sqe.flags(sqf::ASYNC) } else { sqe };
                     if link {
                         // Le fsync lié suit dans la même soumission : une chaîne
@@ -481,6 +543,10 @@ impl Server {
                     } else {
                         sqe
                     }
+                }
+                Op::JournalSync { fd, writer } if self.files.is_some() => {
+                    self.call(ud(K_JSYNC, writer), Call::Sync { fd, data: true, end: None });
+                    continue;
                 }
                 Op::JournalSync { fd, writer } => {
                     let sqe = Sqe::fsync(Target::Fd(fd), ring::FSYNC_DATASYNC).user_data(ud(K_JSYNC, writer));
@@ -524,6 +590,11 @@ impl Server {
                 // worker io-wq (`IOSQE_ASYNC`), jamais dans notre `enter`.
                 Op::Fs { id } => {
                     let Some(step) = self.core.fs_step(id) else { continue };
+                    if self.files.is_some() {
+                        let call = step_call(step);
+                        self.call(ud(K_FS, id), call);
+                        continue;
+                    }
                     let cwd = rustix::fs::CWD.as_raw_fd();
                     let sqe = match step {
                         StepRef::Open { path, flags, mode } => Sqe::openat(cwd, path.as_ptr(), flags.bits(), mode.bits()),
@@ -551,7 +622,22 @@ impl Server {
         if let Some(net) = &mut self.net {
             net.pool.flush(&mut self.ring);
         }
+        self.files.iter_mut().flat_map(Files::each).for_each(FileThread::flush);
         Ok(())
+    }
+
+    /// Donne `call` à un thread de fichiers. File pleine (une dizaine d'ordres en vol
+    /// d'ordinaire) : attend une réponse, jamais d'exécution sur place, l'ordre compte.
+    fn call(&mut self, user_data: u64, call: Call) {
+        while let Some(files) = &mut self.files
+            && files.order(user_data, call).is_err()
+        {
+            files.each().for_each(FileThread::flush);
+            match files.poll() {
+                Some(d) => self.file_done(d.user_data, d.res),
+                None => rustix::thread::sched_yield(),
+            }
+        }
     }
 
     /// Tampon de réception rendu à son anneau.
@@ -574,17 +660,18 @@ impl Server {
 
     /// Écriture de fichier : sous `maxmemory` en `O_DIRECT` (rien dans le cache de pages,
     /// qui compte dans le cgroup), depuis un tampon aligné compté par le cœur jusqu'au CQE.
-    fn file_write(&mut self, user_data: u64, fd: i32, off: u64, (ptr, len): (*const u8, usize)) -> Sqe {
+    /// Rend (tampon, longueur, offset) à écrire.
+    fn file_write(&mut self, user_data: u64, fd: i32, off: u64, (ptr, len): (*const u8, usize)) -> (*const u8, u32, u64) {
         // SAFETY: tampon de l'écrivain, intact jusqu'au CQE (invariant du cœur) ; le cœur
         // n'est pas touché pendant ce temps.
         let buf = unsafe { core::slice::from_raw_parts(ptr, len) };
         if crate::exec::strict()
-            && let Some((ptr, len, aligned)) = self.direct.prepare(user_data, fd, off, buf)
+            && let Some(write) = self.direct.prepare(user_data, fd, off, buf)
         {
-            self.core.file_cache_add(len as u64);
-            return Sqe::write(Target::Fd(fd), ptr, len, aligned).user_data(user_data);
+            self.core.file_cache_add(write.1 as u64);
+            return write;
         }
-        Sqe::write(Target::Fd(fd), buf.as_ptr(), buf.len() as u32, off).user_data(user_data)
+        (buf.as_ptr(), buf.len() as u32, off)
     }
 
     /// Recv d'une connexion : multishot (défaut), ou simple sur io-wq. Le recv
@@ -655,16 +742,7 @@ impl Server {
         self.ring.harvest(&mut cqes);
         for cqe in cqes.drain(..) {
             any += 1;
-            let (kind, slot) = (cqe.user_data >> 32, cqe.user_data as u32);
-            let (kind, lane) = (kind & KIND_BITS, (kind >> 8) as u8);
-            let mut res = cqe.res;
-            // écriture en `O_DIRECT` : résultat ramené aux données du demandeur
-            if matches!(kind, K_FILE | K_FILE_W | K_JWRITE)
-                && let Some((r, held)) = self.direct.complete(cqe.user_data, res)
-            {
-                res = r;
-                self.core.file_cache_sub(held);
-            }
+            let (kind, slot, res) = ((cqe.user_data >> 32) & KIND_BITS, cqe.user_data as u32, cqe.res);
             let c = match kind {
                 K_ACCEPT => Completion::Accept { fd: res, more: cqe.more() },
                 K_RECV => Completion::Recv { slot, res, bid: cqe.buffer(), buf_more: cqe.buffer_more(), more: cqe.more() },
@@ -673,19 +751,16 @@ impl Server {
                     self.stop = Some(self.signals.as_ref().is_some_and(|s| s.save));
                     continue;
                 }
-                K_FILE => Completion::File { res, save: slot, lane: crate::exec::bgsave::NOT_A_WRITE },
-                K_FILE_W => Completion::File { res, save: slot, lane },
-                K_JWRITE => Completion::JournalWrite { res, writer: slot },
-                K_JSYNC => Completion::JournalSync { res, writer: slot },
-                K_FS => Completion::Fs { id: slot, res },
+                K_FILE | K_FILE_W | K_JWRITE | K_JSYNC | K_FS => {
+                    self.file_done(cqe.user_data, res);
+                    continue;
+                }
                 K_CONNECT => {
                     self.connects.remove(&slot);
                     Completion::Connect { slot, res }
                 }
                 K_BELL => {
-                    if let Some(net) = &mut self.net {
-                        net.sleeper.rang();
-                    }
+                    self.sleeper.iter_mut().for_each(Sleeper::rang);
                     continue;
                 }
                 K_TRUNC => {
@@ -713,7 +788,31 @@ impl Server {
             };
             any += net.pool.poll(complete).map_err(|e| Error::new(Some(e.into()), format!("worker d'I/O arrêté : {e}")))?;
         }
+        while let Some(d) = self.files.as_mut().and_then(Files::poll) {
+            self.file_done(d.user_data, d.res);
+            any += 1;
+        }
         Ok(any)
+    }
+
+    /// Fin d'une opération de fichier, par l'anneau ou par un thread.
+    fn file_done(&mut self, user_data: u64, mut res: i32) {
+        let (kind, id) = (user_data >> 32, user_data as u32);
+        let (kind, lane) = (kind & KIND_BITS, (kind >> 8) as u8);
+        // écriture en `O_DIRECT` : résultat ramené aux données du demandeur
+        if matches!(kind, K_FILE | K_FILE_W | K_JWRITE)
+            && let Some((r, held)) = self.direct.complete(user_data, res)
+        {
+            res = r;
+            self.core.file_cache_sub(held);
+        }
+        self.core.complete(match kind {
+            K_FILE => Completion::File { res, save: id, lane: crate::exec::bgsave::NOT_A_WRITE },
+            K_FILE_W => Completion::File { res, save: id, lane },
+            K_JWRITE => Completion::JournalWrite { res, writer: id },
+            K_JSYNC => Completion::JournalSync { res, writer: id },
+            _ => Completion::Fs { id, res },
+        });
     }
 
     /// Arrêt : les suites de fichiers en cours (rotation de l'AOF, renommage
@@ -723,15 +822,23 @@ impl Server {
         loop {
             self.submit_ops()?;
             if !self.core.fs_pending() && !self.core.aof_op_in_flight() {
-                return Ok(());
+                break;
             }
-            if let Err(e) = self.ring.submit_and_wait(1)
+            let res = if self.sleeper.is_some() { self.wait() } else { self.ring.submit_and_wait(1) };
+            if let Err(e) = res
                 && !transient(e)
             {
                 return Err(e.into());
             }
             self.harvest()?;
         }
+        // Une save en cours sera abandonnée et ses fichiers fermés : aucun ordre ne doit rester
+        // en file avec leurs numéros, que la save d'arrêt pourrait reprendre.
+        while self.files.iter_mut().flat_map(Files::each).any(|t| t.busy()) {
+            self.harvest()?;
+            rustix::thread::sched_yield();
+        }
+        Ok(())
     }
 
     fn run(&mut self) -> Result<()> {
@@ -835,7 +942,7 @@ impl Server {
     /// (les complétions n'existent qu'à notre `enter`) ; en SQPOLL, le thread
     /// noyau les écrit lui-même : la CQ n'est pas vide.
     fn work_waiting(&mut self) -> bool {
-        if self.net.as_mut().is_some_and(|n| n.pool.has_work()) {
+        if threads_have_work(&mut self.net, &mut self.files) {
             return true;
         }
         if self.sqpoll { !self.ring.cq_is_empty() } else { self.ring.taskrun() }
@@ -848,7 +955,7 @@ impl Server {
             let budget = self.core.next_deadline().map_or(self.spin, |t| t.saturating_duration_since(Instant::now()).min(self.spin));
             let end = tsc::Deadline::after(budget);
             while !end.passed() {
-                if !self.ring.cq_is_empty() {
+                if !self.ring.cq_is_empty() || threads_have_work(&mut self.net, &mut self.files) {
                     return Ok(0);
                 }
                 core::hint::spin_loop();
@@ -869,25 +976,47 @@ impl Server {
         if self.sqpoll && self.ring.need_wakeup() {
             flags |= ring::enter::SQ_WAKEUP;
         }
-        let Some(net) = &mut self.net else {
+        let Some(sleeper) = &mut self.sleeper else {
             return self.ring.enter(self.ring.sq_len() as u32, want, flags, &mut args);
         };
         // Les réveils des workers partent avant l'attente active, sinon ils la passeraient à
         // dormir. Un worker qui répond pendant ce temps n'a pas à nous réveiller.
-        if self.ring.needs_enter() {
+        if self.net.is_some() && self.ring.needs_enter() {
             self.ring.submit()?;
         }
         let end = tsc::Deadline::after(net::MASTER_SPIN.min(timeout));
-        while !end.passed() {
-            if net.pool.has_work() || self.ring.needs_enter() || !self.ring.cq_is_empty() {
+        // Réseau dans notre anneau : le noyau attend aussi bien que nous.
+        while self.net.is_some() && !end.passed() {
+            if threads_have_work(&mut self.net, &mut self.files) || self.ring.needs_enter() || !self.ring.cq_is_empty() {
                 return Ok(0);
             }
             core::hint::spin_loop();
         }
-        let pool = &mut net.pool;
-        net.sleeper
-            .sleep(&mut self.ring, || !pool.has_work(), |r| r.enter(r.sq_len() as u32, want, flags, &mut args))
+        let (net, files) = (&mut self.net, &mut self.files);
+        sleeper
+            .sleep(&mut self.ring, || !threads_have_work(net, files), |r| r.enter(r.sq_len() as u32, want, flags, &mut args))
             .map(|()| 0)
+    }
+}
+
+/// Un de nos threads a répondu, ou un worker s'est arrêté.
+fn threads_have_work(net: &mut Option<Net>, files: &mut Option<Files>) -> bool {
+    net.as_mut().is_some_and(|n| n.pool.has_work()) || files.iter_mut().flat_map(Files::each).any(|t| t.has_work())
+}
+
+/// Étape d'une suite de fichiers, pour un thread.
+fn step_call(step: StepRef) -> Call {
+    match step {
+        StepRef::Open { path, flags, mode } => Call::Open { path: path.as_ptr().cast(), flags: flags.bits(), mode: mode.bits() },
+        StepRef::Fallocate { fd, off, len } => Call::Fallocate { fd, off, len },
+        StepRef::Fsync { fd, data } => Call::Sync { fd, data, end: None },
+        StepRef::Write { fd, buf, off } => {
+            Call::Write { fd, ptr: buf.as_ptr(), len: buf.len().min(i32::MAX as usize) as u32, off, link: false }
+        }
+        StepRef::Ftruncate { fd, len } => Call::Truncate { fd, len },
+        StepRef::Rename { from, to } => Call::Rename { from: from.as_ptr().cast(), to: to.as_ptr().cast() },
+        StepRef::Unlink { path } => Call::Unlink { path: path.as_ptr().cast() },
+        StepRef::Close { fd } => Call::Close { fd },
     }
 }
 
@@ -1148,7 +1277,8 @@ fn setup_iowq(ring: &Ring) -> Result<(bool, bool, bool)> {
     let send = env_yes("RADIXOX_SEND_ASYNC", false);
     let recv = env_yes("RADIXOX_RECV_ASYNC", false);
     let net = send || recv;
-    let file_cpus = env("RADIXOX_FILE_CPUS").filter(|v| !v.trim().is_empty());
+    // avec nos threads de fichiers, rien ne passe par io-wq
+    let file_cpus = env("RADIXOX_FILE_CPUS").filter(|v| !v.trim().is_empty() && !file_threads());
     if !net && file_cpus.is_none() {
         return Ok((false, false, false));
     }
@@ -1472,6 +1602,14 @@ pub fn main() -> Result<()> {
             Some(net)
         }
     };
+    let files = if file_threads() {
+        let mut files = Files::start(aof_on)?;
+        place(files.each().map(|t| t.tid()).collect::<Vec<_>>().into_iter(), "RADIXOX_FILE_CPUS", &all_cpus);
+        rx_println!("fichiers : {} thread(s)", files.each().count());
+        Some(files)
+    } else {
+        None
+    };
     let mut core = Core::new(cfg, art);
     core.check_maxmemory().map_err(|e| Error::msg(format!("maxmemory : {e}")))?;
     core.load_epoch()?;
@@ -1485,7 +1623,8 @@ pub fn main() -> Result<()> {
 
     // Avec l'AOF, le flux suffit à l'arrêt : pas de save par défaut.
     let signals = Signals::install(core.autosave_on() && !aof_on, aof_on)?;
-    let mut server = Server { net, ring, bufring, cqes: Vec::new(), core, listener, ops: Vec::new(), no_iowait, send_async, recv_async, file_async, min_wait, sqpoll: sqpoll.is_some(),
+    let sleeper = (net.is_some() || files.is_some()).then(|| Pool::sleeper(ud(K_BELL, 0)));
+    let mut server = Server { net, files, sleeper, ring, bufring, cqes: Vec::new(), core, listener, ops: Vec::new(), no_iowait, send_async, recv_async, file_async, min_wait, sqpoll: sqpoll.is_some(),
         spin: Duration::from_micros(env("RADIXOX_SQPOLL_SPIN_US").and_then(|v| v.parse().ok()).unwrap_or(1000)),
         signals,
         connects: Default::default(),

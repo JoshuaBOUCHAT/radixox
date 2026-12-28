@@ -43,6 +43,12 @@ impl Bell {
         fence(Ordering::SeqCst);
     }
 
+    /// Dort sur le mot jusqu'à un réveil, après [`announce`](Self::announce) ; peut revenir
+    /// sans raison.
+    pub fn wait(&self) {
+        let _ = rustix::thread::futex::wait(&self.0, rustix::thread::futex::Flags::PRIVATE, ASLEEP, None);
+    }
+
     pub fn awake(&self) {
         self.0.store(AWAKE, Ordering::Relaxed);
     }

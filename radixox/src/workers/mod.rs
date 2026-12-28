@@ -14,6 +14,7 @@
 
 pub mod bell;
 mod epoll;
+pub mod files;
 pub mod net;
 pub mod region;
 mod slots;

@@ -133,10 +133,10 @@ impl Sizes {
 
 /// Mots partagés entre un worker et le métier ; tout à zéro au départ.
 #[repr(C)]
-struct Shared {
-    bell: Bell,
+pub(super) struct Shared {
+    pub(super) bell: Bell,
     /// Numéro du thread, 0 une fois sorti ([`thread::exited`]).
-    tid: AtomicU32,
+    pub(super) tid: AtomicU32,
     /// Code de l'erreur qui l'a arrêté.
     failed: AtomicU32,
 }
@@ -348,7 +348,7 @@ impl Pool {
 
 /// Un worker ne doit recevoir aucun signal du processus (son action par défaut tuerait le
 /// serveur alors que le métier la lit dans une `signalfd`) : il hérite d'un masque plein.
-fn with_signals_blocked<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn with_signals_blocked<T>(f: impl FnOnce() -> T) -> T {
     const SIG_SETMASK: usize = 2;
     const SET: usize = size_of::<u64>();
     let (all, mut old) = (u64::MAX, 0u64);
