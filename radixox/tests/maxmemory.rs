@@ -1089,22 +1089,30 @@ fn small_socket_buffers_do_not_slow_replies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Base pleine (`noeviction`), collections de 100 000 éléments : chaque commande à grosse
-/// réponse est servie, bornée ou refusée, sans jamais dépasser la limite.
+/// Base pleine (`noeviction`), collections de 100 000 éléments au plus (la limite peut être
+/// atteinte, donc des écritures refusées, avant la fin du chargement) : chaque commande à
+/// grosse réponse est servie, bornée ou refusée, sans jamais dépasser la limite.
 #[test]
 fn large_replies_on_a_full_server_stay_under_the_limit() {
     use std::io::Write;
     const N: usize = 100_000;
+    /// Tampon d'une réponse à 64 Mio (`slices::buf_max`).
+    const REPLY_MAX: usize = 1 << 20;
+    /// Membre de `s` et de `z` dans une réponse : `$10\r\n`, 10 chiffres, `\r\n`. Loin
+    /// au-dessus du tampon même si le chargement est incomplet (des membres de 5 chiffres ne
+    /// le dépassaient que de 4 %).
+    const MEMBER_REPLY: usize = 17;
     let port = common::free_port();
     let dir = test_dir("large_replies");
     let server = spawn(port, &dir, &[("RADIXOX_MAXMEMORY", "64mb")]);
     let own = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     blast(port, 5 * N, |i| {
         let n = (i / 5).to_string();
+        let member = format!("{n:0>10}");
         match i % 5 {
-            0 => own(&["SADD", "s", &n]),
+            0 => own(&["SADD", "s", &member]),
             1 => own(&["HSET", "h", &n, "v"]),
-            2 => own(&["ZADD", "z", &n, &n]),
+            2 => own(&["ZADD", "z", &n, &member]),
             3 => own(&["RPUSH", "l", "a"]),
             _ => own(&["SET", &format!("key{n}"), "v"]),
         }
@@ -1115,6 +1123,8 @@ fn large_replies_on_a_full_server_stay_under_the_limit() {
     assert!(num(&info(&mut admin), "oom_rejected_commands") > 0, "la base n'est pas pleine");
     let mut cards = || [("SCARD", "s"), ("LLEN", "l"), ("ZCARD", "z")].map(|(cmd, key)| redis::cmd(cmd).arg(key).query::<usize>(&mut c).unwrap());
     let before = cards();
+    let [members, _, scored] = before;
+    assert!(members.min(scored) * MEMBER_REPLY > REPLY_MAX, "collections trop petites : {before:?}");
     // (commande, refusée)
     let ones = repeat(&["ZMSCORE", "z"], "1", 100_000);
     let flags = repeat(&["SMISMEMBER", "s"], "1", 100_000);
