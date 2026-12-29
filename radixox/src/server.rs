@@ -162,18 +162,25 @@ struct Files {
     /// chacune, pendant lesquelles les correctifs d'une save n'auraient plus de tampon et les
     /// écritures des clients attendraient.
     suites: FileThread,
-    /// Journal seul, si l'AOF est activé.
+    /// Écritures du journal, et le fsync lié à l'une d'elles (`continuous`), si l'AOF est activé.
     journal: Option<FileThread>,
+    /// Autres fsync du journal : sur le thread des écritures, un fsync lent n'en laissait passer
+    /// qu'une par fsync, et les clients attendaient (NET_THREADS_DESIGN.md §12.2). Ils ne
+    /// couvrent que des écritures finies : rien à ordonner entre les deux threads.
+    syncs: Option<FileThread>,
+    /// La dernière écriture du journal est liée au fsync qui vient.
+    linked: bool,
 }
 
 impl Files {
     fn start(aof: bool) -> Result<Self> {
         let start = || FileThread::start().map_err(|e| Error::new(Some(e.into()), format!("thread de fichiers : {e}")));
-        Ok(Self { saves: start()?, suites: start()?, journal: if aof { Some(start()?) } else { None } })
+        let journal = || if aof { start().map(Some) } else { Ok(None) };
+        Ok(Self { saves: start()?, suites: start()?, journal: journal()?, syncs: journal()?, linked: false })
     }
 
     fn each(&mut self) -> impl Iterator<Item = &mut FileThread> {
-        [&mut self.saves, &mut self.suites].into_iter().chain(&mut self.journal)
+        [&mut self.saves, &mut self.suites].into_iter().chain(&mut self.journal).chain(&mut self.syncs)
     }
 
     fn poll(&mut self) -> Option<FileDone> {
@@ -182,12 +189,18 @@ impl Files {
 
     /// File pleine : l'ordre est rendu.
     fn order(&mut self, user_data: u64, call: Call) -> core::result::Result<(), Full<FileOrder>> {
-        let t = match (user_data >> 32) & KIND_BITS {
+        let kind = (user_data >> 32) & KIND_BITS;
+        let t = match kind {
+            K_JSYNC if !self.linked => self.syncs.as_mut().unwrap_or(&mut self.suites),
             K_JWRITE | K_JSYNC => self.journal.as_mut().unwrap_or(&mut self.suites),
             K_FS => &mut self.suites,
             _ => &mut self.saves,
         };
-        t.order(FileOrder { user_data, call })
+        t.order(FileOrder { user_data, call })?;
+        if matches!(kind, K_JWRITE | K_JSYNC) {
+            self.linked = matches!(call, Call::Write { link: true, .. });
+        }
+        Ok(())
     }
 }
 
@@ -1746,4 +1759,32 @@ pub fn main() -> Result<()> {
     };
     server.provide_all();
     server.run()
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    /// Un fsync seul ne retient pas les écritures ; lié à l'une d'elles, il la suit.
+    #[test]
+    fn only_a_linked_journal_sync_follows_the_writes() {
+        let mut f = Files::start(true).unwrap();
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let fd = null.as_raw_fd();
+        let write = |link| Call::Write { fd, ptr: b"x".as_ptr(), len: 1, off: 0, link };
+        let sync = Call::Sync { fd, data: true, end: None };
+        // (écriture liée, le fsync va sur le thread des fsync) ; un second fsync n'est jamais lié
+        for (link, alone) in [(false, true), (true, false), (false, true)] {
+            f.order(ud(K_JWRITE, 0), write(link)).unwrap();
+            f.order(ud(K_JSYNC, 0), sync).unwrap();
+            assert_eq!(f.syncs.as_ref().unwrap().busy(), alone, "écriture liée : {link}");
+            f.order(ud(K_JSYNC, 0), sync).unwrap();
+            assert!(f.syncs.as_ref().unwrap().busy());
+            f.each().for_each(FileThread::flush);
+            while f.each().any(|t| t.busy()) {
+                f.poll();
+                std::thread::yield_now();
+            }
+        }
+    }
 }

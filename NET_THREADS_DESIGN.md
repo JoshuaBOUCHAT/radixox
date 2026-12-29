@@ -504,13 +504,14 @@ io_uring sans pipeline, 1,98 M/s contre 2,02 en pipeline 16 ; CPU des workers à
 | quoi | sans io_uring |
 |---|---|
 | liens de réplication sortants | fait : chez les workers, dans les deux modes (`Order::Connect`) |
-| fichiers (AOF, saves, renommages) | threads bloquants, même file d'ordres : un pour l'AOF, un pour les saves (une grosse écriture ne retarde pas un `fsync`) ; l'ordre de la file remplace `IO_LINK` |
+| fichiers (AOF, saves, renommages) | threads bloquants, même file d'ordres : deux pour l'AOF (écritures, `fsync`), un pour les saves ; l'ordre de la file remplace `IO_LINK` |
 | fin du thread de fusion (futex) | le métier regarde toutes les 10 ms (`MERGE_POLL`) : la fusion dure des secondes |
 | signaux | `signalfd` dans l'epoll du worker 0, qui sonne le métier (`signal_master`) |
 
 **Threads de fichiers** (`workers/files.rs`, ✅ 2026-12-28, `RADIXOX_FILE_THREADS=yes`, aussi avec
 io_uring) : un pour les écritures des saves, un pour les suites de fichiers (création, renommage,
-suppression, réservation), un pour l'AOF s'il est activé au démarrage.
+suppression, réservation), et si l'AOF est activé au démarrage un pour ses écritures et un pour ses
+`fsync`. Le `fsync` lié à une écriture (`continuous`) reste sur le thread des écritures.
 Un appel à la fois, dans l'ordre. Mémoire fixe au registre, aucun tampon à eux. Le thread de fusion
 reste à part. Un ordre ne retient qu'un **numéro** de descripteur (io_uring prend le fichier à la
 soumission) : à l'arrêt, les files sont vidées avant la save finale.
@@ -564,9 +565,20 @@ Après, réécriture comprise, max en ms : 1,8–2,0 (threads), 2,3 (epoll), 2,6
 
 Le max de ~2 ms existe sans AOF chez les deux : sans doute le plancher de la machine ce jour-là.
 
+**`fsync` lents** (2026-12-29) : écritures et `fsync` de l'AOF partageaient un thread. Une seule
+écriture (4 Mio) passait par `fsync`, et `aof_max_pending` (4 Mio) garait les clients au bout de
+~100 ms. Même charge, fichiers en RAM, chaque `fsync` retardé par `strace -e inject`, un passage de 5 ou 8 s,
+un jeu tournait, débit / max :
+
+| `fsync` | un thread | deux threads | Valkey 9.2.1 |
+|---|---|---|---|
+| 500 ms | 48 K/s / 401–416 ms | 80 K/s / 1,9 ms | 80 K/s / 6,1 ms |
+| 1,5 s | 3 K/s / 4,5 s | 80 K/s / 1,9 ms | 80 K/s / 16,8 ms |
+
 **Reprise, dans l'ordre** :
-1. `everysec` sur SSD saturé : pauses de 0,4 à 2,4 s, io-wq comme threads (débit 80 → 41–63 K/s). Cause pas
-   cherchée ; suspects : les écrivains garés (`LOSS_MAX`, `aof_max_pending`). Mesurer Valkey pareil ;
+1. `everysec` sur SSD saturé : pauses de 0,4 à 2,4 s, io-wq comme threads (débit 80 → 41–63 K/s).
+   Une cause trouvée et corrigée le 2026-12-29 pour les threads (« `fsync` lents » ci-dessous).
+   Reste : io-wq, et le vrai SSD, où une écriture peut attendre le `fsync` en cours ;
 2. `always` : à départager sur un disque stable (un passage à 1 K/s avec les threads contre 14 avec
    io-wq, SSD dégradé entre les deux : ne prouve rien, mais à vérifier) ;
 3. compression du dump hors du cœur épinglé du métier par défaut (~1 ms de p99 pendant une save) ;
