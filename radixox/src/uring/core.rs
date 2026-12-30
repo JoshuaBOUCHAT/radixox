@@ -2893,7 +2893,7 @@ impl Core {
         radixox_lib::pages::charged().saturating_sub(self.mem_reusable()) + self.file_cache
     }
 
-    /// Tampon aligné d'une écriture `O_DIRECT` (sous `maxmemory`), compté jusqu'au CQE
+    /// Tampon aligné d'une écriture `O_DIRECT`, compté jusqu'au CQE
     /// (MEMORY_ARCH.md §10.6).
     pub fn file_cache_add(&mut self, n: u64) {
         self.file_cache += n;

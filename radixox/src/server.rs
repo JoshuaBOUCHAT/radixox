@@ -337,7 +337,7 @@ struct Server {
     /// Adresses des `connect` en vol (liens de réplication) : lues par le
     /// noyau jusqu'au CQE.
     connects: hashbrown::HashMap<Slot, Box<SocketAddrAny>>,
-    /// Écritures de fichiers en `O_DIRECT` sous `maxmemory` (`direct.rs`).
+    /// Écritures de fichiers en `O_DIRECT` (`direct.rs`).
     direct: crate::direct::Direct,
     /// Signal d'arrêt reçu (`true` : save à l'arrêt) : traité en fin de récolte.
     stop: Option<bool>,
@@ -541,15 +541,17 @@ impl Server {
                     let buf = self.core.pending_file_write(save, lane);
                     let (ptr, len) = (buf.as_ptr(), buf.len());
                     let user_data = ud(K_FILE_W | (lane as u64) << 8, save);
-                    let write = if crate::exec::strict()
-                        // SAFETY: tampon du BGSAVE (`BgSave::writing`) : aligné, zéros après la
-                        // fin jusqu'au bloc, intact jusqu'au CQE.
-                        && let Some((p, n, at)) = unsafe { self.direct.prepare_padded(user_data, fd, off, ptr, len) }
-                    {
+                    // Toujours en `O_DIRECT` : par le cache de pages, des centaines de Mio partaient
+                    // d'un coup sur le disque et les `fsync` de l'AOF attendaient derrière.
+                    // SAFETY: tampon du BGSAVE (`BgSave::writing`) : aligné, zéros après la
+                    // fin jusqu'au bloc, intact jusqu'au CQE.
+                    let direct = unsafe { self.direct.prepare_padded(user_data, fd, off, ptr, len) };
+                    let write = if let Some((p, n, at)) = direct {
                         self.core.file_cache_add(self.direct.held(user_data));
                         (p, n, at)
                     } else {
-                        self.file_write(user_data, fd, off, (ptr, len))
+                        // refusé par le système de fichiers
+                        (ptr, len as u32, off)
                     };
                     let (ptr, len, off) = write;
                     if self.files.is_some() {
@@ -716,19 +718,18 @@ impl Server {
         self.bufring.iter().for_each(BufRing::publish);
     }
 
-    /// Écriture de fichier : sous `maxmemory` en `O_DIRECT` (rien dans le cache de pages,
-    /// qui compte dans le cgroup), depuis un tampon aligné compté par le cœur jusqu'au CQE.
+    /// Écriture du journal, en `O_DIRECT` (rien dans le cache de pages : jamais relu en
+    /// marche, et compté dans le cgroup), depuis un tampon aligné compté par le cœur jusqu'au CQE.
     /// Rend (tampon, longueur, offset) à écrire.
     fn file_write(&mut self, user_data: u64, fd: i32, off: u64, (ptr, len): (*const u8, usize)) -> (*const u8, u32, u64) {
         // SAFETY: tampon de l'écrivain, intact jusqu'au CQE (invariant du cœur) ; le cœur
         // n'est pas touché pendant ce temps.
         let buf = unsafe { core::slice::from_raw_parts(ptr, len) };
-        if crate::exec::strict()
-            && let Some(write) = self.direct.prepare(user_data, fd, off, buf)
-        {
+        if let Some(write) = self.direct.prepare(user_data, fd, off, buf) {
             self.core.file_cache_add(write.1 as u64);
             return write;
         }
+        // refusé par le système de fichiers
         (buf.as_ptr(), buf.len() as u32, off)
     }
 

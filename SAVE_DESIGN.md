@@ -896,6 +896,17 @@ Mesuré (`writes_keep_evicting_during_a_save`, 64 Mio pleins) : `-OOM` pendant l
 Limite : une entrée de conteneur (champ de Hash, membre) part entière dans la sortie du
 parcours, au-delà de `STAGE_LIMIT` si elle est grande.
 
+**Toujours en `O_DIRECT` (2026-12-30)**, saves et AOF, `maxmemory` ou non (repli sur le cache si
+le système de fichiers refuse). Avant, sans `maxmemory`, la save passait par le cache de pages.
+Mesuré sur SSD SATA (300 000 clés de 1 000 o aléatoires, 80 K/s demandés, `everysec`,
+`target/epoll-scripts/why.py`), latence max pendant une réécriture : 259 ms → 19 et 69 (2
+passages) ; save seule en direct : 34 et 55 ; Valkey 5 à 22. RAM en plus : ~4 à 9 Mio.
+Sans save (`aofcost.py`, `everysec`), même débit et cache de pages 80 à 530 → 0 Mio ; max 1 à
+9 ms contre 2 à 3. **Contrepartie, disque qui cale** (SATA après plusieurs Gio écrits, `fdatasync` de
+80 à 260 ms) : le cache de pages servait de réserve cachée ; sans lui, les 4 Mio
+d'`aof_max_pending` se remplissent et les clients attendent (max 48 à 236 ms contre 2 à 21).
+Avec `RADIXOX_AOF_MAX_PENDING_MB=64` : 4 ms (un passage).
+
 **Reste** : préallocation (`fallocate` / `ftruncate`) ; une écriture
 dans un nœud intact le vide sans que l'admission ne compte ce vidage (borné par nœud, mais
 pas réservé) ; liste des valeurs gardées non bornée ; lectures qui ne purgent toujours pas

@@ -481,6 +481,94 @@ fn bgsave_under_writes_spills_patches_and_dumps_t0() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+static PORT_DIRECT: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// Le descripteur `fd` du processus `proc` (`/proc/<pid>`) est en `O_DIRECT` ; `None` : fermé
+/// entre-temps.
+fn is_direct(proc: &std::path::Path, fd: &std::ffi::OsStr) -> Option<bool> {
+    let info = std::fs::read_to_string(proc.join("fdinfo").join(fd)).ok()?;
+    let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).expect("drapeaux");
+    let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+    Some(flags & rustix::fs::OFlags::DIRECT.bits() != 0)
+}
+
+static PORT_AOF_DIRECT: LazyLock<u16> = LazyLock::new(common::free_port);
+
+/// L'AOF aussi s'écrit en `O_DIRECT` sans `maxmemory`, et se relit après un `kill -9`.
+#[test]
+fn aof_skips_the_page_cache_without_maxmemory() {
+    let dir = std::env::temp_dir().join(format!("radixox-aof-nocache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = [("RADIXOX_APPENDONLY", "yes"), ("RADIXOX_APPENDFSYNC", "always")];
+    let server = start_with(*PORT_AOF_DIRECT, &dir, &env);
+    let mut c = common::conn(*PORT_AOF_DIRECT);
+    // une écriture à la fois : tailles et débuts de bloc quelconques
+    for i in 0..200 {
+        let _: () = redis::cmd("SET").arg(format!("k{i}")).arg("v".repeat(i * 7)).query(&mut c).unwrap();
+    }
+    let proc = PathBuf::from(format!("/proc/{}", server.0.id()));
+    let segments: Vec<bool> = std::fs::read_dir(proc.join("fd"))
+        .unwrap()
+        .flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|f| f.starts_with(&dir) && f.is_file()))
+        .filter_map(|fd| is_direct(&proc, &fd.file_name()))
+        .collect();
+    assert_eq!(segments, [true], "le segment, en O_DIRECT");
+    drop(server);
+
+    let _server = start_with(*PORT_AOF_DIRECT, &dir, &env);
+    let mut c = common::conn(*PORT_AOF_DIRECT);
+    for i in 0..200 {
+        let v: String = redis::cmd("GET").arg(format!("k{i}")).query(&mut c).unwrap();
+        assert_eq!(v, "v".repeat(i * 7));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sans `maxmemory` aussi, les fichiers d'une save s'écrivent en `O_DIRECT` : par le cache de
+/// pages, le disque recevait des centaines de Mio d'un coup et les `fsync` de l'AOF
+/// attendaient derrière. Regardé dans `/proc` pendant la save : aucun fichier temporaire
+/// n'a d'octets sans le drapeau.
+#[test]
+fn save_files_skip_the_page_cache_without_maxmemory() {
+    let dir = std::env::temp_dir().join(format!("radixox-bgsave-direct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = start_with(*PORT_DIRECT, &dir, &[("RADIXOX_SAVE_ZSTD", "0")]);
+    let proc = PathBuf::from(format!("/proc/{}", server.0.id()));
+    let mut c = common::conn(*PORT_DIRECT);
+    const N: usize = 2_000;
+    let mut p = redis::pipe();
+    for i in 0..N {
+        p.cmd("SET").arg(format!("k:{i:05}")).arg(vec![b'v'; 16 << 10]).ignore();
+    }
+    p.query::<()>(&mut c).unwrap();
+    let _: String = redis::cmd("BGSAVE").query(&mut c).unwrap();
+
+    let path = dir.join("dump.rxd");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = 0;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "save pas finie après 30 s");
+        for fd in std::fs::read_dir(proc.join("fd")).unwrap().flatten() {
+            let Ok(file) = std::fs::read_link(fd.path()) else { continue };
+            // drapeaux lus après la taille : posés avant la première écriture
+            let written = std::fs::metadata(fd.path()).map_or(0, |m| m.len());
+            if !file.starts_with(&dir) || written == 0 {
+                continue;
+            }
+            let Some(direct) = is_direct(&proc, &fd.file_name()) else { continue };
+            assert!(direct, "{} : {written} octets sans O_DIRECT", file.display());
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "aucun fichier vu pendant la save");
+    let file = std::fs::read(&path).unwrap();
+    assert_eq!(parse_dump(check_footer(&file).expect("pied valide")).expect("dump lisible").entries.len(), N);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 static PORT_BIG: LazyLock<u16> = LazyLock::new(common::free_port);
 
 /// Grandes chaînes écrasées pendant un BGSAVE sous `maxmemory` : gardées par un clone dans

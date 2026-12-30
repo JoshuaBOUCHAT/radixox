@@ -1315,7 +1315,7 @@ impl AofWriter {
     /// refusé), ce qui n'est pas écrit reste à écrire : le serveur continue.
     pub fn flush_sync(&mut self, stream: &mut super::journal::Stream) -> error::Result<()> {
         debug_assert!(!self.busy(), "opération de fichier en vol à l'arrêt");
-        // Sous `maxmemory`, le segment est en `O_DIRECT` : ces écritures ne sont pas alignées.
+        // Le segment est en `O_DIRECT` : ces écritures ne sont pas alignées.
         crate::direct::disable(&self.file)?;
         stream.end_turn();
         self.write_rest_sync()?;
@@ -1418,7 +1418,7 @@ mod tests {
         assert!(Manifest::parse(&m.render().replace("base ", "# base ")).is_err());
     }
 
-    /// Arrêt sous `maxmemory` : le segment est en `O_DIRECT`, les écritures finales n'y sont
+    /// Arrêt : le segment est en `O_DIRECT`, les écritures finales n'y sont
     /// pas alignées (EINVAL sur XFS : tout le reste du flux était perdu).
     #[test]
     fn final_flush_leaves_direct_mode() {

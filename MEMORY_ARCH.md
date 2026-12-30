@@ -1018,8 +1018,9 @@ serveur, pas seulement son RSS. Le registre (§10.4) couvre notre mémoire ; s'y
   réponse, borné par la taille d'un élément.
 - **Fichiers et mémoire libre résidente (étape 3, même jour)** : le cache de pages compte
   dans le cgroup ; AOF sous écritures : 210 Mio de pic pour 48 Mo (tmpfs exclu : là le
-  cache *est* le stockage). Sous `maxmemory`, écritures de l'AOF et des saves en
-  **`O_DIRECT`** (`direct.rs`, choix utilisateur) : tampon aligné sur 4 Kio, précédé du
+  cache *est* le stockage). Écritures de l'AOF et des saves en **`O_DIRECT`** (`direct.rs`,
+  choix utilisateur ; sous `maxmemory` seulement au départ, toujours depuis le 2026-12-30,
+  SAVE_DESIGN « Toujours en `O_DIRECT` ») : tampon aligné sur 4 Kio, précédé du
   début du dernier bloc (gardé, relu s'il manque), complété de zéros ; le journal est
   préalloué (zéros déjà tolérés), le fichier d'un BGSAVE est tronqué à sa fin logique
   avant son fsync (`ftruncate` lié). Tampons alignés comptés dans `used_memory` jusqu'au

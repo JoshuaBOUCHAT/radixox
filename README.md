@@ -168,7 +168,7 @@ the server, 3 alternated runs, 2026-10-29):
   stops reading is closed when others wait, and a reply that does not fit is refused
   before anything is sent. A Pub/Sub
   subscriber is closed once it holds a sixteenth of the output budget. AOF and snapshot
-  files are written with `O_DIRECT` and read without keeping their page cache, which the
+  files are written with `O_DIRECT` (with or without `maxmemory`) and read without keeping their page cache, which the
   cgroup would count; free memory still resident is returned to the kernel before the
   limit is reached. Writes are admitted against every byte the process holds (free but
   resident memory counts as used, freed 64 KiB blocks are returned on demand), and a write

@@ -1,4 +1,4 @@
-//! Écritures de fichiers en `O_DIRECT` sous `maxmemory` (MEMORY_ARCH.md §10.6).
+//! Écritures de fichiers (AOF, saves) en `O_DIRECT` (MEMORY_ARCH.md §10.6).
 //!
 //! Le cache de pages compte dans le cgroup : avec des écritures bufferisées, l'AOF et
 //! les saves y laissaient des dizaines de Mo (210 Mio de pic pour 48 Mo mesurés). En
